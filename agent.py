@@ -7,6 +7,7 @@ import math
 import re
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
@@ -950,155 +951,121 @@ class _ToolQuotaRetry:
         raise ProviderExhausted(outcomes)
 
 
+@dataclass
+class _ProviderAttempt:
+    entry: dict
+    number: int = 1
+    ready_at: float = 0.0
+    compacted: bool = False
+    kwargs: dict | None = None
+
+
+class _ProviderRequests:
+    """Outstanding requests for one model step, including pre-output fallbacks."""
+
+    def __init__(
+        self, messages: list[dict], *, stream: bool, use_tools: bool, quota_retry: _ToolQuotaRetry,
+        signatures: dict[int, tuple[str, str]] | None, preferred_provider: str | None,
+    ):
+        profile, clients = _ordered_clients(messages)
+        self.log_prefix = "stream " if stream else ""
+        log.info("%srequest profile=%s", self.log_prefix, profile)
+        self.pending = [_ProviderAttempt(entry) for entry in _prefer_turn_provider(clients, preferred_provider)]
+        self.messages = messages
+        self.stream = stream
+        self.use_tools = use_tools
+        self.quota_retry = quota_retry
+        self.signatures = signatures
+        self.outcomes: dict[str, str] = {}
+
+    def has_available(self) -> bool:
+        return self.quota_retry.can_recover() or any(
+            _provider_available(attempt.entry["name"]) for attempt in self.pending
+        )
+
+    def _kwargs(self, entry: dict) -> dict:
+        kwargs = {
+            "model": entry["model"],
+            "messages": _messages_for_provider(self.messages, entry["name"], self.signatures),
+            "max_tokens": 8192,
+        }
+        if self.stream:
+            kwargs["stream"] = True
+        if self.use_tools:
+            kwargs["tools"] = TOOL_SCHEMAS
+            kwargs["tool_choice"] = "auto"
+            if config.AGENT_PARALLEL_TOOL_CALLS:
+                kwargs["parallel_tool_calls"] = True
+        return kwargs
+
+    async def next_response(self) -> tuple:
+        while True:
+            # First attempts have priority. A retry's backoff can elapse while
+            # another provider is handling a request, including a stream open.
+            for attempt in sorted(self.pending, key=lambda request: request.ready_at):
+                entry = attempt.entry
+                name = entry["name"]
+                if _provider_available(name):
+                    break
+                if name not in self.outcomes:
+                    self.outcomes[name] = "cooldown"
+                    log.info("%sprovider=%s temporarily unavailable; skipping", self.log_prefix, name)
+            else:
+                return await self.quota_retry.recover(self.outcomes)
+
+            delay = attempt.ready_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+                # A concurrent turn may have cooled down the provider in the meantime.
+                if not _provider_available(name):
+                    continue
+
+            self.pending.remove(attempt)
+            kwargs = attempt.kwargs if attempt.kwargs is not None else self._kwargs(entry)
+            try:
+                if self.stream:
+                    return await _open_provider_stream(entry, kwargs)
+                return await entry["client"].chat.completions.create(**kwargs), name
+            except RateLimitError as e:
+                self.outcomes[name] = _provider_error_reason(e)
+                self.quota_retry.record(entry, kwargs, e, self.outcomes[name])
+                log.warning("%sprovider=%s rate limited; skipping to next provider: %s", self.log_prefix, name, e)
+            except (APITimeoutError, TimeoutError) as e:
+                self.outcomes[name] = "timeout"
+                _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout")
+                log.warning("%sprovider=%s request timed out: %s", self.log_prefix, name, e.__cause__ or e)
+            except APIError as e:
+                self.outcomes[name] = _provider_error_reason(e)
+                if _is_transient_provider_error(e):
+                    log.warning("%sprovider=%s attempt=%d retryable error: %s", self.log_prefix, name, attempt.number, e)
+                    if attempt.number < 3:
+                        ready_at = time.monotonic() + 2 ** (attempt.number - 1)
+                        self.pending.append(_ProviderAttempt(entry, attempt.number + 1, ready_at, attempt.compacted, kwargs))
+                elif _is_input_too_large(e) and not attempt.compacted and attempt.number < 3:
+                    kwargs["messages"] = _messages_for_provider(
+                        _compact_messages(self.messages), name, self.signatures,
+                    )
+                    log.warning("%sprovider=%s input too large; retrying with active-turn context: %s", self.log_prefix, name, e)
+                    self.pending.insert(0, _ProviderAttempt(entry, attempt.number + 1, compacted=True, kwargs=kwargs))
+                else:
+                    if getattr(e, "status_code", None) in (402, 403, 404):
+                        _cooldown_provider(name, config.PROVIDER_API_ERROR_COOLDOWN_S, f"http_{e.status_code}")
+                    log.warning("%sprovider=%s attempt=%d api error (skipping): %s", self.log_prefix, name, attempt.number, e)
+            except Exception as e:
+                self.outcomes[name] = "failed"
+                log.warning("%sprovider=%s attempt=%d unexpected error (skipping): %s", self.log_prefix, name, attempt.number, e)
+
+
 async def _call(
     messages: list[dict], use_tools: bool = True, *, quota_retry: _ToolQuotaRetry | None = None,
     signatures: dict[int, tuple[str, str]] | None = None,
     preferred_provider: str | None = None,
 ) -> tuple:
-    """Non-streaming call; walks provider chain with retries."""
-    if not _clients:
-        raise ProviderExhausted({})
-
-    profile, clients = _ordered_clients(messages)
-    log.info("request profile=%s", profile)
-    outcomes: dict[str, str] = {}
-    quota_retry = quota_retry or _ToolQuotaRetry()
-    for entry in _prefer_turn_provider(clients, preferred_provider):
-        name = entry["name"]
-        if not _provider_available(name):
-            outcomes[name] = "cooldown"
-            log.info("provider=%s temporarily unavailable; skipping", name)
-            continue
-        kwargs = dict(
-            model=entry["model"], messages=_messages_for_provider(messages, name, signatures),
-            max_tokens=8192,
-        )
-        if use_tools:
-            kwargs["tools"] = TOOL_SCHEMAS
-            kwargs["tool_choice"] = "auto"
-            if config.AGENT_PARALLEL_TOOL_CALLS:
-                kwargs["parallel_tool_calls"] = True
-
-        compacted = False
-        for attempt in range(3):
-            try:
-                resp = await entry["client"].chat.completions.create(**kwargs)
-                return resp, entry["name"]
-            except RateLimitError as e:
-                # A provider quota response is not made healthier by retrying
-                # the same request.  Move on immediately so a fallback can
-                # produce the first token instead of adding several seconds
-                # of avoidable dead air.
-                outcomes[name] = _provider_error_reason(e)
-                quota_retry.record(entry, kwargs, e, outcomes[name])
-                log.warning("provider=%s rate limited; skipping to next provider: %s", entry["name"], e)
-                break
-            except APITimeoutError as e:
-                outcomes[name] = "timeout"
-                _cooldown_provider(
-                    entry["name"], config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout"
-                )
-                log.warning("provider=%s request timed out; skipping to next provider: %s", name, e.__cause__ or e)
-                break
-            except APIError as e:
-                outcomes[name] = _provider_error_reason(e)
-                if _is_transient_provider_error(e):
-                    log.warning("provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
-                    if attempt < 2:
-                        await asyncio.sleep(2 ** attempt)
-                    continue
-                if _is_input_too_large(e) and not compacted:
-                    kwargs["messages"] = _messages_for_provider(_compact_messages(messages), name, signatures)
-                    compacted = True
-                    log.warning("provider=%s input too large; retrying with active-turn context: %s", name, e)
-                    continue
-                if getattr(e, "status_code", None) in (402, 403, 404):
-                    _cooldown_provider(
-                        entry["name"], config.PROVIDER_API_ERROR_COOLDOWN_S, f"http_{e.status_code}"
-                    )
-                log.warning("provider=%s attempt=%d api error (skipping): %s", entry["name"], attempt, e)
-                break
-            except Exception as e:
-                outcomes[name] = "failed"
-                log.warning("provider=%s attempt=%d unexpected error (skipping): %s", entry["name"], attempt, e)
-                break
-
-    return await quota_retry.recover(outcomes)
-
-
-async def _call_stream(
-    messages: list[dict], *, interrupted_providers: set[str], outcomes: dict[str, str],
-    quota_retry: _ToolQuotaRetry | None = None,
-    signatures: dict[int, tuple[str, str]] | None = None,
-    preferred_provider: str | None = None,
-) -> tuple:
-    """Streaming call; walks provider chain with retries."""
-    if not _clients:
-        raise ProviderExhausted({})
-
-    profile, clients = _ordered_clients(messages)
-    log.info("stream request profile=%s", profile)
-    quota_retry = quota_retry or _ToolQuotaRetry()
-    for entry in _prefer_turn_provider(clients, preferred_provider):
-        name = entry["name"]
-        if name in interrupted_providers or name in quota_retry.candidates or not _provider_available(name):
-            outcomes.setdefault(name, "cooldown")
-            log.info("stream provider=%s temporarily unavailable; skipping", name)
-            continue
-        kwargs = dict(
-            model       = entry["model"],
-            messages    = _messages_for_provider(messages, name, signatures),
-            max_tokens  = 8192,
-            stream      = True,
-            tools       = TOOL_SCHEMAS,
-            tool_choice = "auto",
-        )
-        if config.AGENT_PARALLEL_TOOL_CALLS:
-            kwargs["parallel_tool_calls"] = True
-
-        compacted = False
-        for attempt in range(3):
-            try:
-                return await _open_provider_stream(entry, kwargs)
-            except RateLimitError as e:
-                # Quota exhaustion is provider-specific and retrying it here
-                # only delays the next provider in the chain.
-                outcomes[name] = _provider_error_reason(e)
-                quota_retry.record(entry, kwargs, e, outcomes[name])
-                log.warning("stream provider=%s rate limited; skipping to next provider: %s", entry["name"], e)
-                break
-            except (APITimeoutError, TimeoutError) as e:
-                outcomes[name] = "timeout"
-                interrupted_providers.add(entry["name"])
-                _cooldown_provider(
-                    entry["name"], config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout"
-                )
-                log.warning("stream provider=%s request timed out; skipping to next provider: %s", name, e.__cause__ or e)
-                break
-            except APIError as e:
-                outcomes[name] = _provider_error_reason(e)
-                if _is_transient_provider_error(e):
-                    log.warning("stream provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
-                    if attempt < 2:
-                        await asyncio.sleep(2 ** attempt)
-                    continue
-                if _is_input_too_large(e) and not compacted:
-                    kwargs["messages"] = _messages_for_provider(_compact_messages(messages), name, signatures)
-                    compacted = True
-                    log.warning("stream provider=%s input too large; retrying with active-turn context: %s", name, e)
-                    continue
-                if getattr(e, "status_code", None) in (402, 403, 404):
-                    _cooldown_provider(
-                        entry["name"], config.PROVIDER_API_ERROR_COOLDOWN_S, f"http_{e.status_code}"
-                    )
-                log.warning("stream provider=%s attempt=%d api error (skipping): %s", entry["name"], attempt, e)
-                break
-            except Exception as e:
-                outcomes[name] = "failed"
-                log.warning("stream provider=%s attempt=%d unexpected error (skipping): %s", entry["name"], attempt, e)
-                break
-
-    return await quota_retry.recover(outcomes)
+    requests = _ProviderRequests(
+        messages, stream=False, use_tools=use_tools, quota_retry=quota_retry or _ToolQuotaRetry(),
+        signatures=signatures, preferred_provider=preferred_provider,
+    )
+    return await requests.next_response()
 
 
 # ── System prompt helpers ─────────────────────────────────────────────────────
@@ -1509,13 +1476,13 @@ async def run_stream(
     provider_used = _clients[0]["name"] if _clients else "none"
     # Pending background summarization tasks: (message_dict, asyncio.Task)
     pending_summaries: list[tuple[dict, asyncio.Task]] = []
-    interrupted_providers: set[str] = set()
-    outcomes: dict[str, str] = {}
+    requests: _ProviderRequests | None = None
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
     preferred_provider = None
 
-    for iteration in range(MAX_TOOL_ITERATIONS):
+    iteration = 0
+    while iteration < MAX_TOOL_ITERATIONS:
         provider = None
         stream = None
         received_model_output = False
@@ -1527,13 +1494,12 @@ async def run_stream(
             # establishing the stream.  Some reasoning models do not emit a
             # first chunk for many seconds, and their first chunk may be
             # hidden thinking rather than visible text.
-            options = {"signatures": signatures} if signatures else {}
-            stream_task = asyncio.create_task(
-                _call_stream(
-                    messages, interrupted_providers=interrupted_providers, outcomes=outcomes,
-                    quota_retry=quota_retry, preferred_provider=preferred_provider, **options,
+            if requests is None:
+                requests = _ProviderRequests(
+                    messages, stream=True, use_tools=True, quota_retry=quota_retry,
+                    signatures=signatures, preferred_provider=preferred_provider,
                 )
-            )
+            stream_task = asyncio.create_task(requests.next_response())
             wait_started = time.monotonic()
             try:
                 async for event in _provider_wait_updates(stream_task, wait_started, quota_retry):
@@ -1631,8 +1597,7 @@ async def run_stream(
                     elif stripper._state == "buffering":
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
 
-            interrupted_providers.clear()
-            outcomes.clear()
+            requests = None
             quota_retry.reset_step()
             # Flush any partial thought buffer
             tail = stripper.finalize()
@@ -1715,6 +1680,7 @@ async def run_stream(
 
                 messages.extend(result_messages)
                 preferred_provider = provider
+                iteration += 1
 
             else:
                 # Text was already forwarded chunk-by-chunk during streaming. The
@@ -1781,29 +1747,25 @@ async def run_stream(
             # An interrupted stream can restart safely before receiving model output.
             if (
                 provider
+                and requests is not None
                 and isinstance(e, (APIConnectionError, httpx.TransportError, TimeoutError))
                 and not received_model_output
                 and not quota_retry.synthesizing
-                and iteration + 1 < MAX_TOOL_ITERATIONS
             ):
-                outcomes[provider] = reason
-                interrupted_providers.add(provider)
+                requests.outcomes[provider] = reason
                 _cooldown_provider(
                     provider,
                     config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S,
                     "stream_interrupt",
                 )
-                if quota_retry.can_recover() or any(
-                    entry["name"] not in interrupted_providers and _provider_available(entry["name"])
-                    for entry in _clients
-                ):
+                if requests.has_available():
                     await _close_provider_stream(stream)
                     stream = None
                     yield {"type": "status", "stage": "fallback"}
                     continue
                 for entry in _clients:
-                    outcomes.setdefault(entry["name"], "cooldown")
-                detail = str(ProviderExhausted(outcomes))
+                    requests.outcomes.setdefault(entry["name"], "cooldown")
+                detail = str(ProviderExhausted(requests.outcomes))
             tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), detail)
             yield {"type": "error", "detail": detail, "turn_messages": tm}
             return

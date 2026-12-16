@@ -785,31 +785,75 @@ def test_cancel_stream_during_short_quota_wait(provider_client, quota_timeline, 
     ]
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_chat_retries_transient_failures_before_fallback(provider_client, recorded_backoffs, stream):
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_chat_tries_fallback_before_transient_retries(provider_client, recorded_backoffs, stream):
     client, install = provider_client
     requests = []
 
     def handler(request):
         requests.append(request.url.host)
         if request.url.host == "primary.test":
-            if len(requests) == 2:
-                raise httpx.ConnectError("connection failed", request=request)
-            return httpx.Response(503, headers={"Retry-After": "0.001"}, json={"error": {"message": "unavailable"}})
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
         return _answer(stream)
 
     install(handler)
-    if stream:
-        result = _stream_turn(client, "transient")[-1]
-        assert result["type"] == "done"
-    else:
-        response = client.post("/chat", json={"message": "hello", "session_id": "transient"})
-        assert response.status_code == 200
-        result = response.json()
+    _assert_answer(client, stream, "transient-fallback", "groq")
+    assert requests == ["primary.test", "fallback.test"]
+    assert recorded_backoffs == []
 
-    assert requests == ["primary.test", "primary.test", "primary.test", "fallback.test"]
-    assert recorded_backoffs == [1, 2]
-    assert result["provider"] == "groq"
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_chat_fallback_time_counts_toward_transient_backoff(provider_client, quota_timeline, stream):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    primary_attempts = 0
+
+    def handler(request):
+        nonlocal primary_attempts
+        timeline.append(("request", request.url.host))
+        if request.url.host == "fallback.test":
+            advance(0.75)
+            return httpx.Response(403, json={"error": {"message": "access denied"}})
+        primary_attempts += 1
+        if primary_attempts == 1:
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        return _answer(stream)
+
+    install(handler)
+    _assert_answer(client, stream, "transient-elapsed", "gemini-gemma4-26b")
+    assert timeline == [
+        ("request", "primary.test"),
+        ("request", "fallback.test"),
+        ("sleep", 0.25),
+        ("request", "primary.test"),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_chat_retries_one_provider_with_backoff(provider_client, quota_timeline, stream):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    attempts = 0
+
+    def handler(request):
+        nonlocal attempts
+        timeline.append(("request", request.url.host))
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, headers={"Retry-After": "0.001"}, json={"error": {"message": "unavailable"}})
+        if attempts == 2:
+            raise httpx.ConnectError("connection failed", request=request)
+        return _answer(stream)
+
+    install(handler, primary_only=True)
+    _assert_answer(client, stream, "transient-single-provider", "gemini-gemma4-26b")
+    assert timeline == [
+        ("request", "primary.test"),
+        ("sleep", 1),
+        ("request", "primary.test"),
+        ("sleep", 2),
+        ("request", "primary.test"),
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -897,6 +941,84 @@ def test_stream_idle_timeout_recovers_or_preserves_partial(
 
     assert read_timeouts == [7.5] * len(requests)
     assert closed == [True]
+
+
+def test_stream_revisits_provider_whose_cooldown_expires_during_fallback(provider_client, quota_timeline):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    agent._provider_cooldowns["gemini-gemma4-26b"] = agent.time.monotonic() + 1
+
+    class IdleStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keep-alive\n\n"
+            advance(2)
+            raise httpx.ReadTimeout("response body went idle")
+
+        async def aclose(self):
+            timeline.append(("close", "fallback.test"))
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(("request", host))
+        if host == "fallback.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=IdleStream())
+        return _answer()
+
+    install(handler)
+    _assert_answer(client, True, "cooldown-expires-during-fallback", "gemini-gemma4-26b")
+    assert timeline == [
+        ("request", "fallback.test"),
+        ("close", "fallback.test"),
+        ("request", "primary.test"),
+    ]
+
+
+@pytest.mark.parametrize("include_cerebras", [True, False], ids=["with-cerebras", "without-cerebras"])
+def test_stream_tries_remaining_fallback_before_retrying_setup_failure(
+    provider_client, quota_timeline, monkeypatch, include_cerebras
+):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    started_at = agent.time.monotonic()
+    monkeypatch.setattr(agent, "MAX_TOOL_ITERATIONS", 1)
+
+    class IdleStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keep-alive\n\n"
+            advance(0.75)
+            raise httpx.ReadTimeout("response body went idle")
+
+        async def aclose(self):
+            timeline.append(("close", "fallback.test"))
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(("request", host, agent.time.monotonic()))
+        if host == "primary.test" and len(timeline) == 1:
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        if host == "fallback.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=IdleStream())
+        return _answer()
+
+    install(handler, include_cerebras=include_cerebras)
+    events = _stream_turn(client, "transient-then-stream-idle")
+
+    expected = [
+        ("request", "primary.test", started_at),
+        ("request", "fallback.test", started_at),
+        ("close", "fallback.test"),
+    ]
+    if include_cerebras:
+        expected.append(("request", "cerebras.test", started_at + 0.75))
+        provider = "cerebras"
+    else:
+        expected.extend([("sleep", 0.25), ("request", "primary.test", started_at + 1)])
+        provider = "gemini-gemma4-26b"
+    assert timeline == expected
+    assert any(event["type"] == "status" and event.get("stage") == "fallback" for event in events)
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == provider
 
 
 @pytest.mark.parametrize(
