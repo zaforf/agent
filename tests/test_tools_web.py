@@ -5,6 +5,7 @@ no network in default pytest.
 from __future__ import annotations
 
 import re
+from email.utils import formatdate
 
 import httpx
 import pytest
@@ -55,6 +56,146 @@ def test_text_extractor_inserts_block_newlines():
     # There should be at least one newline between the two paragraphs.
     assert "A" in text and "B" in text
     assert "\n" in text
+
+
+# ── Fetch retries ────────────────────────────────────────────────────────────
+
+_FETCH_TEST_URL = "https://docs.example.com/guide"
+_FETCH_TEST_NOW = 1_800_000_000
+
+
+@pytest.fixture
+def fetch_attempts(monkeypatch):
+    def run(outcomes):
+        pending = iter(outcomes)
+        request_times = []
+        sleeps = []
+        elapsed = 0
+
+        def respond(request):
+            request_times.append(elapsed)
+            outcome = next(pending)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def sleep(seconds):
+            nonlocal elapsed
+            sleeps.append(seconds)
+            elapsed += seconds
+
+        client_class = httpx.Client
+        monkeypatch.setattr(
+            fetch.httpx, "Client",
+            lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+        )
+        monkeypatch.setattr(fetch.time, "time", lambda: _FETCH_TEST_NOW + elapsed)
+        monkeypatch.setattr(fetch.time, "sleep", sleep)
+        result = fetch.fetch_url(_FETCH_TEST_URL, raw=True)
+        return result, request_times, sleeps
+
+    return run
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+def test_fetch_returns_nontransient_status_on_first_attempt(fetch_attempts, status):
+    result, request_times, sleeps = fetch_attempts([httpx.Response(status) for _ in range(4)])
+
+    assert request_times == [0]
+    assert sleeps == []
+    assert result == f"Error: HTTP {status} from {_FETCH_TEST_URL}"
+
+
+@pytest.mark.parametrize("status", [408, 425, 500, 503, 504])
+def test_fetch_recovers_from_transient_status_with_exponential_backoff(fetch_attempts, status):
+    outcomes = [httpx.Response(status) for _ in range(3)]
+    outcomes.append(httpx.Response(200, text="Recovered page"))
+    result, request_times, sleeps = fetch_attempts(outcomes)
+
+    assert request_times == [0, 1, 3, 7]
+    assert sleeps == [1, 2, 4]
+    assert result == "Recovered page"
+
+
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ReadTimeout])
+def test_fetch_recovers_from_transient_network_error(fetch_attempts, error_type):
+    result, request_times, sleeps = fetch_attempts([
+        error_type("Temporary network failure"), httpx.Response(200, text="Recovered page"),
+    ])
+
+    assert request_times == [0, 1]
+    assert sleeps == [1]
+    assert result == "Recovered page"
+
+
+@pytest.mark.parametrize("error_type", [httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.TooManyRedirects])
+def test_fetch_returns_deterministic_request_error_on_first_attempt(fetch_attempts, error_type):
+    result, request_times, sleeps = fetch_attempts([error_type("Permanent request failure") for _ in range(4)])
+
+    assert request_times == [0]
+    assert sleeps == []
+    assert "Permanent request failure" in result
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize(("retry_after", "expected_sleeps"), [
+    pytest.param("3", [3], id="short-seconds"),
+    pytest.param(formatdate(_FETCH_TEST_NOW + 3, usegmt=True), [3], id="short-date"),
+    pytest.param("20", [20], id="limit-seconds"),
+    pytest.param(formatdate(_FETCH_TEST_NOW + 20, usegmt=True), [20], id="limit-date"),
+    pytest.param("0", [], id="zero-seconds"),
+    pytest.param(formatdate(_FETCH_TEST_NOW - 2, usegmt=True), [], id="elapsed-date"),
+])
+def test_fetch_retries_after_short_retry_after(fetch_attempts, status, retry_after, expected_sleeps):
+    result, request_times, sleeps = fetch_attempts([
+        httpx.Response(status, headers={"Retry-After": retry_after}),
+        httpx.Response(200, text="Recovered page"),
+    ])
+
+    assert request_times == [0, sum(expected_sleeps)]
+    assert sleeps == expected_sleeps
+    assert result == "Recovered page"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("retry_after", [
+    pytest.param("21", id="seconds"),
+    pytest.param(formatdate(_FETCH_TEST_NOW + 21, usegmt=True), id="date"),
+])
+def test_fetch_returns_status_when_retry_after_exceeds_wait_limit(fetch_attempts, status, retry_after):
+    result, request_times, sleeps = fetch_attempts([
+        httpx.Response(status, headers={"Retry-After": retry_after}),
+        httpx.Response(200, text="Recovered page"),
+    ])
+
+    assert request_times == [0]
+    assert sleeps == []
+    assert result == f"Error: HTTP {status} from {_FETCH_TEST_URL}"
+
+
+def test_fetch_caps_total_backoff_when_origin_keeps_throttling(fetch_attempts):
+    result, request_times, sleeps = fetch_attempts([
+        httpx.Response(429, headers={"Retry-After": "12"}),
+        httpx.Response(429, headers={"Retry-After": "12"}),
+        httpx.Response(200, text="Recovered page"),
+    ])
+
+    assert request_times == [0, 12]
+    assert sleeps == [12]
+    assert result == f"Error: HTTP 429 from {_FETCH_TEST_URL}"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("headers", [
+    pytest.param({}, id="missing"),
+    pytest.param({"Retry-After": "not a date or a number"}, id="malformed"),
+])
+def test_fetch_caps_attempts_with_exponential_backoff_without_valid_retry_after(fetch_attempts, status, headers):
+    result, request_times, sleeps = fetch_attempts([httpx.Response(status, headers=headers) for _ in range(4)])
+
+    assert request_times == [0, 1, 3, 7]
+    assert sleeps == [1, 2, 4]
+    assert result == f"Error: HTTP {status} from {_FETCH_TEST_URL}"
 
 
 # ── Fetch modes ──────────────────────────────────────────────────────────────
