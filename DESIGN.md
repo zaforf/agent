@@ -173,23 +173,23 @@ Two tools live here: **`fetch_url`** for retrieving and reading a known URL, and
 
 #### 5.2.1 `fetch_url(url, prompt, offset, raw)`
 
-Fetches a URL and returns its content.
+Fetches a URL and returns its content. HTML extraction preserves usable HTTP(S) destinations alongside their link text. Relative links resolve against the final page URL after redirects. Extraction omits same-page fragment links, non-web links, and malformed or credential-bearing destinations. It skips destinations longer than 1,024 characters and adds at most 4,000 characters of link annotations per page. Reading a linked page requires a separate tool call.
 
 **Default (summarizer) mode** — when `prompt` is provided and `raw` is not set:
 1. Fetch the URL with a browser-like User-Agent
-2. Parse HTML using a custom `_TextExtractor` (strips `script`, `style`, `nav`, `header`, `footer`, `aside`, `noscript` tags; preserves body text with block-level newlines)
-3. Truncate content to 128,000 characters if needed
-4. Send the full text + the caller's prompt to `summarizer.summarize_gemma` — the shared Gemma 4 26B native-Gemini helper used by both this tool and `_summarize_for_history` (uses `config.GEMINI_API_KEY_FREE_RESOLVED` — see §2)
+2. Parse HTML using `_TextExtractor`, preserving body text, block-level newlines, and link annotations while excluding `script`, `style`, `nav`, `header`, `footer`, `aside`, and `noscript` sections
+3. Truncate the extracted content to 256,000 characters if needed
+4. Send the extracted text and the caller's prompt to the shared Gemma 4 26B summarizer used by `_summarize_for_history` (see §2 for key configuration)
 5. Return the summarizer's extracted/structured response (up to 8,192 output tokens)
 
 The summarizer gives the model exactly what it asked for rather than a raw HTML dump. The prompt should describe what to extract (e.g., "list all albums in chronological order").
 
 **Raw/paginated mode** — when `raw=True` or no prompt given:
-- Returns up to 8,000 characters starting from `offset`
+- Returns up to 8,000 characters of extracted text, including any retained link annotations, starting from `offset`
 - Appends a pagination note: `[… N more chars — call fetch_url with offset=M to continue]`
 - The model can call `fetch_url` with an increasing offset to walk through large documents
 
-**Verification pitfall:** prompt mode exposes the summarizer to up to 128,000 characters of extracted text; raw mode exposes only 8,000 characters per call from a given `offset`. The first raw chunk is often intro/nav/infobox. The system prompt therefore instructs the agent not to treat "fact X missing from the first raw window" as evidence that prompt-mode output was hallucinated — the likelier explanation is that X appears deeper in the page and requires pagination or a second prompt-mode extraction.
+**Verification pitfall:** prompt mode exposes the summarizer to up to 256,000 characters of extracted text. Raw mode returns up to 8,000 characters per call from a given `offset`. A fact may appear deeper in the page and require pagination or a second prompt-mode extraction.
 
 The model can always paginate regardless of whether a pagination note is visible. The note exists only as a convenience hint; it is preserved through history summarization specifically so the model doesn't lose track of where it left off.
 

@@ -1,10 +1,9 @@
 """Web tools — `fetch_url` (retrieve and summarize a URL) and `web_search`
 (Brave Search API for ranked links + snippets when the model has no URL yet).
 
-`fetch_url` default: the full page is passed to a fast long-context summarizer
-(Gemma 4 26B, 1M-token context) together with a caller-supplied prompt, so the
-model receives exactly the information it asked for rather than a truncated
-chunk of raw HTML text. Pass raw=True for offset-based pagination.
+`fetch_url` passes extracted page text and a caller-supplied prompt to the
+Gemma 4 26B summarizer. Pass raw=True for offset-based pagination. Both modes
+use the same extracted text, including a bounded set of HTML link annotations.
 
 `web_search` is additive — it produces URLs + short snippets the model can
 then `fetch_url` for depth. Free tier of the Brave Search API; key optional.
@@ -13,6 +12,7 @@ import logging
 import re
 import time
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -24,6 +24,9 @@ log = logging.getLogger(__name__)
 
 _SKIP_TAGS = {"script", "style", "nav", "header", "footer", "aside", "noscript"}
 _BLOCK_TAGS = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "br", "tr", "article"}
+_INVALID_LINK_CHARS = re.compile(r"[\s\x00-\x1f\x7f<>\\]")
+_LINK_URL_LIMIT = 1_024
+_LINK_ANNOTATION_BUDGET = 4_000
 
 _SUMMARIZER_CHAR_LIMIT = 256_000   # chars fed to summarizer (well within model limit)
 _RAW_CHAR_LIMIT        = 8_000     # chars returned in raw/paginated mode
@@ -43,20 +46,56 @@ _search_quota_key = ""
 
 
 class _TextExtractor(HTMLParser):
-    def __init__(self):
+    def __init__(self, page_url: httpx.URL):
         super().__init__()
+        self._page_url = page_url.copy_with(fragment=None)
         self._parts: list[str] = []
         self._depth = 0
+        self._anchor_href: str | None = None
+        self._link_budget = _LINK_ANNOTATION_BUDGET
 
     def handle_starttag(self, tag, attrs):
         if tag in _SKIP_TAGS:
             self._depth += 1
-        if tag in _BLOCK_TAGS and not self._depth:
+        if self._depth:
+            return
+        if tag in _BLOCK_TAGS:
             self._parts.append("\n")
+        elif tag == "a":
+            self._anchor_href = dict(attrs).get("href")
 
     def handle_endtag(self, tag):
         if tag in _SKIP_TAGS and self._depth:
             self._depth -= 1
+        elif tag == "a" and not self._depth:
+            if self._anchor_href:
+                self._append_link(self._anchor_href)
+            self._anchor_href = None
+
+    def _append_link(self, href: str) -> None:
+        href = href.strip()
+        if not href or href.startswith("#") or len(href) > _LINK_URL_LIMIT:
+            return
+        if _INVALID_LINK_CHARS.search(href):
+            return
+        try:
+            reference = urlsplit(href)
+            if reference.scheme and (reference.scheme not in ("http", "https") or not reference.netloc):
+                return
+            if reference.username is not None or reference.port == 0:
+                return
+            destination = self._page_url.join(href)
+        except (ValueError, httpx.InvalidURL):
+            return
+        if not destination.is_absolute_url:
+            return
+        if "#" in href and destination.copy_with(fragment=None) == self._page_url:
+            return
+        url = str(destination)
+        annotation = f" <{url}>"
+        if len(url) <= _LINK_URL_LIMIT and len(annotation) <= self._link_budget:
+            self._parts.append(annotation)
+            self._link_budget -= len(annotation)
 
     def handle_data(self, data):
         if not self._depth:
@@ -72,6 +111,7 @@ class _TextExtractor(HTMLParser):
 _FETCH_SYSTEM_INSTRUCTION = (
     "You are a precise document analyst. "
     "Extract and summarize exactly what the user requests from the provided content. "
+    "When asked for links, copy the provided destination URLs exactly. "
     "Be comprehensive, accurate, and well-structured."
 )
 
@@ -141,7 +181,7 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
 
         ct = resp.headers.get("content-type", "")
         if "html" in ct:
-            parser = _TextExtractor()
+            parser = _TextExtractor(resp.url)
             parser.feed(resp.text)
             text = parser.get_text()
         else:
@@ -275,9 +315,11 @@ SCHEMAS = [
                 "Always provide a prompt describing what to extract. "
                 "Note: the summarizer may prioritize conciseness; use explicit constraints "
                 "(e.g. 'exhaustive', 'do not omit') when full detail is required. "
-                "The full page is passed to a long-context summarizer which returns the result. "
-                "Use raw=true only when you need unprocessed text (e.g. code files, data, "
-                "or offset-based pagination)."
+                "HTML extraction includes HTTP(S) destinations beside their link text within a "
+                "size budget. Relative links resolve against the final page URL. "
+                "Ask for exact destination URLs to follow up. "
+                "The tool reads linked pages only when called with their URLs. "
+                "Use raw=true to inspect extracted text and links or paginate by offset."
             ),
             "parameters": {
                 "type": "object",
@@ -297,7 +339,7 @@ SCHEMAS = [
                     "raw": {
                         "type": "boolean",
                         "description": (
-                            f"Return raw text (up to {_RAW_CHAR_LIMIT:,} chars) instead of summarizing. "
+                            f"Return extracted text (up to {_RAW_CHAR_LIMIT:,} chars) with any retained links. "
                             "Use with offset for pagination. Default: false."
                         ),
                     },
