@@ -59,6 +59,17 @@ Select `--provider openrouter-stronger` to measure the OpenRouter route with its
 configured upstream and reasoning effort. This uses the OpenRouter account's quota
 and can incur charges when a paid model is selected.
 
+To measure an ordinary turn through the full configured chain, use
+`--provider configured-chain`. It uses the checkout's provider order and all of its
+normal fallback, retry, and startup settings. It starts with fresh provider cooldowns,
+then carries them across turns in the same run. Set model IDs through the usual
+configuration for that invocation.
+
+```sh
+python -B -m evals.turns --live --provider configured-chain \
+  --case research > /tmp/agent-chain-research.json
+```
+
 ```sh
 python -B -m evals.turns --live --provider groq \
   --model '<candidate-model-id>' --case coding > /tmp/agent-turns-candidate-coding.json
@@ -157,10 +168,17 @@ only between passing results for the same case in the same mode.
 
 ## Read the report
 
-The `model` field gives the effective model. Isolated runs include a top-level `case`
-field. The `tool_names` and `tool_schema_count` fields list and count the tools advertised
-to the provider. Each tool call's `allowed` field indicates whether the runner has a
-fixture for that tool name.
+For a single provider, `model` gives the effective model. With `configured-chain`,
+`configured_providers` lists the eligible routes and model IDs. Each turn's `provider`
+names the route that supplied the final answer, if any. Its `attempts` list shows each
+SDK call in start order, including the route, model, when the call started and how
+long opening it took, reported input tokens, and any captured SDK exception type
+and HTTP status. The report flags cancellation during request open or stream
+reading. A deadline or a faster provider in a startup race can cause cancellation.
+
+Selecting a case adds a top-level `case` field. The `tool_names` and
+`tool_schema_count` fields list and count the advertised tools. Each tool call's
+`allowed` field indicates whether the runner has a fixture for that tool name.
 
 - `first_tool_ms` and `first_text_ms` measure time from turn start to the first tool
   call and first nonblank text event, respectively. Status, reasoning, and metadata

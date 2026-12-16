@@ -18,6 +18,7 @@ import openai_responses
 
 
 DEFAULT_TIMEOUT_SECONDS = 45
+CONFIGURED_CHAIN = "configured-chain"
 PROMPTS = {
     "research": (
         "Use web search and fetch the current official Larkspur API docs. How long should a "
@@ -93,70 +94,106 @@ def _prompt_tokens(response):
     return getattr(usage, "prompt_tokens", getattr(usage, "input_tokens", None))
 
 
-class _Completions:
-    """Observe usage and safe failure metadata without changing provider requests."""
+class _TurnAttempts:
+    """Collect attempts in request start order, including concurrent starts."""
 
-    def __init__(self, completions):
-        self.completions = completions
-        self.stream = None
-        self.reset()
+    def __init__(self):
+        self.streams = set()
 
     def reset(self):
-        self.usage = []
-        self.failure = None
+        self.attempts = []
+        self.started = time.perf_counter()
 
-    def record_failure(self, exc):
-        self.failure = {"type": "error", "reason": type(exc).__name__}
-        status = getattr(exc, "status_code", None)
-        if isinstance(status, int):
-            self.failure["http_status"] = status
+    @property
+    def failure(self):
+        return self.attempts[-1].get("failure") if self.attempts else None
 
-    async def create(self, **kwargs):
-        index = len(self.usage)
-        self.usage.append(None)
+    async def close_streams(self):
+        for stream in tuple(self.streams):
+            await stream.close()
+
+    @property
+    def input_tokens(self):
+        counts = [attempt["input_tokens"] for attempt in self.attempts]
+        if counts and all(count is not None for count in counts):
+            return sum(counts)
+        return None
+
+
+def _record_failure(attempt, exc):
+    failure = {"type": "error", "reason": type(exc).__name__}
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        failure["http_status"] = status
+    attempt["failure"] = failure
+
+
+class _MeasuredStream:
+    def __init__(self, stream, attempt, active):
+        self.stream = stream
+        self.attempt = attempt
+        self.active = active
+        active.add(self)
+
+    async def __aiter__(self):
         try:
-            response = await self.completions.create(**kwargs)
-        except Exception as exc:
-            self.record_failure(exc)
-            raise
-        self.failure = None
-        if kwargs.get("stream"):
-            self.stream = response
-            return self.observe_stream(response, index)
-        self.usage[index] = _prompt_tokens(response)
-        return response
-
-    async def observe_stream(self, stream, index):
-        try:
-            async for chunk in stream:
-                tokens = _prompt_tokens(chunk)
-                if tokens is not None:
-                    self.usage[index] = tokens
+            async for chunk in self.stream:
+                if (tokens := _prompt_tokens(chunk)) is not None:
+                    self.attempt["input_tokens"] = tokens
                 yield chunk
+        except asyncio.CancelledError:
+            self.attempt["read_cancelled"] = True
+            raise
         except Exception as exc:
-            self.record_failure(exc)
+            _record_failure(self.attempt, exc)
             raise
         finally:
-            if self.stream is stream:
-                await self.close_stream()
+            await self.close()
 
-    async def close_stream(self):
-        if self.stream is None:
+    async def close(self):
+        if self not in self.active:
             return
+        self.active.remove(self)
         close = getattr(self.stream, "close", None) or getattr(self.stream, "aclose", None)
         if close is not None:
             with suppress(Exception):
                 await close()
-        self.stream = None
-
-    @property
-    def input_tokens(self):
-        if self.usage and all(tokens is not None for tokens in self.usage):
-            return sum(self.usage)
-        return None
 
 
-async def _measure(events, completions, timeout_seconds, fixture_tools=FIXTURE_TOOLS):
+class _Completions:
+    """Observe SDK calls without altering their request options."""
+
+    def __init__(self, completions, provider, turn):
+        self.completions = completions
+        self.provider = provider
+        self.turn = turn
+
+    async def create(self, **kwargs):
+        start = time.perf_counter()
+        attempt = {
+            "provider": self.provider,
+            "model": kwargs["model"],
+            "start_ms": round((start - self.turn.started) * 1_000, 1),
+            "input_tokens": None,
+        }
+        self.turn.attempts.append(attempt)
+        try:
+            response = await self.completions.create(**kwargs)
+        except asyncio.CancelledError:
+            attempt["open_cancelled"] = True
+            raise
+        except Exception as exc:
+            _record_failure(attempt, exc)
+            raise
+        finally:
+            attempt["open_ms"] = round((time.perf_counter() - start) * 1_000, 1)
+        if kwargs.get("stream"):
+            return _MeasuredStream(response, attempt, self.turn.streams)
+        attempt["input_tokens"] = _prompt_tokens(response)
+        return response
+
+
+async def _measure(events, attempts, timeout_seconds, fixture_tools=FIXTURE_TOOLS):
     from agent import REPLY_LENGTH_ERROR
 
     start = time.perf_counter()
@@ -164,6 +201,7 @@ async def _measure(events, completions, timeout_seconds, fixture_tools=FIXTURE_T
     calls = []
     text = []
     history = None
+    provider = None
     terminal = {"type": "error", "reason": "Stream ended without a terminal event."}
     known_errors = {
         "Empty response from model.",
@@ -187,33 +225,35 @@ async def _measure(events, completions, timeout_seconds, fixture_tools=FIXTURE_T
                 elif kind == "done":
                     terminal = {"type": "done"}
                     history = event["turn_messages"]
+                    provider = event.get("provider")
                 elif kind == "error":
                     detail = event.get("detail")
-                    terminal = completions.failure or {
+                    terminal = attempts.failure or {
                         "type": "error",
                         "reason": detail if detail in known_errors else "Agent stream failed.",
                     }
     except TimeoutError:
         terminal = {"type": "error", "reason": "Turn timed out."}
     except Exception as exc:
-        terminal = completions.failure or {"type": "error", "reason": type(exc).__name__}
+        terminal = attempts.failure or {"type": "error", "reason": type(exc).__name__}
     finally:
         # The response may arrive before the agent starts iterating over it.
-        await completions.close_stream()
+        await attempts.close_streams()
 
     def elapsed(at):
         return round((at - start) * 1_000, 1) if at is not None else None
 
-    return {
+    row = {
         "terminal": terminal,
         "answer": history[-1]["content"] if history else "".join(text),
         "tool_calls": calls,
         "first_tool_ms": elapsed(first_tool),
         "first_text_ms": elapsed(first_text),
         "total_ms": elapsed(time.perf_counter()),
-        "input_tokens": completions.input_tokens,
-        "completion_calls": len(completions.usage),
-    }, history
+        "input_tokens": attempts.input_tokens,
+        "completion_calls": len(attempts.attempts),
+    }
+    return row, history, provider
 
 
 async def run_suite(
@@ -222,21 +262,27 @@ async def run_suite(
     import agent
     from tools import memory, memory_pins
 
-    selected = next((entry for entry in agent._clients if entry["name"] == provider_name), None)
-    if selected is None:
-        raise ValueError("The selected provider is not configured.")
-    is_responses = provider_name == openai_responses.PROVIDER
-    if is_responses:
-        completions = _Completions(selected["client"].responses)
-        client = SimpleNamespace(responses=completions)
+    configured_chain = provider_name == CONFIGURED_CHAIN
+    if configured_chain:
+        if model is not None:
+            raise ValueError("A configured chain uses the configured model IDs.")
+        _, selected = agent._ordered_clients([])
     else:
-        completions = _Completions(selected["client"].chat.completions)
-        client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-    provider = {
-        **selected,
-        "client": client,
-        "model": selected["model"] if model is None else model,
-    }
+        selected = [entry for entry in agent._clients if entry["name"] == provider_name]
+    if not selected:
+        raise ValueError("The selected provider is not configured.")
+
+    attempts = _TurnAttempts()
+    providers = []
+    for entry in selected:
+        if entry["name"] == openai_responses.PROVIDER:
+            completions = _Completions(entry["client"].responses, entry["name"], attempts)
+            client = SimpleNamespace(responses=completions)
+        else:
+            completions = _Completions(entry["client"].chat.completions, entry["name"], attempts)
+            client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        providers.append({**entry, "client": client, "model": entry["model"] if model is None else model})
+
     is_codex = provider_name == codex.PROVIDER
     is_repair = case == "repair"
     schemas = repair.schemas_for_repair(agent.TOOL_SCHEMAS) if is_repair else agent.TOOL_SCHEMAS
@@ -245,16 +291,21 @@ async def run_suite(
         if not is_codex or is_repair or schema["function"]["name"] in codex.FIXTURE_NAMES
     ]
     results = {
-        "provider": selected["name"],
-        "model": provider["model"],
+        "provider": provider_name,
         "tool_names": tool_names,
         "tool_schema_count": len(tool_names),
         "pause_seconds": pause_seconds,
         "timeout_seconds": timeout_seconds,
         "turns": [],
     }
-    if provider_name in agent._GROQ_PROVIDERS and provider["model"] in agent._GROQ_REASONING_MODELS:
-        results["reasoning_effort"] = agent.config.GROQ_REASONING_EFFORT or "provider default"
+    if configured_chain:
+        results["configured_providers"] = [
+            {"provider": entry["name"], "model": entry["model"]} for entry in providers
+        ]
+    else:
+        results["model"] = providers[0]["model"]
+        if provider_name in agent._GROQ_PROVIDERS and results["model"] in agent._GROQ_REASONING_MODELS:
+            results["reasoning_effort"] = agent.config.GROQ_REASONING_EFFORT or "provider default"
     history = []
     prompts = PROMPTS
     if case is not None:
@@ -275,8 +326,7 @@ async def run_suite(
 
     with (
         ExitStack() as fixture_scope,
-        patch.object(agent, "_clients", [provider]),
-        patch.object(agent.config, "AGENT_STRONGER_PROVIDER", selected["name"]),
+        patch.object(agent, "_clients", providers),
         patch.object(agent, "_provider_cooldowns", {}),
         patch.object(agent, "_provider_overloaded_until", {}),
         patch.object(agent, "_session_loggers", {}),
@@ -287,6 +337,8 @@ async def run_suite(
         patch.object(memory, "recall_prefetch", _recall_prefetch),
         patch.object(memory_pins, "load_pinned_memories", return_value=[]),
     ):
+        if not configured_chain:
+            fixture_scope.enter_context(patch.object(agent.config, "AGENT_STRONGER_PROVIDER", provider_name))
         fixture_tools = FIXTURE_TOOLS
         if is_repair:
             root = Path(fixture_scope.enter_context(TemporaryDirectory(prefix="agent-repair-")))
@@ -303,12 +355,14 @@ async def run_suite(
         for name, prompt in prompts.items():
             if results["turns"] and pause_seconds:
                 await asyncio.sleep(pause_seconds)
-            completions.reset()
-            stronger = is_responses or provider_name in {"gemini-stronger", "openrouter-stronger"}
+            attempts.reset()
+            stronger = provider_name in {"gemini-stronger", openai_responses.PROVIDER, "openrouter-stronger"}
             events = agent.run_stream(prompt, history, stronger=stronger)
-            row, turn_messages = await _measure(events, completions, timeout_seconds, fixture_tools)
+            row, turn_messages, answering_provider = await _measure(events, attempts, timeout_seconds, fixture_tools)
+            if configured_chain:
+                row.update(provider=answering_provider, attempts=attempts.attempts)
             if is_codex:
-                await completions.completions.reset()
+                await selected[0]["client"].chat.completions.reset()
                 row["agent_completion_steps"] = row.pop("completion_calls")
             results["turns"].append({"id": name, "prompt": prompt, **row})
             if is_repair:
@@ -354,7 +408,7 @@ async def _live(provider_name, *, model, effort, case, pause_seconds, timeout_se
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True, help="Opt in to provider inference")
-    parser.add_argument("--provider", required=True, help="One configured provider name")
+    parser.add_argument("--provider", required=True, help="One configured provider name or configured-chain")
     parser.add_argument("--model", type=str.strip, help="Override the model on the selected provider")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="low",
                         help="Reasoning effort for codex-app-server")
@@ -369,6 +423,8 @@ def main():
     args = parser.parse_args()
     if args.model == "":
         parser.error("--model must be nonempty")
+    if args.provider == CONFIGURED_CHAIN and args.model is not None:
+        parser.error("--model requires selecting a single provider")
     if not math.isfinite(args.pause_seconds) or args.pause_seconds < 0:
         parser.error("--pause-seconds must be finite and nonnegative")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:

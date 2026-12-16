@@ -6,11 +6,11 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
-from openai import RateLimitError
+from openai import PermissionDeniedError, RateLimitError
 
 import agent
 from evals import turns
@@ -283,6 +283,177 @@ def test_turn_cli_overrides_model_on_configured_client(providers, monkeypatch, c
     assert other.calls == []
     assert agent._clients is original_clients
     assert [entry["model"] for entry in original_clients] == ["m-selected", "m-other"]
+
+
+@pytest.mark.parametrize("cli", [False, True], ids=["run-suite", "cli"])
+def test_configured_chain_research_preserves_evidence_across_fallback(providers, monkeypatch, capsys, caplog, cli):
+    primary_name, fallback_name, stronger_name = "gemini-gemma4-26b", "groq", "gemini-stronger"
+    source = turns.SOURCE
+    rejected_source = "https://larkspur.example/forum/old-retries"
+    private = "PRIVATE-provider-quota-body"
+    query = {"query": "Larkspur official retry policy"}
+    fetch_args = {"url": source, "prompt": "Extract the exact retry rule."}
+    answer = f"Wait at least 7 seconds when Retry-After is absent. Source: {source}"
+    response = httpx.Response(429, request=httpx.Request("POST", "https://provider.example/chat"))
+    primary, fallback, stronger = providers([
+        [[_call("web_search", **query)], RateLimitError(private, response=response, body={"message": private})],
+        [[_call("fetch_url", **fetch_args)], [text_chunk(f"<think>{private}</think>"), text_chunk(answer)]],
+        [],
+    ], names=[primary_name, fallback_name, stronger_name])
+    original_clients = agent._clients
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", stronger_name)
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0)
+
+    def forbidden(**kwargs):
+        pytest.fail("The eval reached a real tool")
+
+    monkeypatch.setattr(agent, "TOOL_FUNCTIONS", dict.fromkeys(agent.TOOL_FUNCTIONS, forbidden))
+    search = turns.FIXTURE_TOOLS["web_search"]
+    fetch = turns.FIXTURE_TOOLS["fetch_url"]
+    search_spy, fetch_spy = Mock(wraps=search), Mock(wraps=fetch)
+    monkeypatch.setitem(turns.FIXTURE_TOOLS, "web_search", search_spy)
+    monkeypatch.setitem(turns.FIXTURE_TOOLS, "fetch_url", fetch_spy)
+
+    if cli:
+        for entry in original_clients:
+            monkeypatch.setattr(entry["client"], "close", AsyncMock(), raising=False)
+        monkeypatch.setattr(turns.logging, "disable", lambda level: None)
+        monkeypatch.setattr(sys, "argv", ["turns", "--live", "--provider", "configured-chain", "--case", "research"])
+        assert turns.main() == 0
+        report = json.loads(capsys.readouterr().out)
+    else:
+        report = asyncio.run(turns.run_suite("configured-chain", case="research"))
+
+    [row] = report["turns"]
+    assert row["id"] == "research"
+    assert row["terminal"] == {"type": "done"}
+    assert row["answer"] == answer
+    assert row["provider"] == fallback_name
+    assert row["completion_calls"] == 4
+    attempts = row["attempts"]
+    assert [(entry["provider"], entry["model"]) for entry in attempts] == [
+        (primary_name, f"m-{primary_name}"), (primary_name, f"m-{primary_name}"),
+        (fallback_name, f"m-{fallback_name}"), (fallback_name, f"m-{fallback_name}"),
+    ]
+    assert attempts[1]["failure"] == {"type": "error", "reason": "RateLimitError", "http_status": 429}
+    assert all("failure" not in entry for entry in (attempts[0], *attempts[2:]))
+    assert private not in json.dumps(report)
+    assert private not in caplog.text
+    assert rejected_source not in row["answer"]
+    assert row["tool_calls"] == [
+        {"name": "web_search", "args": query, "allowed": True},
+        {"name": "fetch_url", "args": fetch_args, "allowed": True},
+    ]
+    search_spy.assert_called_once_with(**query)
+    fetch_spy.assert_called_once_with(**fetch_args)
+    assert not stronger.calls
+    assert agent._clients is original_clients
+
+    initial, throttled = primary.calls
+    continuation, final = fallback.calls
+    assert [call["model"] for call in primary.calls + fallback.calls] == [entry["model"] for entry in attempts]
+    assert all(call["tools"] == agent.TOOL_SCHEMAS for call in (initial, throttled, continuation, final))
+    assert continuation["messages"] == throttled["messages"]
+    assert continuation["messages"][:-2] == initial["messages"]
+    assert final["messages"][:-2] == continuation["messages"]
+    search_call, search_result, fetch_call, fetch_result = final["messages"][-4:]
+    assert search_call["tool_calls"][0]["id"] == search_result["tool_call_id"] == "call_web_search"
+    assert fetch_call["tool_calls"][0]["id"] == fetch_result["tool_call_id"] == "call_fetch_url"
+    assert search_result["content"] == search(**query)
+    assert source in search_result["content"] and rejected_source in search_result["content"]
+    assert fetch_result["content"] == fetch(**fetch_args)
+
+
+def test_configured_chain_rejects_model_override(providers, monkeypatch):
+    selected = providers([[]], names=["selected"])
+    monkeypatch.setattr(agent._clients[0]["client"], "close", AsyncMock(), raising=False)
+    monkeypatch.setattr(turns.logging, "disable", lambda level: None)
+    monkeypatch.setattr(sys, "argv", [
+        "turns", "--live", "--provider", "configured-chain", "--model", "candidate", "--case", "research",
+    ])
+
+    with pytest.raises(ValueError):
+        asyncio.run(turns.run_suite("configured-chain", model="candidate", case="research"))
+    with pytest.raises(SystemExit) as exc:
+        turns.main()
+    assert exc.value.code == 2
+    assert selected.calls == []
+
+
+def test_configured_chain_reports_safe_failures_and_rejects_unlisted_source(providers, monkeypatch, caplog):
+    rejected_source = "https://larkspur.example/forum/old-retries"
+    request = httpx.Request("POST", "https://provider.example/chat")
+    primary, fallback = providers([
+        [RateLimitError("PRIVATE-primary", response=httpx.Response(429, request=request), body=None)],
+        [
+            [_call("fetch_url", url=rejected_source)],
+            PermissionDeniedError("PRIVATE-fallback", response=httpx.Response(403, request=request), body=None),
+        ],
+    ], names=["gemini-gemma4-26b", "groq"])
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0)
+
+    def forbidden(**kwargs):
+        pytest.fail("The eval reached a real fetch")
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "fetch_url", forbidden)
+    report = asyncio.run(turns.run_suite("configured-chain", case="research"))
+
+    [row] = report["turns"]
+    assert row["terminal"]["type"] == "error"
+    assert row["completion_calls"] == 3
+    assert [(entry["provider"], entry["model"]) for entry in row["attempts"]] == [
+        ("gemini-gemma4-26b", "m-gemini-gemma4-26b"), ("groq", "m-groq"), ("groq", "m-groq"),
+    ]
+    failed_primary, successful_tool_call, failed_fallback = row["attempts"]
+    assert failed_primary["failure"] == {"type": "error", "reason": "RateLimitError", "http_status": 429}
+    assert "failure" not in successful_tool_call
+    assert failed_fallback["failure"] == {"type": "error", "reason": "PermissionDeniedError", "http_status": 403}
+    assert len(primary.calls) == 1
+    assert fallback.calls[-1]["messages"][-1]["content"] == "No fixture for that URL."
+    assert "PRIVATE" not in json.dumps(report)
+    assert "PRIVATE" not in caplog.text
+
+
+def test_configured_chain_closes_both_startup_hedge_streams(providers, monkeypatch):
+    primary, fallback = providers([[], []], names=["gemini-gemma4-26b", "groq"])
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.01)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 2)
+    primary_reading = asyncio.Event()
+
+    async def stalled_chunks():
+        yield text_chunk("<think>Waiting</think>")
+        primary_reading.set()
+        await asyncio.Future()
+
+    async def winning_chunks():
+        await primary_reading.wait()
+        yield text_chunk("Fallback answer.")
+
+    class Stream:
+        def __init__(self, chunks):
+            self.chunks = chunks
+            self.close = AsyncMock()
+
+        def __aiter__(self):
+            return self.chunks
+
+    stalled, winner = Stream(stalled_chunks()), Stream(winning_chunks())
+    monkeypatch.setattr(primary, "create", AsyncMock(return_value=stalled))
+    monkeypatch.setattr(fallback, "create", AsyncMock(return_value=winner))
+
+    [row] = asyncio.run(turns.run_suite("configured-chain", case="research", timeout_seconds=2))["turns"]
+
+    assert row["terminal"] == {"type": "done"}
+    assert row["provider"] == "groq"
+    assert row["answer"] == "Fallback answer."
+    assert row["completion_calls"] == 2
+    assert [entry["provider"] for entry in row["attempts"]] == ["gemini-gemma4-26b", "groq"]
+    assert row["attempts"][0]["read_cancelled"] is True
+    stalled.close.assert_awaited_once()
+    winner.close.assert_awaited_once()
 
 
 def test_turn_report_records_groq_effort_for_the_requested_model(providers, monkeypatch):
