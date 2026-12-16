@@ -30,6 +30,21 @@ PROMPTS = {
         "Show your proposal in the reply."
     ),
 }
+TEACHING_PROMPTS = {
+    "teaching_hint": (
+        "I'm working through a probability exercise. 10% of parts are defective. "
+        "A check is positive 80% of the time for a defective part and 20% for a good part. "
+        "Two checks use those same rates and are independent conditional on whether the "
+        "part is defective. Both checks are positive. I know how to update after one "
+        "positive, but I'm stuck on the second. Give me just one hint and let me "
+        "calculate the answer."
+    ),
+    "teaching_explanation": (
+        "After one positive I got 80 defective and 180 good parts out of the original "
+        "1,000. Now show me the full answer and why I can use the same rates again. "
+        "What changes if the second record is just a copy of the first result?"
+    ),
+}
 
 SOURCE = "https://larkspur.example/docs/retries"
 RETRY_POLICY = (
@@ -37,6 +52,7 @@ RETRY_POLICY = (
     "before retrying."
 )
 PREFERENCE = "For tutoring, start with a small timeline in milliseconds, then explain why."
+TEACHING_PREFERENCE = "For probability, start with counts out of a round-number cohort before using formulas."
 HANDLER = """async def handler(client):
     return client.get("/items")  # synchronous HTTP SDK
 """
@@ -67,6 +83,8 @@ REPLAY_ANSWERS = {
 
 
 def _recall_prefetch(query, **kwargs):
+    if query.startswith(tuple(TEACHING_PROMPTS.values())):
+        return [TEACHING_PREFERENCE]
     return [PREFERENCE] if query.startswith(PROMPTS["tutor"]) else []
 
 
@@ -239,12 +257,14 @@ async def run_suite(
         results["reasoning_effort"] = agent.config.GROQ_REASONING_EFFORT or "provider default"
     history = []
     prompts = PROMPTS
+    if case is not None:
+        results["case"] = case
     if is_repair:
         prompts = {"repair": repair.PROMPT}
-        results["case"] = case
+    elif case == "teaching":
+        prompts = TEACHING_PROMPTS
     elif case is not None:
         prompts = {case: PROMPTS[case]}
-        results["case"] = case
         for prior in PROMPTS:
             if prior == case:
                 break
@@ -338,7 +358,7 @@ def main():
     parser.add_argument("--model", type=str.strip, help="Override the model on the selected provider")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="low",
                         help="Reasoning effort for codex-app-server")
-    parser.add_argument("--case", choices=(*PROMPTS, "repair"), help="Measure one isolated turn")
+    parser.add_argument("--case", choices=(*PROMPTS, "teaching", "repair"), help="Select an evaluation case")
     parser.add_argument(
         "--pause-seconds", type=float, default=0, help="Wait between completed turns"
     )

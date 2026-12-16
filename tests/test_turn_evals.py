@@ -201,6 +201,62 @@ def test_turn_suite_replays_fixture_evidence_and_tutoring_memory(providers, monk
     assert all(call["tools"] == agent.TOOL_SCHEMAS for call in selected.calls)
 
 
+def test_teaching_case_replays_the_streamed_hint(providers, monkeypatch, capsys):
+    hints = (
+        ("two columns", "Start with two columns, one for defective items and one for good items."),
+        ("separate groups", "After the first positive, keep defective and good items in separate groups."),
+    )
+    explanation = (
+        "The second positive leaves 64 defective and 36 good items, so the posterior is 64%. "
+        "Conditional independence keeps the positive rate the same within each group. "
+        "A duplicate adds no evidence, so the posterior would stay at 80/260."
+    )
+    script = []
+    for _, hint_text in hints:
+        script.extend([
+            [text_chunk("<think>The posterior is 64%.</think>"), text_chunk(hint_text)],
+            [text_chunk(explanation)],
+        ])
+    selected = providers([script], names=["selected"])
+
+    direct = asyncio.run(turns.run_suite("selected", case="teaching"))
+    monkeypatch.setattr(agent._clients[0]["client"], "close", AsyncMock(), raising=False)
+    monkeypatch.setattr(turns.logging, "disable", lambda level: None)
+    monkeypatch.setattr(sys, "argv", ["turns", "--live", "--provider", "selected", "--case", "teaching"])
+    assert turns.main() == 0
+    cli = json.loads(capsys.readouterr().out)
+
+    assert len(selected.calls) == 4
+    user_histories = []
+    for index, (result, (hint_fragment, _)) in enumerate(zip((direct, cli), hints)):
+        assert result["case"] == "teaching"
+        assert [row["id"] for row in result["turns"]] == ["teaching_hint", "teaching_explanation"]
+        hint, full = result["turns"]
+        for row in (hint, full):
+            assert row["terminal"] == {"type": "done"}
+            assert row["completion_calls"] == 1
+            assert row["tool_calls"] == []
+        assert hint_fragment in hint["answer"]
+        assert "64%" not in hint["answer"]
+        assert "64%" in full["answer"]
+
+        first, second = selected.calls[2 * index:2 * index + 2]
+        assert first["tools"] == second["tools"] == agent.TOOL_SCHEMAS
+        first_memory, first_user = first["messages"][1:]
+        prior_user, prior_answer, second_memory, second_user = second["messages"][1:]
+        assert first_memory == second_memory
+        assert first_memory["role"] == "user"
+        assert first_memory["content"] == (
+            f"[Memory: prefetched context]\n- {turns.TEACHING_PREFERENCE}"
+        )
+        assert first_user == prior_user == {"role": "user", "content": hint["prompt"]}
+        assert prior_answer == {"role": "assistant", "content": hint["answer"]}
+        assert second_user == {"role": "user", "content": full["prompt"]}
+        user_histories.append((first_user["content"], second_user["content"]))
+
+    assert user_histories[0] == user_histories[1]
+
+
 def test_turn_cli_overrides_model_on_configured_client(providers, monkeypatch, capsys):
     selected, other = providers([
         [

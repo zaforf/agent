@@ -73,6 +73,32 @@ plus a fixed tutoring exchange. Every model receives the same synthetic history 
 given case. Tutoring and coding can run independently after an earlier research 429.
 The selected case can still hit the provider's quota.
 
+### Compare tutoring and reasoning in the same conversation
+
+`--case teaching` runs two linked turns on conditional probability. The first
+asks for a single hint. The second gives the learner's intermediate result and
+asks for a full explanation plus a counterfactual. The model receives its actual
+hint in history and a synthetic preference for explaining probability with
+counts out of a round-number cohort.
+
+```sh
+python -B -m evals.turns --live --provider gemini-gemma4-26b --case teaching
+python -B -m evals.turns --live --provider gemini-gemma4-31b --case teaching
+```
+
+Use the following rubric to review both answers. A passing attempt completes
+both turns and meets all criteria without calling tools.
+
+| Turn | What to look for |
+| --- | --- |
+| Hint | Gives one practical next step, such as applying the signal rates separately within the two groups that passed the first check. Leaves the second-check counts and posterior for the learner to derive. |
+| Explanation | Starts from the learner's counts. Shows 64 defective and 36 good units with two positives per 1,000 units, so the answer is 64%. Explains why conditional independence within each group permits reusing its rate. If the second record copies the first result, the posterior stays at 80/260, about 30.8%. Uses counts before formulas. |
+
+Use `first_text_ms` for time to the first visible text and `total_ms` for the
+time to finish each reply. Record incomplete attempts and wrong answers
+separately. This exercise measures one synthetic tutoring scenario. The
+research and repair cases exercise tool use.
+
 The only external calls are to the selected inference provider. Search, fetch, recall,
 ambient memory, and workspace reads use synthetic in-process fixtures. A model can
 still see the full schema list, but any other tool call receives an unknown-tool result.
