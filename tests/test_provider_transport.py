@@ -3238,7 +3238,7 @@ def test_startup_hedge_waits_for_healthy_provider_before_trying_overload_deferre
             timeline.append("healthy finished waiting")
             if healthy_fails:
                 raise httpx.ReadTimeout("healthy provider stopped sending data")
-            yield _sse_chunk(content="Fallback answer.") + b"data: [DONE]\n\n"
+            yield _sse_chunk(content="Fallback answer.", finish_reason="stop")
 
     followup = False
 
