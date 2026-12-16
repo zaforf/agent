@@ -1124,7 +1124,7 @@ async def _next_stream_chunk(iterator, deadline: float | None):
             return await anext(iterator, None)
     except TimeoutError as exc:
         if timeout.expired():
-            raise _FirstVisibleOutputTimeout() from exc
+            raise _FirstVisibleOutputTimeout() from None
         raise
 
 
@@ -2492,7 +2492,7 @@ async def run_stream(
         except (APIError, httpx.TransportError, TimeoutError) as e:
             # Stream reads can fail after successful headers, including with an
             # SDK APIError raised from a provider's error event.
-            log.warning("stream provider=%s interrupted: %s", provider, str(e) or e.__cause__ or type(e).__name__)
+            log.warning("stream provider=%s interrupted: %s", provider, e.__cause__ or e)
             reason = _provider_error_reason(e)
             explanation, hint = _PROVIDER_OUTCOMES[reason]
             label = _PROVIDER_LABELS.get(provider, "The chat provider")
