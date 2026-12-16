@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 
 import pytest
 
 import agent
-from tests.conftest import make_response, text_chunk
+from tests.conftest import make_response, text_chunk, tool_chunk
 from tools import memory_pins
 
 
@@ -44,55 +43,6 @@ def test_prefetch_returns_filtered_results(monkeypatch):
     monkeypatch.setattr("tools.memory.recall_prefetch", fake_recall_prefetch)
     results = asyncio.run(agent._prefetch_memories("what is 2+2", []))
     assert results == ["high-score memory"]
-
-
-def test_prefetch_enriches_query_with_last_assistant_turn(monkeypatch):
-    """Query sent to recall_prefetch includes the last assistant message snippet."""
-    captured = {}
-
-    def fake_recall_prefetch(query, *, top_k, threshold):
-        captured["query"] = query
-        return []
-
-    monkeypatch.setattr("tools.memory.recall_prefetch", fake_recall_prefetch)
-    history = [
-        {"role": "user", "content": "what is LaTeX?"},
-        {"role": "assistant", "content": "LaTeX is a typesetting system for math."},
-    ]
-    asyncio.run(agent._prefetch_memories("help with homework", history))
-    assert "help with homework" in captured["query"]
-    assert "LaTeX" in captured["query"]  # cross-domain bridge from last assistant turn
-
-
-def test_prefetch_skips_assistant_snippet_when_no_history(monkeypatch):
-    captured = {}
-
-    def fake_recall_prefetch(query, *, top_k, threshold):
-        captured["query"] = query
-        return []
-
-    monkeypatch.setattr("tools.memory.recall_prefetch", fake_recall_prefetch)
-    asyncio.run(agent._prefetch_memories("hello world", []))
-    assert captured["query"].strip() == "hello world"
-
-
-def test_prefetch_bounds_an_attachment_sized_query_and_keeps_the_question(monkeypatch):
-    captured = []
-    monkeypatch.setattr(
-        "tools.memory.recall_prefetch",
-        lambda query, **kwargs: captured.append(query) or ["A relevant fact"],
-    )
-    user_text = "[File: notes.txt]\n" + "irrelevant attachment content " * 20_000
-    user_text += "\nWhat do you remember about my preferred proof style?"
-    history = [{"role": "assistant", "content": "We were discussing induction."}]
-
-    result = asyncio.run(agent._prefetch_memories(user_text, history))
-
-    assert result == ["A relevant fact"]
-    assert len(captured[0].splitlines()[-1]) <= 200
-    assert len(captured[0]) <= 2_201
-    assert "What do you remember about my preferred proof style?" in captured[0]
-    assert "We were discussing induction." in captured[0]
 
 
 def test_prefetch_skips_an_empty_query(monkeypatch):
@@ -132,21 +82,186 @@ def test_prefetch_disabled_skips_memory_store(monkeypatch):
     assert calls == []
 
 
-def test_prefetch_timeout_does_not_block_turn(monkeypatch):
-    def slow_recall(*args, **kwargs):
-        time.sleep(0.2)
-        return ["late memory"]
+_RECALLED_FACT = "Use the campus accessibility directory."
 
-    monkeypatch.setattr("tools.memory.recall_prefetch", slow_recall)
-    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_TIMEOUT_S", 0.01)
+
+@pytest.fixture
+def recall_queries(monkeypatch):
+    queries = []
+    monkeypatch.setattr(
+        "tools.memory.recall_prefetch",
+        lambda query, **kwargs: queries.append(query) or [_RECALLED_FACT],
+    )
+    return queries
+
+
+@pytest.fixture(params=[False, True], ids=["chat", "stream"])
+def run_turn(request, providers):
+    streaming = request.param
+
+    async def run(user_content, history, *, tool_name=None):
+        reply = "Here is what I found."
+        script = [[text_chunk(reply)]] if streaming else [make_response(reply)]
+        if tool_name:
+            tool_reply = (
+                [tool_chunk(0, "lookup", tool_name, "{}")] if streaming
+                else make_response(tool_calls=[{"id": "lookup", "name": tool_name}])
+            )
+            script.insert(0, tool_reply)
+        provider = providers([script])
+        if streaming:
+            events = [event async for event in agent.run_stream(user_content, history)]
+            assert events[-1]["type"] == "done"
+            turn = events[-1]["turn_messages"]
+        else:
+            _, _, turn, _ = await agent.run(user_content, history)
+        assert turn[-1] == {"role": "assistant", "content": reply}
+        return turn, provider.calls
+
+    return run
+
+
+@pytest.mark.parametrize("prior_typed_text", [True, False], ids=["prior-typed-text", "prior-file-only"])
+def test_followup_prefetch_grounds_query_in_nearest_turn(
+    monkeypatch, run_turn, recall_queries, prior_typed_text,
+):
+    request = "right, but find the exact person and why"
+    opening = "Who oversees accessibility for lecture recordings?"
+    ending = "I'm asking about North Campus."
+    reply = "I can look that up."
+    file_text = "Archived inventory ledger."
+    previous_user = [{"type": "text", "text": f"[File: inventory.txt]\n{file_text}"}]
+    if prior_typed_text:
+        previous_user.append({"type": "text", "text": f"{opening} " + "Background. " * 60 + ending})
+    history = [
+        {"role": "user", "content": "Where can I get a parking permit?"},
+        {"role": "assistant", "content": "Try the garage office."},
+        {"role": "user", "content": previous_user},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "prior-lookup", "type": "function",
+            "function": {"name": "lookup_directory", "arguments": "{}"},
+        }]},
+        {"role": "tool", "tool_call_id": "prior-lookup", "content": "Unverified vendor directory."},
+        {"role": "assistant", "content": reply},
+    ]
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "lookup_directory", lambda: "Directory entry found.")
+    turn, calls = asyncio.run(run_turn(request, history, tool_name="lookup_directory"))
+    user = {"role": "user", "content": request}
+    assert len(calls) == 2
+    assert calls[0]["messages"][-2:] == [agent._memories_user_block([_RECALLED_FACT]), user]
+    assert [message["role"] for message in turn] == ["user", "assistant", "tool", "assistant"]
+    assert turn[0] == user
+    assert all(_RECALLED_FACT not in (message.get("content") or "") for message in turn)
+
+    (query,) = recall_queries
+    assert query.startswith(request)
+    user_snippet, assistant_snippet = query[len(request):].rsplit(reply, 1)
+    assert not assistant_snippet.strip()
+    user_snippet = user_snippet.strip()
+    if prior_typed_text:
+        assert user_snippet.startswith(opening)
+        assert user_snippet.endswith(ending)
+        assert len(user_snippet) <= 400
+    else:
+        assert not user_snippet
+    for unrelated in ("parking permit", "garage office", "vendor directory", file_text):
+        assert unrelated not in query
+
+
+@pytest.mark.parametrize(
+    "length,previous_reply",
+    [(400, ""), (401, ""), (2_401, "I can check. " * 30)],
+    ids=["short-boundary", "above-boundary", "long-current"],
+)
+def test_prefetch_limits_current_text_and_previous_user_context(
+    run_turn, recall_queries, length, previous_reply,
+):
+    head = "Review the proposal."
+    tail = "Focus on the final paragraph."
+    request = head + "x" * (length - len(head) - len(tail)) + tail
+    previous_user = "Who runs the campus archive?"
+    older_reply = "I can ask the librarian."
+    history = [
+        {"role": "user", "content": "What are the library hours?"},
+        {"role": "assistant", "content": older_reply},
+        {"role": "user", "content": previous_user},
+        {"role": "assistant", "content": previous_reply},
+    ]
+    _, calls = asyncio.run(run_turn(request, history))
+
+    assert calls[0]["messages"][-1]["content"] == request
+    (query,) = recall_queries
+    assert older_reply not in query
+    if previous_reply:
+        query, prefix, rest = query.partition("I can check.")
+        assert prefix
+        assert len((prefix + rest).strip()) <= 200
+        query = query.rstrip()
+    if length == 400:
+        assert query.startswith(request)
+        assert query[len(request):].strip() == previous_user
+    elif length == 401:
+        assert query == request
+    else:
+        assert len(query) <= 2_000
+        assert query.startswith(request[:400])
+        assert query.endswith(tail)
+        assert previous_user not in query
+
+
+@pytest.mark.parametrize("has_typed_text", [True, False], ids=["typed-text", "file-only"])
+def test_attachment_prefetch_uses_typed_text_or_bounded_file_text(
+    run_turn, recall_queries, has_typed_text,
+):
+    opening = "Inventory ledger."
+    ending = "Final entry: microscopes."
+    attachment = f"[File: ledger.txt]\n{opening} " + "Unrelated inventory data. " * 300 + ending
+    typed_text = "What do you remember about my preferred proof style?"
+    user_content = [{"type": "text", "text": attachment}]
+    if has_typed_text:
+        user_content.append({"type": "text", "text": typed_text})
+    expected_content = [part.copy() for part in user_content]
+    _, calls = asyncio.run(run_turn(user_content, []))
+
+    assert calls[0]["messages"][-1] == {"role": "user", "content": expected_content}
+    (query,) = recall_queries
+    if has_typed_text:
+        assert query == typed_text
+    else:
+        assert len(query) <= 2_000
+        assert opening in query
+        assert query.endswith(ending)
+
+
+def test_followup_prefetch_uses_the_existing_deadline(monkeypatch, run_turn):
+    release = threading.Event()
+    queries = []
+
+    def blocked_recall(query, **kwargs):
+        queries.append(query)
+        release.wait(timeout=2)
+        return ["Late memory."]
+
+    monkeypatch.setattr("tools.memory.recall_prefetch", blocked_recall)
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_TIMEOUT_S", 0.05)
+    request = "And who is responsible?"
+    history = [
+        {"role": "user", "content": "Who runs the campus archive?"},
+        {"role": "assistant", "content": "I can look that up."},
+    ]
+
     async def probe():
-        started = time.perf_counter()
-        result = await agent._prefetch_memories("anything", [])
-        return result, time.perf_counter() - started
+        try:
+            return await asyncio.wait_for(run_turn(request, history), timeout=1)
+        finally:
+            release.set()
 
-    results, elapsed = asyncio.run(probe())
-    assert results == []
-    assert elapsed < 0.1
+    turn, calls = asyncio.run(probe())
+
+    assert len(queries) == 1
+    assert calls[0]["messages"][1:] == [*history, turn[0]]
+    assert [message["role"] for message in turn] == ["user", "assistant"]
+    assert turn[0]["content"] == request
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
@@ -199,7 +314,11 @@ def test_turn_prefetch_reads_fresh_pins_and_keeps_context_ephemeral(
     asyncio.run(run_turns())
     assert semantic_calls == [
         ("Who handles Canvas at my university?", 3, agent.config.MEMORY_PREFETCH_THRESHOLD),
-        ("How should I start this proof?\nContact campus support.", 3, agent.config.MEMORY_PREFETCH_THRESHOLD),
+        (
+            "How should I start this proof?\nWho handles Canvas at my university?\nContact campus support.",
+            3,
+            agent.config.MEMORY_PREFETCH_THRESHOLD,
+        ),
     ]
 
 

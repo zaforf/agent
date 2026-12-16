@@ -1596,11 +1596,51 @@ _TELEGRAM_FORMAT_APPEND = (
 )
 
 
-# The flattened user turn can include whole uploads, followed by the actual
-# question. Keep its opening context and ending question for the memory query.
 _MEMORY_QUERY_MAX_USER_CHARS = 2_000
-_MEMORY_QUERY_HEAD_CHARS = 400
+_MEMORY_QUERY_PRIOR_USER_CHARS = 400
+_MEMORY_QUERY_PRIOR_ASSISTANT_CHARS = 200
 _PIN_PREFETCH_TIMEOUT_S = 0.25
+
+
+def _memory_query_user_text(content: str | list, *, use_file_text: bool = False) -> str:
+    """Prefer typed text in the multipart format assembled by the chat API."""
+    if isinstance(content, str):
+        return content.strip()
+    typed = " ".join(
+        part["text"] for part in content
+        if isinstance(part, dict) and part.get("type") == "text" and not part["text"].startswith("[File: ")
+    ).strip()
+    if not typed and use_file_text:
+        return _user_content_as_text(content).strip()
+    return typed
+
+
+def _bound_memory_query_text(text: str, limit: int, head: int) -> str:
+    if len(text) <= limit:
+        return text
+    tail = limit - head - 1
+    return f"{text[:head]}\n{text[-tail:]}"
+
+
+def _memory_query(user_content: str | list, history: list[dict]) -> str:
+    current = _memory_query_user_text(user_content, use_file_text=True)
+    prior_user = ""
+    prior_reply = None
+    for message in reversed(history):
+        role = message.get("role")
+        content = message.get("content") or ""
+        if role == "user":
+            if len(current) <= _MEMORY_QUERY_PRIOR_USER_CHARS:
+                prior_user = _memory_query_user_text(content)
+            break
+        if role == "assistant" and not message.get("tool_calls") and prior_reply is None:
+            prior_reply = _user_content_as_text(content).strip()
+
+    return "\n".join(filter(None, (
+        _bound_memory_query_text(current, _MEMORY_QUERY_MAX_USER_CHARS, 400),
+        _bound_memory_query_text(prior_user, _MEMORY_QUERY_PRIOR_USER_CHARS, 200),
+        (prior_reply or "")[:_MEMORY_QUERY_PRIOR_ASSISTANT_CHARS],
+    )))
 
 
 async def _read_prefetch_memories(
@@ -1616,7 +1656,7 @@ async def _read_prefetch_memories(
     return []
 
 
-async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
+async def _prefetch_memories(user_content: str | list, history: list[dict]) -> list[str]:
     """Fetch independent pin and semantic context before the first model call."""
     timeout = config.MEMORY_PREFETCH_TIMEOUT_S
     if not config.MEMORY_PREFETCH_ENABLED or timeout <= 0:
@@ -1624,27 +1664,9 @@ async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
 
     from tools.memory import recall_prefetch
 
-    current_text = user_text.strip()
-    if len(current_text) > _MEMORY_QUERY_MAX_USER_CHARS:
-        tail_chars = _MEMORY_QUERY_MAX_USER_CHARS - _MEMORY_QUERY_HEAD_CHARS - 1
-        current_text = (
-            current_text[:_MEMORY_QUERY_HEAD_CHARS]
-            + "\n"
-            + current_text[-tail_chars:]
-        )
-    query_parts = [current_text] if current_text else []
-    for msg in reversed(history):
-        if msg.get("role") == "assistant":
-            txt = msg.get("content") or ""
-            if isinstance(txt, list):
-                txt = " ".join(b.get("text", "") for b in txt if isinstance(b, dict))
-            snippet = txt.strip()[:200]
-            if snippet:
-                query_parts.append(snippet)
-            break
-    if not query_parts:
+    query = _memory_query(user_content, history)
+    if not query:
         return []
-    query = "\n".join(query_parts)
 
     def load_pins() -> list[str]:
         from tools.memory_pins import load_pinned_memories
@@ -1864,7 +1886,7 @@ async def run(
     history = _sanitize_history(history)
     _user_text = _user_content_as_text(user_content)
     system_prompt = _build_system_prompt(output_channel=output_channel)
-    prefetched = await _prefetch_memories(_user_text, history)
+    prefetched = await _prefetch_memories(user_content, history)
     mem_block = [_memories_user_block(prefetched)] if prefetched else []
     messages = [
         {"role": "system", "content": system_prompt},
@@ -2021,7 +2043,7 @@ async def run_stream(
     else:
         if config.MEMORY_PREFETCH_ENABLED:
             yield {"type": "memory_prefetch_started"}
-        prefetched = await _prefetch_memories(_user_text, history)
+        prefetched = await _prefetch_memories(user_content, history)
     mem_block = [_memories_user_block(prefetched)] if prefetched else []
     if prefetched:
         yield {"type": "memory_prefetch", "count": len(prefetched), "memories": prefetched}
