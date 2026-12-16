@@ -124,17 +124,13 @@ SCHEMAS = [
         "function": {
             "name": "remember",
             "description": (
-                "Store a durable fact to long-term memory. "
-                "Prefer atomic memories: one distinct fact/preference per call unless multiple points are inseparable. "
-                "ONLY call for facts worth recalling in a completely different future conversation: "
-                "user's name, skills, ongoing projects, strong preferences, important context. "
-                "Do NOT store: what was asked in this conversation, temporary context, "
-                "things already in memory, or trivial facts."
+                "Store durable, grounded facts. Prefer atomic memories (one distinct fact/preference per call "
+                "unless inseparable). Skip Q&A, transient context and duplicates."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "content": {"type": "string", "description": "The durable fact to store"},
+                    "content": {"type": "string", "description": "Stored verbatim"},
                     "category": {
                         "type": "string",
                         "enum": ["user", "preference", "fact", "project"],
@@ -148,11 +144,11 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "Search long-term memory for relevant context before answering.",
+            "description": "Recall up to 5 relevant memories before answering.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "What to search for"}
+                    "query": {"type": "string", "description": "Entities and intent"}
                 },
                 "required": ["query"],
             },
@@ -162,7 +158,7 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "list_memories",
-            "description": "List all stored memories. Use to check what you know before adding duplicates.",
+            "description": "List memories with IDs and categories.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -170,11 +166,11 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "delete_memory",
-            "description": "Delete a specific memory by its ID (first 8 chars from list_memories).",
+            "description": "Delete one memory.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "memory_id": {"type": "string", "description": "Full memory ID to delete"}
+                    "memory_id": {"type": "string", "description": "Full ID from list_memories"}
                 },
                 "required": ["memory_id"],
             },

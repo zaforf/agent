@@ -768,17 +768,11 @@ async def _call_stream(messages: list[dict], *, interrupted_providers: set[str])
 def _tool_docs() -> str:
     return (
         "## Tool usage\n"
-        "Use native API function/tool_calls only (no XML or fenced tool syntax).\n"
-        "You may emit multiple tool_calls in one assistant message only when every call is "
-        "read-only discovery (e.g. several workspace_read / workspace_grep / lsp_outline / "
-        "lsp_go_to_definition / lsp_find_references / lsp_workspace_symbols / lsp_hover / lsp_definition_for_symbol / web_search / fetch_url / "
-        "youtube_transcript / recall / list_memories together). Prefer that batch when the calls are "
-        "independent (none needs another tool's return to choose its arguments); if you must read A "
-        "before you can decide B's args, call A first, then batch the rest. For writes, shell session, or "
-        "memory mutations, emit one tool call per message and wait for its result before the next.\n"
-        "For Python symbols prefer lsp_*; for plain-text or non-Python discovery use workspace_grep.\n"
-        "Never emit empty arguments: every required field must be present in the tool JSON; prose does not substitute for arguments. After missing-argument errors, fix fields—do not retry `{}` or the same empty pattern.\n"
-        "For code edits, use workspace_search_replace as primary. Keep replacements narrow and surgical: use short, unique old_string snippets around only the target lines. Avoid whole-file old/new payloads unless the user explicitly asks for a full rewrite. It is okay to use multiple sequential calls when each call is thoughtful and based on fresh file state. Do not repeat identical failing calls; after a failure, change snippet or strategy.\n"
+        "Use native tool_calls only. Batch independent read-only calls. If a call needs another's result, wait. "
+        "Run writes, shell commands, and memory mutations one at a time.\n"
+        "Supply required fields in the tool JSON. Use {} only for tools with no required fields. "
+        "For workspace_search_replace use a short, unique snippet read from the file. "
+        "Do not repeat identical failing calls.\n"
     )
 
 
@@ -871,11 +865,7 @@ def _memories_user_block(memories: list[str]) -> dict:
 
 
 def _build_system_prompt(*, output_channel: str = "default") -> str:
-    # Inject today's date so the model has a concrete present to reason
-    # against its January 2025 training cutoff. Without this anchor,
-    # "post-cutoff" stays abstract and the model's RLHF-trained reflex to
-    # disclaim recent info as possible hallucination tends to fire even on
-    # tool-grounded data. See DESIGN §10.
+    # Anchor current claims without assuming a single cutoff for every model.
     today = datetime.date.today().strftime("%A %Y-%m-%d")
     base = config.SYSTEM_PROMPT_PATH.read_text()
     out = f"Today's date: {today}\n\n{base}\n\n{_tool_docs()}"

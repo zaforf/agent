@@ -1025,25 +1025,22 @@ SCHEMAS: list[dict] = [
         "function": {
             "name": "lsp_go_to_definition",
             "description": (
-                "Python: jump from a position in a file to where that name is defined. "
-                "Use 1-based line and column like `workspace_grep` / `workspace_read` line labels. "
-                "On `def` / `async def` / `class` lines, `column=1` targets the defined name; "
-                "otherwise the tool snaps to a nearby non-keyword identifier. Optional `symbol` "
-                "disambiguates busy lines. Returns a short source snippet for in-workspace definitions."
+                "Find a Python definition with a workspace snippet. Snap column 1 on def/async def/class to its name. "
+                "Else snap to a nearby identifier."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative file path"},
-                    "line": {"type": "integer", "description": "1-based line number"},
+                    "path": {"type": "string", "description": "From shell cwd"},
+                    "line": {"type": "integer", "description": "1-based line"},
                     "column": {
                         "type": "integer",
-                        "description": "1-based column on that line (default 1 = line start)",
+                        "description": "1-based column",
                         "default": 1,
                     },
                     "symbol": {
                         "type": "string",
-                        "description": "Optional exact identifier on that line (disambiguation)",
+                        "description": "Exact identifier on line",
                     },
                 },
                 "required": ["path", "line"],
@@ -1055,9 +1052,8 @@ SCHEMAS: list[dict] = [
         "function": {
             "name": "lsp_find_references",
             "description": (
-                "Python: list references in the workspace to the symbol at (1-based line, column). "
-                "Same snapping rules as `lsp_go_to_definition` (`def`/`class` line column 1 → defined name; "
-                "optional `symbol`). Results are capped."
+                f"Find up to {_MAX_REFERENCES} Python references in the workspace. "
+                "Same path and cursor rules as lsp_go_to_definition."
             ),
             "parameters": {
                 "type": "object",
@@ -1067,12 +1063,12 @@ SCHEMAS: list[dict] = [
                     "column": {"type": "integer", "default": 1},
                     "include_declaration": {
                         "type": "boolean",
-                        "description": "Include the definition site in results",
+                        "description": "Include definition",
                         "default": True,
                     },
                     "symbol": {
                         "type": "string",
-                        "description": "Optional exact identifier on that line (disambiguation)",
+                        "description": "Exact identifier on line",
                     },
                 },
                 "required": ["path", "line"],
@@ -1084,9 +1080,8 @@ SCHEMAS: list[dict] = [
         "function": {
             "name": "lsp_outline",
             "description": (
-                "Python: structured outline (classes, functions, methods, fields, etc.) for one `.py` "
-                "file with line numbers—without reading the whole file. Local variables and literal "
-                "symbol kinds are omitted to reduce noise."
+                f"Python outline with signatures and lines (max {_MAX_OUTLINE_LINES} rows, skips locals/literals). "
+                "Path from shell cwd."
             ),
             "parameters": {
                 "type": "object",
@@ -1100,14 +1095,12 @@ SCHEMAS: list[dict] = [
         "function": {
             "name": "lsp_workspace_symbols",
             "description": (
-                "Python: search symbols by name substring across the project (min 2 characters). "
-                "Use to find likely files before opening them. Falls back to grep when the LSP "
-                "index is still warming up."
+                f"Find project Python symbols (max {_MAX_WORKSPACE_SYMBOLS}, grouped by kind). Grep fallback during indexing."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Symbol name substring (min 2 chars)"},
+                    "query": {"type": "string", "description": "Name substring (min 2 chars)"},
                 },
                 "required": ["query"],
             },
@@ -1118,24 +1111,21 @@ SCHEMAS: list[dict] = [
         "function": {
             "name": "lsp_hover",
             "description": (
-                "Python: return Pyright's type signature and documentation for the symbol at "
-                "(1-based line, column). Use to inspect a type, read a function signature with "
-                "full type annotations, or view a docstring — without opening the defining file. "
-                "Same coordinate and snapping rules as `lsp_go_to_definition`."
+                "Pyright type, signature and docstring. Snaps like lsp_go_to_definition."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative file path"},
-                    "line": {"type": "integer", "description": "1-based line number"},
+                    "path": {"type": "string", "description": "From shell cwd"},
+                    "line": {"type": "integer", "description": "1-based line"},
                     "column": {
                         "type": "integer",
-                        "description": "1-based column (default 1 = snaps to nearest identifier)",
+                        "description": "1-based column",
                         "default": 1,
                     },
                     "symbol": {
                         "type": "string",
-                        "description": "Optional exact identifier on that line (disambiguation)",
+                        "description": "Exact identifier on line",
                     },
                 },
                 "required": ["path", "line"],
@@ -1146,16 +1136,11 @@ SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "lsp_definition_for_symbol",
-            "description": (
-                "Python: find a named symbol and return its definition snippet in one call — "
-                "replaces the two-step lsp_workspace_symbols → lsp_go_to_definition pattern. "
-                "Pass the exact symbol name (e.g. `_sanitize_history`, `_StreamTurnState`). "
-                "Returns the definition source lines directly."
-            ),
+            "description": "Get Python definition snippets by exact name in one call.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Exact symbol name to look up"},
+                    "name": {"type": "string", "description": "Exact name (min 2 chars)"},
                 },
                 "required": ["name"],
             },

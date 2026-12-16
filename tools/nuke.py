@@ -24,17 +24,13 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "nuke_chat",
-            "description": (
-                "Reset the current chat history to a single assistant summary message. "
-                "Use only when history bloat is hurting performance. Pass a concise but sufficient "
-                "summary of everything important for continuing the conversation."
-            ),
+            "description": "Replace history with one assistant summary only when long history hurts performance.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "summary": {
                         "type": "string",
-                        "description": "Sufficient continuation summary for the next turns",
+                        "description": "Nonempty summary for continuing the chat",
                     }
                 },
                 "required": ["summary"],
