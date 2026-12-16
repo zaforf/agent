@@ -271,6 +271,7 @@ def provider_client(monkeypatch, tmp_db):
     monkeypatch.setattr(agent.config, "PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", 10)
     monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0, raising=False)
     monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setattr(agent.config, "DEBUG_LOGGING", False)
     monkeypatch.setattr(agent.config, "TELEGRAM_BOT_TOKEN", "")
     monkeypatch.setattr(main, "_cache", {})
     monkeypatch.setattr(main, "_active_stream_turns", {})
@@ -758,13 +759,14 @@ def _lookup(stream, query="Austin"):
     return _tool_call_response(stream, call_id=f"lookup-{query}", name="web_search", arguments={"query": query})
 
 
+def _native_call(call_id, name, arguments):
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
 def _tool_call_response(
     stream, *, call_id, name, arguments, stream_finish_reason="tool_calls", extra_content=None, reasoning=None,
 ):
-    call = {
-        "id": call_id, "type": "function",
-        "function": {"name": name, "arguments": json.dumps(arguments)},
-    }
+    call = _native_call(call_id, name, arguments)
     if extra_content is not None:
         call["extra_content"] = extra_content
     reasoning_fields = {} if reasoning is None else {"reasoning": reasoning}
@@ -2722,6 +2724,200 @@ def test_short_quota_recovers_after_fallback_stream_interrupts(provider_client, 
     ]
 
 
+def _stop_after_tool_result(client, session_id, release, *, provider_waiting=None, **request):
+    async def scenario():
+        observed = asyncio.Event()
+
+        async def observe_app(scope, receive, send):
+            async def observe_send(message):
+                body = message.get("body", b"")
+                if body.startswith(b"data: ") and json.loads(body[6:])["type"] == "tool_result":
+                    observed.set()
+                await send(message)
+
+            await main.app(scope, receive, observe_send)
+
+        transport = httpx.ASGITransport(app=observe_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            turn = asyncio.create_task(api.post("/chat/stream", json={"session_id": session_id, **request}))
+            try:
+                await asyncio.wait_for(observed.wait(), timeout=2)
+                if provider_waiting is not None:
+                    await asyncio.wait_for(provider_waiting.wait(), timeout=2)
+                cancel = await api.post("/chat/stream/cancel", json={"session_id": session_id})
+                assert cancel.status_code == 200
+                assert cancel.json() == {"cancelled": True}
+                response = await asyncio.wait_for(turn, timeout=2)
+            finally:
+                release.set()
+                if not turn.done():
+                    await asyncio.wait_for(turn, timeout=2)
+
+        assert response.status_code == 200, response.text
+        return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+    return client.portal.call(scenario)
+
+
+def _stopped_tool_result(client, session_id, user, call):
+    history = db.get_history(session_id)
+    assert db.get_turn_count(session_id) == 1
+    assert history[0] == user
+    footer = history[-1]
+    assert footer["role"] == "assistant"
+    assert footer["content"] == "**Stopped by user.**"
+    assert not footer.get("_failed")
+
+    response = client.get(f"/sessions/{session_id}/history")
+    assert response.status_code == 200
+    display = response.json()
+    assert display["active"] is False
+    assert "recoverable_turn_id" not in display
+    assert display["messages"][-1]["content"] == footer["content"]
+    return _native_tool_result(history[1:-1], call)
+
+
+def _native_tool_result(messages, call):
+    assistant, tool = messages
+    assert assistant["role"] == "assistant"
+    assert assistant["tool_calls"] == [call]
+    assert tool["role"] == "tool"
+    assert tool["name"] == call["function"]["name"]
+    assert tool["tool_call_id"] == call["id"]
+    return tool["content"]
+
+
+def _assert_followup_replays_evidence(client, session_id, requests, user, call, result):
+    followup = "What did you find out from the previous request?"
+    previous_request_count = len(requests)
+    events = _stream_turn(client, session_id, message=followup)
+    assert events[-1]["type"] == "done", events
+    assert len(requests) == previous_request_count + 1
+    replay = [
+        message for message in requests[-1] if message["role"] in {"user", "tool"} or message.get("tool_calls")
+    ]
+    assert replay[0] == user
+    assert replay[-1] == {"role": "user", "content": followup}
+    assert _native_tool_result(replay[1:-1], call) == result
+
+
+@pytest.mark.usefixtures("tmp_system_prompt")
+def test_stop_after_completed_tool_preserves_question_attachment_and_evidence(provider_client, monkeypatch):
+    client, install = provider_client
+    session_id = "stop-after-completed-tool"
+    question = "What does the library page say about its hours?"
+    attachment = {"type": "text", "filename": "note.txt", "content": "Check the main library."}
+    args = {"url": "https://library.test/hours"}
+    call = _native_call("fetch-library", "fetch_url", args)
+    page_prefix = "The main library closes at 8 p.m.\n"
+    pagination = "[… 2,000 more chars — call fetch_url with offset=12000 to continue]"
+    result = page_prefix + "Library policies.\n" * 700 + "\n" + pagination
+    fetches = []
+    requests = []
+    waiting_for_answer = asyncio.Event()
+    release_answer = asyncio.Event()
+
+    class HeldAnswer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            waiting_for_answer.set()
+            await release_answer.wait()
+            yield b"data: [DONE]\n\n"
+
+    def fetch(url):
+        fetches.append(url)
+        return result
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            return _tool_call_response(True, call_id=call["id"], name="fetch_url", arguments=args)
+        if len(requests) == 2:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=HeldAnswer())
+        return _answer(answer="The main library closes at 8 p.m.", stream_finish_reason="stop")
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "fetch_url", fetch)
+    monkeypatch.setattr(agent, "summarize_gemma", lambda *args: "")
+    install(handler, primary_only=True)
+    events = _stop_after_tool_result(
+        client, session_id, release_answer, provider_waiting=waiting_for_answer,
+        message=question, attachments=[attachment],
+    )
+
+    initial, interrupted = requests
+    assert _native_tool_result(interrupted[len(initial):], call) == result
+    assert [event["result"] for event in events if event["type"] == "tool_result"] == [result]
+
+    user = {"role": "user", "content": [
+        {"type": "text", "text": "[File: note.txt]\nCheck the main library."},
+        {"type": "text", "text": question},
+    ]}
+    stored_user = {**user, "_display_files": [{"type": "text", "filename": "note.txt"}]}
+    saved = _stopped_tool_result(client, session_id, stored_user, call)
+    assert len(saved) <= 8_000
+    assert saved.startswith(page_prefix)
+    assert "truncat" in saved.casefold()
+    assert pagination in saved
+    assert events[-1] == {"type": "cancelled", "retained": True}
+    _assert_followup_replays_evidence(client, session_id, requests, user, call, saved)
+    assert fetches == [args["url"]]
+
+
+@pytest.mark.usefixtures("tmp_system_prompt")
+def test_stop_during_parallel_batch_replays_only_completed_call(provider_client, monkeypatch):
+    client, install = provider_client
+    session_id = "stop-during-parallel-tools"
+    user = {"role": "user", "content": "Compare the two notes."}
+    pending = _native_call("read-first", "workspace_read", {"path": "first.txt"})
+    completed = _native_call("read-second", "workspace_read", {"path": "second.txt"})
+    result = "The second note reports 24 items."
+    requests = []
+    pending_started = asyncio.Event()
+    pending_cancelled = asyncio.Event()
+    release_pending = asyncio.Event()
+
+    async def read(name, args):
+        assert name == "workspace_read"
+        if args["path"] == "second.txt":
+            await pending_started.wait()
+            return result
+        assert args["path"] == "first.txt"
+        pending_started.set()
+        try:
+            await release_pending.wait()
+        except asyncio.CancelledError:
+            pending_cancelled.set()
+            raise
+        return "The first note reports 39 items."
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"},
+                content=_sse_chunk(tool_calls=[{"index": 0, **pending}, {"index": 1, **completed}])
+                + _sse_chunk(finish_reason="tool_calls") + b"data: [DONE]\n\n",
+            )
+        return _answer(answer=result, stream_finish_reason="stop")
+
+    monkeypatch.setattr(agent.config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    monkeypatch.setattr(agent, "_run_tool_async", read)
+    install(handler, primary_only=True)
+    events = _stop_after_tool_result(client, session_id, release_pending, message=user["content"])
+
+    assert pending_cancelled.is_set()
+    assert len(requests) == 1
+    assert [event["tool_call_id"] for event in events if event["type"] == "tool_call"] == [
+        pending["id"], completed["id"],
+    ]
+    assert [event for event in events if event["type"] == "tool_result"] == [
+        {"type": "tool_result", "tool_call_id": completed["id"], "name": "workspace_read", "result": result},
+    ]
+    assert _stopped_tool_result(client, session_id, user, completed) == result
+    assert events[-1] == {"type": "cancelled", "retained": True}
+    _assert_followup_replays_evidence(client, session_id, requests, user, completed, result)
+
+
+@pytest.mark.usefixtures("tmp_system_prompt")
 def test_cancel_stream_during_short_quota_wait(provider_client, quota_timeline, monkeypatch):
     client, install = provider_client
     timeline, _ = quota_timeline
@@ -2771,14 +2967,18 @@ def test_cancel_stream_during_short_quota_wait(provider_client, quota_timeline, 
 
         assert response.status_code == 200
         events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
-        assert events[-1]["type"] == "cancelled"
-        assert db.get_history(session_id) == []
+        return events[-1]
 
     install(handler, primary_only=True)
-    client.portal.call(scenario)
+    terminal = client.portal.call(scenario)
     assert timeline == [
         ("request", "primary.test"), ("tool", "Austin"), ("request", "primary.test"), ("sleep", 5),
     ]
+    assert _stopped_tool_result(
+        client, session_id, {"role": "user", "content": "hello"},
+        _native_call("lookup-Austin", "web_search", {"query": "Austin"}),
+    ) == "Search results for Austin."
+    assert terminal == {"type": "cancelled", "retained": True}
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])

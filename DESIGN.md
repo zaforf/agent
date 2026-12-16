@@ -537,13 +537,13 @@ until the response is complete.
 | `thinking_done` | *(none)* | An inline thinking block closed |
 | `tool_call` | `tool_call_id: str`, `name: str`, `args: dict` | A tool is about to be called |
 | `tool_result` | `tool_call_id: str`, `name: str`, `result: str` | Tool execution completed. Parallel results can arrive out of call order. |
-| `cancelled` | *(none)* | Stream was cancelled server-side (via `/chat/stream/cancel`) |
+| `cancelled` | optional `retained: true` | Stream was cancelled server-side. When present, `retained` confirms SQLite saved the interrupted turn. |
 | `done` | `provider: str`, `turn_messages: list` | Turn complete; `turn_messages` is the full history slice |
 | `error` | `detail: str` | Unrecoverable error |
 
 After a successful turn, `main.py` extends the per-session in-memory cache and fills in the **pending** SQLite row via `update_turn_messages` (`_persist_stream_turn` runs in the stream producer’s `finally`, so this still happens if the browser disconnects mid-stream).
 
-**Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message. Intentional cancellation deletes the pending row.
+**Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message.
 
 **Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results, conversation context, and the failed turn's stronger selection. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. The completion event follows a successful SQLite write. If recovery fails, is stopped, or the reply cannot be saved, the server releases the reservation so the original failure can be retried. Older rows without the failure marker are displayed normally.
 
@@ -562,9 +562,10 @@ The composer keeps its draft while history loads during a session switch. Submis
 Cancellation semantics:
 
 - `main.py` tracks one active streaming producer task per `session_id`.
-- `POST /chat/stream/cancel` calls `task.cancel()` for that session and returns `{cancelled: true}` when a live stream existed.
-- On cancellation, each attached SSE stream emits `{"type":"cancelled"}` and exits.
-- Cancellation deletes the pending row. If the cancelled stream was a recovery, the original failed turn stays in history.
+- `POST /chat/stream/cancel` requests cancellation once and returns `{cancelled: true}` while a live stream is stopping.
+- An explicit Stop on a normal chat retains the original input, any visible reply text, and complete tool exchanges that reached the server's stream producer. History ends with **Stopped by user.** and provides the saved work to the next turn. Tools are never replayed on Stop. A call without a result is omitted from the saved trace. Large results use the 8,000-character history limit with a truncation notice and any fetch pagination note. Stopping requires no model request to summarize the saved output.
+- If the chat produced neither visible text nor a completed exchange, Stop deletes its pending row. If Stop interrupted a recovery, the original failed turn stays in history.
+- Attached SSE readers receive `{"type":"cancelled"}` after the producer settles history. Successful retention adds `"retained":true` to that event.
 
 ---
 
@@ -601,7 +602,7 @@ When a `tool_call` event arrives mid-stream:
 
 This guarantees text → tool → text ordering is reflected in the DOM regardless of what arrives when.
 
-If an accepted regular chat stream ends or its body read fails before `done`, `error`, or `cancelled`, the browser shows all received reply text and polls `GET /sessions/{id}/history`. When the turn finishes, it replaces the feed with the saved history, including tool steps. The original submission runs once. The composer remains editable, keeps its draft, and resumes sending after the history renders. An explicit Stop skips reconnecting, and switching sessions discards the old poll. A connection failure after a terminal event leaves the terminal result in place. The **Finish from tool results** action uses its own recovery status and history refresh.
+If an accepted regular chat stream ends or its body read fails before `done`, `error`, or `cancelled`, the browser shows all received reply text and polls `GET /sessions/{id}/history`. When the turn finishes, it replaces the feed with the saved history, including tool steps. The original submission runs once. The composer remains editable, keeps its draft, and resumes sending after the history renders. An explicit Stop waits briefly for a terminal event, keeps the draft, and skips reconnecting. Switching sessions discards the old poll. A connection failure after a terminal event leaves the terminal result in place. The **Finish from tool results** action uses its own recovery status and history refresh.
 
 ### 9.4 History loading on page load / session switch
 

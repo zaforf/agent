@@ -108,9 +108,10 @@ class ReasoningProgressTest(unittest.TestCase):
         page.goto(origin)
         return page, events, requests
 
-    def start_chat(self, *, truncate_body=False):
+    def start_chat(self, *, truncate_body=False, loop=False):
         page, events, _ = self.open_chat(truncate_body=truncate_body)
-        page.get_by_role("textbox").fill("Show progress for this reply")
+        prompt = "Show progress for this reply"
+        page.get_by_role("textbox").fill(f"/loop {prompt}" if loop else prompt)
         page.get_by_role("button", name="Send", exact=True).click()
         return page, events
 
@@ -276,15 +277,110 @@ class ReasoningProgressTest(unittest.TestCase):
         expect(page.locator("#messages .empty-hint")).to_be_visible()
         expect(composer).to_have_text("Draft for the new session")
 
-    def test_stop_aborts_open_stream_without_polling(self):
-        page, events = self.start_chat()
+    def test_stop_waits_for_acknowledgement_and_keeps_tool_results(self):
+        page, events, requests = self.open_chat()
+        composer = page.get_by_role("textbox")
+        composer.fill("Check the forecast")
+        page.get_by_role("button", name="Send", exact=True).click()
+        events.put({"type": "tool_call", "name": "forecast", "args": {"city": "Chicago"}})
+        events.put({"type": "tool_result", "name": "forecast", "result": "Sunny"})
         self.expect_progress(page, events, status("waiting"), "waiting")
-        # Keep SSE open so the cancel response triggers the client's AbortError.
+        result = page.locator("#messages .tool-result")
+        result.locator(".bubble").click()
+        expect(result.locator(".step-body")).to_have_text("Sunny")
+        path, payload = requests.get(timeout=2)
+        self.assertEqual(path, "/chat/stream")
+        sid = payload["session_id"]
+        composer.fill("What about tomorrow?")
+        history_requests = []
+        page.on("request", lambda request: history_requests.append(request.url)
+                if urlsplit(request.url).path.endswith("/history") else None)
+
         with page.expect_response("**/chat/stream/cancel") as cancel:
             page.get_by_role("button", name="Stop", exact=True).click()
-        self.assertTrue(cancel.value.ok)
+        self.assertEqual(cancel.value.json(), {"cancelled": True})
+        expect(page.get_by_role("button", name="Stopping…", exact=True)).to_be_disabled(timeout=1000)
+        expect(page.locator(".generation-note")).to_have_count(0)
+
+        # Deliver the terminal acknowledgement independently of EOF.
+        events.put({"type": "cancelled", "retained": True})
+        expect(page.locator(".generation-note")).to_have_text("generation stopped · work saved")
         expect(page.get_by_role("button", name="Send", exact=True)).to_be_enabled()
         expect(page.locator("#thinking-ind")).to_be_hidden()
+        expect(result.locator(".step-body")).to_be_visible()
+        expect(composer).to_have_text("What about tomorrow?")
+        self.assertEqual(page.evaluate("localStorage.sid"), sid)
+        self.assertEqual(requests.get(timeout=2), ("/chat/stream/cancel", {"session_id": sid}))
+        self.assertTrue(requests.empty(), "Unexpected additional POST")
+        self.assertEqual(history_requests, [])
+        self.assertIsNone(page.evaluate("_rejoinPollTimer"))
+
+    def test_stop_times_out_when_cancel_response_or_acknowledgement_is_missing(self):
+        cancel_url = "**/chat/stream/cancel"
+        for stall_cancel_request in (False, True):
+            with self.subTest(stall_cancel_request=stall_cancel_request):
+                page, events = self.start_chat(loop=True)
+                self.expect_progress(page, events, status("waiting"), "waiting")
+                expect(page.locator("#btn-loop.loop-active")).to_be_visible()
+                page.clock.install()
+                pending_cancel = []
+                if stall_cancel_request:
+                    page.route(cancel_url, pending_cancel.append)
+                expect_cancel = page.expect_request if stall_cancel_request else page.expect_response
+                with expect_cancel(cancel_url):
+                    page.get_by_role("button", name="Stop", exact=True).click()
+                expect(page.get_by_role("button", name="Stopping…", exact=True)).to_be_disabled(timeout=1000)
+                page.clock.fast_forward(2000)
+                self.expect_unconfirmed_stop(page)
+                if stall_cancel_request:
+                    self.assertEqual(len(pending_cancel), 1)
+                    pending_cancel[0].abort()
+
+    def test_stop_keeps_completed_reply_when_cancel_returns_false(self):
+        page, events = self.start_chat()
+        self.expect_progress(page, events, status("waiting"), "waiting")
+        page.route("**/chat/stream/cancel", lambda route: route.fulfill(json={"cancelled": False}))
+        # Hold SSE until the application has processed the negative cancel response.
+        page.evaluate("""() => {
+            const fetch = window.fetch.bind(window);
+            window.fetch = async (url, options) => {
+                const response = await fetch(url, options);
+                if (url === '/chat/stream/cancel') {
+                    const json = response.json.bind(response);
+                    response.json = async () => {
+                        const body = await json();
+                        setTimeout(() => window.cancelResponseParsed = true, 0);
+                        return body;
+                    };
+                }
+                return response;
+            };
+        }""")
+        page.get_by_role("button", name="Stop", exact=True).click()
+        page.wait_for_function("window.cancelResponseParsed")
+        events.put({"type": "text_chunk", "text": "Complete answer."})
+        events.put({"type": "done", "provider": "fixture-model"})
+        expect(page.get_by_role("button", name="Send", exact=True)).to_be_enabled(timeout=1000)
+        expect(page.locator("#messages .row.agent")).to_have_text(["Complete answer."], timeout=1000)
+        expect(page.get_by_role("status")).to_be_empty()
+        expect(page.locator(".generation-note")).to_have_count(0)
+        self.assertIsNone(page.evaluate("_rejoinPollTimer"))
+
+    def test_stop_falls_back_on_cancel_network_failure(self):
+        page, events = self.start_chat(loop=True)
+        self.expect_progress(page, events, status("waiting"), "waiting")
+        expect(page.locator("#btn-loop.loop-active")).to_be_visible()
+        page.route("**/chat/stream/cancel", lambda route: route.abort())
+        page.get_by_role("button", name="Stop", exact=True).click()
+        self.expect_unconfirmed_stop(page)
+
+    def expect_unconfirmed_stop(self, page):
+        expect(page.get_by_role("button", name="Send", exact=True)).to_be_enabled(timeout=1000)
+        expect(page.get_by_role("status")).to_have_text("Could not confirm that generation stopped.")
+        expect(page.locator("#thinking-ind")).to_be_hidden()
+        expect(page.locator(".generation-note")).to_have_count(0)
+        expect(page.locator("#btn-loop.loop-active")).to_have_count(0)
+        self.assertIsNone(page.evaluate("_loopTimer"))
         self.assertIsNone(page.evaluate("_rejoinPollTimer"))
 
     def test_body_read_failure_after_done_keeps_only_answer(self):
@@ -306,7 +402,9 @@ class ReasoningProgressTest(unittest.TestCase):
         self.assertEqual(path, "/chat/stream/recover")
         self.assertEqual(recovery["failed_turn_id"], 42)
 
-        page.get_by_role("button", name="Stop", exact=True).click()
+        with page.expect_response("**/chat/stream/cancel"):
+            page.get_by_role("button", name="Stop", exact=True).click()
+        events.put({"type": "cancelled"})
         expect(page.get_by_role("status")).to_have_text("Recovery stopped.")
         expect(page.locator("#thinking-ind")).to_be_hidden()
         expect(recover).to_be_visible()

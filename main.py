@@ -166,10 +166,33 @@ class _StreamTurnState:
         self.stream_error_detail: str | None = None
         self.error_turn_messages: list[dict] | None = None
         self.completed = False
+        self.terminal_published = False
         self.was_cancelled = False
+        self.stop_requested = False
+        self.retained_on_stop = False
+        self.tool_batches: list[dict[str, tuple[dict, dict | None]]] = []
+        self.tool_batch_returned = False
         self.task: asyncio.Task | None = None
 
+    def record_tool_event(self, event: dict) -> None:
+        call_id = event.get("tool_call_id")
+        if not call_id:
+            return
+        if event["type"] == "tool_call":
+            # The agent announces every call in a batch before yielding any results.
+            if not self.tool_batches or self.tool_batch_returned:
+                self.tool_batches.append({})
+                self.tool_batch_returned = False
+            self.tool_batches[-1][call_id] = (event, None)
+        elif self.tool_batches and call_id in self.tool_batches[-1]:
+            batch = self.tool_batches[-1]
+            call, _ = batch[call_id]
+            batch[call_id] = (call, event)
+            self.tool_batch_returned = True
+
     def publish(self, event: dict) -> None:
+        if event["type"] in {"done", "error", "cancelled"}:
+            self.terminal_published = True
         if self.web_events is None:
             self.queue.put_nowait(event)
         else:
@@ -201,6 +224,38 @@ def _synthetic_failed_turn_messages(
     return [user_msg, {"role": "assistant", "content": "\n\n".join(chunks)}]
 
 
+def _stopped_turn_messages(state: _StreamTurnState) -> list[dict]:
+    user_msg: dict = {"role": "user", "content": state.user_content}
+    messages = [user_msg]
+    for batch in state.tool_batches:
+        calls = []
+        results = []
+        for call_id, (call, result) in batch.items():
+            if result is None or call["name"] == "nuke_chat":
+                continue
+            calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": call["name"], "arguments": json.dumps(call["args"])},
+            })
+            results.append({
+                "role": "tool", "tool_call_id": call_id,
+                "name": call["name"],
+                "content": agent.stopped_tool_result_for_history(call["name"], result["result"]),
+            })
+        if calls:
+            messages.append({"role": "assistant", "content": None, "tool_calls": calls})
+            messages.extend(results)
+
+    partial = state.full_response.strip()
+    if len(messages) == 1 and not partial:
+        return []
+    footer = f"{partial}\n\n**Stopped by user.**" if partial else "**Stopped by user.**"
+    messages.append({"role": "assistant", "content": footer})
+    _patch_display_files(messages, state.display_files)
+    return messages
+
+
 async def _persist_stream_turn(state: _StreamTurnState, recovery_done: dict | None = None) -> None:
     """Persist or reset history after producer completion (disconnect-safe)."""
     if state.from_saved_tools:
@@ -226,16 +281,27 @@ async def _persist_stream_turn(state: _StreamTurnState, recovery_done: dict | No
             state.publish({"type": "error", "detail": "Could not save the recovered reply."})
         return
 
+    if state.was_cancelled and not state.terminal_published:
+        stopped = _stopped_turn_messages(state) if state.stop_requested else []
+        if not stopped:
+            db.delete_pending_turn(state.pending_row_id)
+            return
+
+        try:
+            state.retained_on_stop = db.update_turn_messages(state.pending_row_id, stopped)
+        except Exception:
+            log.exception("Could not persist stopped turn for session %s", state.session_id)
+            db.delete_pending_turn(state.pending_row_id)
+        if state.retained_on_stop and (history := _cache.get(state.session_id)) is not None:
+            history.extend(stopped)
+        return
+
     history = _get_history(state.session_id)
 
     if state.nuke_summary is not None:
         # Nuke explicitly clears session; we just need to make sure the pending row is gone.
         db.delete_pending_turn(state.pending_row_id)
         _apply_nuke(state.session_id, history, state.nuke_summary)
-        return
-
-    if state.was_cancelled:
-        db.delete_pending_turn(state.pending_row_id)
         return
 
     if state.turn_messages:
@@ -317,6 +383,8 @@ async def _run_stream_turn(
                 timing["first_visible_ms"] = elapsed_ms()
             if event_type == "tool_call":
                 timing["tool_count"] += 1
+            if event_type in {"tool_call", "tool_result"} and state.web_events is not None and not state.from_saved_tools:
+                state.record_tool_event(event)
             if event_type == "done":
                 timing["provider"] = event.get("provider")
                 timing["done_ms"] = elapsed_ms()
@@ -340,7 +408,6 @@ async def _run_stream_turn(
             state.publish(event)
     except asyncio.CancelledError:
         state.was_cancelled = True
-        state.publish({"type": "cancelled"})
         raise
     except Exception as e:
         state.abort_detail = str(e)
@@ -353,6 +420,11 @@ async def _run_stream_turn(
         timing["total_ms"] = timing["done_ms"]
         telemetry.record(timing)
         state.completed = True
+        if state.was_cancelled and not state.terminal_published:
+            cancelled = {"type": "cancelled"}
+            if state.retained_on_stop:
+                cancelled["retained"] = True
+            state.publish(cancelled)
         if state.web_events is None:
             state.queue.put_nowait(None)
 
@@ -802,9 +874,14 @@ async def recover_chat_stream(req: RecoverChatRequest):
 @app.post("/chat/stream/cancel")
 async def chat_stream_cancel(req: StreamCancelRequest):
     state = _active_stream_turns.get(req.session_id)
-    if state is None or state.task is None or state.task.done():
+    if (
+        state is None or state.task is None or state.task.done() or state.completed
+        or state.terminal_published
+    ):
         return {"cancelled": False}
-    state.task.cancel()
+    if not state.stop_requested:
+        state.stop_requested = True
+        state.task.cancel()
     return {"cancelled": True}
 
 

@@ -1716,6 +1716,29 @@ _PAGINATION_RE = re.compile(
 )
 
 
+def _truncate_history_tool_result(
+    content: str, pagination_note: str | None, *, notice: str = "",
+) -> str:
+    if len(content) <= _HISTORY_SUMMARIZE_THRESHOLD:
+        return content
+    limit = _HISTORY_SUMMARIZE_THRESHOLD - len(notice)
+    truncated = content[:limit]
+    if pagination_note and pagination_note not in truncated:
+        pagination_suffix = f"\n\n{pagination_note}"
+        if len(pagination_suffix) < limit:
+            truncated = truncated[:limit - len(pagination_suffix)].rstrip() + pagination_suffix
+    return truncated + notice
+
+
+def stopped_tool_result_for_history(name: str, content: str) -> str:
+    """Fit a stopped tool result into history without another model call."""
+    pagination = _PAGINATION_RE.search(content) if name == "fetch_url" else None
+    return _truncate_history_tool_result(
+        content, pagination.group(0) if pagination else None,
+        notice="\n\n[Tool output truncated in stopped turn history.]",
+    )
+
+
 _HISTORY_SUMMARY_SYSTEM = (
     "You compress large tool outputs for conversation history storage. "
     "Reply with substantive takeaways from the TOOL OUTPUT section only: key facts, numbers, "
@@ -1775,12 +1798,7 @@ async def _summarize_for_history(name: str, args: dict, user_message: str, conte
             )
     except Exception as e:
         log.warning("history-summary failed  %s: %s", name, e)
-    truncated = content[:_HISTORY_SUMMARIZE_THRESHOLD]
-    if pagination_note and pagination_note not in truncated:
-        suffix = f"\n\n{pagination_note}"
-        if len(suffix) < _HISTORY_SUMMARIZE_THRESHOLD:
-            return content[:_HISTORY_SUMMARIZE_THRESHOLD - len(suffix)].rstrip() + suffix
-    return truncated
+    return _truncate_history_tool_result(content, pagination_note)
 
 
 # ── Non-blocking summary application ─────────────────────────────────────────

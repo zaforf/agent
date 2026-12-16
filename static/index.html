@@ -1359,10 +1359,8 @@
 
   async function switchSession(newSid) {
     _stopRejoinPoll();
-    if (currentStreamController) {
-      currentStreamController.abort();
-      currentStreamController = null;
-    }
+    currentStream?.controller.abort();
+    currentStream = null;
     isStreaming = false;
     sendStatus.textContent = '';
     sendBtn.textContent = 'Send';
@@ -1528,14 +1526,14 @@
 
   // ── Send (streaming) ──────────────────────────────────────
 
-  let currentStreamController = null;
+  let currentStream = null;
   let streamStartId = 0;
   let isStreaming = false;
-  let stopRequested = false;
   let _rejoinPollTimer = null;
   let _loopMode = false;
   let _loopNeedsInput = false;
   let _loopTimer = null;
+  const STOP_ACK_TIMEOUT_MS = 2000;
   const _LOOP_STOP_STRING = '[NEEDS_INPUT]';
   const loopBtn = document.getElementById('btn-loop');
 
@@ -1587,27 +1585,39 @@
 
   function sendOrStop() {
     if (isStreaming) {
-      _stopLoop();
-      cancelStream();
+      void cancelStream();
       return;
     }
     send();
   }
 
   async function cancelStream() {
-    const controller = currentStreamController;
-    if (!controller) return;
-    stopRequested = true;
+    _stopLoop();
+    const stream = currentStream;
+    if (!stream || stream.cancelRequest) return;
+    if (stream.receivedTerminalEvent) {
+      stream.controller.abort();
+      return;
+    }
+    stream.cancelRequest = new AbortController();
+    sendBtn.textContent = 'Stopping…';
+    sendBtn.disabled = true;
+    // Bound the entire wait, including the cancel request itself.
+    stream.stopTimer = setTimeout(() => stream.controller.abort(), STOP_ACK_TIMEOUT_MS);
     try {
-      await fetch('/chat/stream/cancel', {
+      const response = await fetch('/chat/stream/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sid }),
+        body: JSON.stringify({ session_id: stream.sid }),
+        signal: stream.cancelRequest.signal,
       });
+      const body = response.ok ? await response.json() : null;
+      // A false response can race with a done or error event already in flight.
+      if (typeof body?.cancelled === 'boolean') return;
     } catch {
-      // Best effort cancel; abort client stream regardless.
+      // Fall back to closing the local stream if the request fails.
     }
-    controller.abort();
+    if (currentStream === stream && !stream.receivedTerminalEvent) stream.controller.abort();
   }
 
   async function _sendText(text) {
@@ -1643,7 +1653,6 @@
     if (action) action.hidden = true;
     sendStatus.textContent = '';
     _loopNeedsInput = false;
-    stopRequested = false;
     isStreaming = true;
     sendBtn.textContent = 'Stop';
     sendBtn.classList.add('stop-state');
@@ -1651,9 +1660,15 @@
     _showThinking('');
 
     const streamController = new AbortController();
-    currentStreamController = streamController;
+    const stream = currentStream = {
+      controller: streamController,
+      sid: streamSid,
+      cancelRequest: null,
+      stopTimer: null,
+      receivedTerminalEvent: false,
+    };
     _thinkLastUpdate = -Infinity;
-    const ownsStream = () => currentStreamController === streamController && sid === streamSid;
+    const ownsStream = () => currentStream === stream && sid === streamSid;
 
     let agentMd       = null;   // md-content div for the current text segment
     let textBuffer    = '';     // full response text (all segments)
@@ -1691,7 +1706,6 @@
     }
 
     let refreshHistory = false;
-    let receivedTerminalEvent = false;
     let disconnected = false;
     let recoverySucceeded = false;
     let recoveryStatus = '';
@@ -1762,12 +1776,12 @@
 
       while (true) {
         const { done, value } = await reader.read().catch(error => {
-          if (!receivedTerminalEvent && (recovering || error?.name === 'AbortError')) throw error;
+          if (!stream.receivedTerminalEvent && (recovering || error?.name === 'AbortError')) throw error;
           return { done: true };
         });
         if (!ownsStream()) break;
         if (done) {
-          disconnected = !recovering && !receivedTerminalEvent;
+          disconnected = !recovering && !stream.receivedTerminalEvent;
           break;
         }
 
@@ -1848,7 +1862,7 @@
             }
 
           } else if (event.type === 'done') {
-            receivedTerminalEvent = true;
+            stream.receivedTerminalEvent = true;
             if (recovering) recoverySucceeded = true;
             _flushQueue();
             console.debug('[agent] done, provider:', event.provider,
@@ -1872,18 +1886,23 @@
               loadSessions();
 
           } else if (event.type === 'cancelled') {
-            receivedTerminalEvent = true;
+            stream.receivedTerminalEvent = true;
+            _stopLoop();
             _flushQueue();
             if (recovering) {
               recoveryStatus = 'Recovery stopped.';
-            } else if (agentMd) {
+            } else {
+              _paintPartialReply();
               const note = document.createElement('div');
               note.className = 'generation-note';
-              note.textContent = 'generation stopped';
-              agentMd.parentElement.insertBefore(note, agentMd);
+              note.textContent = event.retained === true ? 'generation stopped · work saved' : 'generation stopped';
+              feed.appendChild(note);
+              scrollFeed();
             }
+            void reader.cancel().catch(() => {});
+            return;
           } else if (event.type === 'error') {
-            receivedTerminalEvent = true;
+            stream.receivedTerminalEvent = true;
             console.error('[agent] error:', event.detail);
             if (recovering) {
               recoveryStatus = event.detail || 'Could not finish from saved tool results.';
@@ -1891,6 +1910,10 @@
               refreshHistory = true;
             }
           }
+        }
+        if (stream.cancelRequest && stream.receivedTerminalEvent) {
+          void reader.cancel().catch(() => {});
+          break;
         }
       }
       if (recovering && !recoverySucceeded && !recoveryStatus) {
@@ -1905,19 +1928,22 @@
           recoveryStatus = cancelled ? 'Recovery stopped.' : `Could not finish from saved tool results. ${e}`;
           refreshHistory = !cancelled;
         }
-      } else if (ownsStream() && e?.name !== 'AbortError') {
+      } else if (ownsStream() && !stream.cancelRequest && e?.name !== 'AbortError') {
         addAgentMsg('**Error:** ' + String(e));
       }
     } finally {
+      clearTimeout(stream.stopTimer);
+      stream.cancelRequest?.abort();
       _flushQueue();
       if (!ownsStream()) return;
-      currentStreamController = null;
+      currentStream = null;
       isStreaming = false;
       sendBtn.textContent = 'Send';
       sendBtn.classList.remove('stop-state');
+      if (stream.cancelRequest) sendBtn.disabled = false;
       strongerBtn.disabled = sendBtn.disabled;
       _hideThinking();
-      if (disconnected && !stopRequested && !streamController.signal.aborted) {
+      if (disconnected && !stream.cancelRequest && !streamController.signal.aborted) {
         _stopLoop();
         _paintPartialReply();
         sendBtn.disabled = true;
@@ -1925,6 +1951,15 @@
         _showThinking('reconnecting to reply');
         _startRejoinPoll();
         return;
+      }
+      if (stream.cancelRequest && !stream.receivedTerminalEvent) {
+        refreshHistory = false;
+        if (recovering) {
+          recoveryStatus = 'Could not confirm that recovery stopped.';
+        } else {
+          _paintPartialReply();
+          sendStatus.textContent = 'Could not confirm that generation stopped.';
+        }
       }
       if (recovering) {
         if (recoverySucceeded && !recoveryStatus) {

@@ -756,8 +756,8 @@ def test_chat_stream_cancel_endpoint_cancels_active_stream(client, monkeypatch):
     started = threading.Event()
 
     async def fake_stream(user_message, history, **kwargs):
-        started.set()
         yield {"type": "text_chunk", "text": "partial"}
+        started.set()
         while True:
             await asyncio.sleep(1)
 
@@ -785,9 +785,17 @@ def test_chat_stream_cancel_endpoint_cancels_active_stream(client, monkeypatch):
     t.join(timeout=5)
     assert not t.is_alive(), "stream thread should finish after cancellation"
     assert stream_data.get("status") == 200
-    assert '"type": "cancelled"' in stream_data.get("body", "")
-    # No history should be persisted on cancel
-    assert db.get_history("cancel-sess") == []
+    events = [
+        json.loads(line[6:])
+        for line in stream_data["body"].splitlines()
+        if line.startswith("data: ")
+    ]
+    assert events[-1] == {"type": "cancelled", "retained": True}
+    assert db.get_history("cancel-sess") == [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "partial\n\n**Stopped by user.**"},
+    ]
+    assert db.get_recoverable_turn_id("cancel-sess") is None
 
 
 def test_chat_stream_cancel_before_producer_starts(tmp_db, monkeypatch):
@@ -797,10 +805,12 @@ def test_chat_stream_cancel_before_producer_starts(tmp_db, monkeypatch):
     async def scenario():
         req = main.ChatRequest(session_id="cancel-early", message="x")
         response = await main.chat_stream(req)
+        task = main._active_stream_turns[req.session_id].task
         # Neither endpoint suspends, so cancellation lands before the task runs.
-        assert await main.chat_stream_cancel(main.StreamCancelRequest(session_id=req.session_id)) == {
-            "cancelled": True,
-        }
+        cancel = main.StreamCancelRequest(session_id=req.session_id)
+        assert await main.chat_stream_cancel(cancel) == {"cancelled": True}
+        assert await main.chat_stream_cancel(cancel) == {"cancelled": True}
+        assert task.cancelling() == 1
         assert [json.loads(frame[6:])["type"] async for frame in response.body_iterator] == [
             "status", "cancelled",
         ]
