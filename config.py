@@ -117,6 +117,7 @@ elif GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
 elif OPENROUTER_STRONGER_MODEL and OPENROUTER_API_KEY:
     _default_stronger_provider = "openrouter-stronger"
 AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or _default_stronger_provider
+AGENT_STRONGER_FALLBACK_PROVIDER = os.environ.get("AGENT_STRONGER_FALLBACK_PROVIDER", "").strip()
 
 # In quality mode, deep/ambiguous requests retain the quality-first chain;
 # obvious quick/current/inspection requests can use a faster provider without

@@ -186,9 +186,10 @@ def _request_profile(messages: list[dict]) -> str:
 
 def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[str, list[dict]]:
     dedicated = {"gemini-stronger", openai_responses.PROVIDER, "openrouter-stronger"}
+    stronger_routes = (config.AGENT_STRONGER_PROVIDER, config.AGENT_STRONGER_FALLBACK_PROVIDER) if stronger else ()
     clients = [
         entry for entry in _clients
-        if entry["name"] not in dedicated or (stronger and config.AGENT_STRONGER_PROVIDER == entry["name"])
+        if entry["name"] not in dedicated or entry["name"] in stronger_routes
     ]
     if stronger or config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
@@ -197,7 +198,7 @@ def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[s
         )
         if stronger:
             preferred_order = tuple(dict.fromkeys((
-                config.AGENT_STRONGER_PROVIDER, "gemini-gemma4-31b", *preferred_order,
+                *stronger_routes, "gemini-gemma4-31b", *preferred_order,
             )))
         by_name = {entry["name"]: entry for entry in clients}
         preferred = [by_name[name] for name in preferred_order if name in by_name]

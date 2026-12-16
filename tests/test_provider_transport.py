@@ -52,6 +52,7 @@ def load_provider_config(monkeypatch):
             "OPENROUTER_STRONGER_EFFORT": None,
             "OPENROUTER_STRONGER_UPSTREAM": None,
             "AGENT_STRONGER_PROVIDER": None,
+            "AGENT_STRONGER_FALLBACK_PROVIDER": None,
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
             "GROQ_FALLBACK_MODEL": None,
@@ -224,6 +225,16 @@ def test_config_openrouter_stronger_route(load_provider_config, overrides, enabl
         [(_OPENROUTER_MODEL, "test-openrouter", _OPENROUTER_BASE_URL)] if enabled else []
     )
     assert settings["AGENT_STRONGER_PROVIDER"] == expected_provider
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    pytest.param(None, "", id="unset"),
+    pytest.param(" \t", "", id="blank"),
+    pytest.param(" openrouter-stronger ", "openrouter-stronger", id="configured"),
+])
+def test_config_reads_optional_stronger_fallback_provider(load_provider_config, value, expected):
+    settings = load_provider_config(AGENT_STRONGER_FALLBACK_PROVIDER=value)
+    assert settings["AGENT_STRONGER_FALLBACK_PROVIDER"] == expected
 
 
 @pytest.mark.parametrize(
@@ -1354,6 +1365,72 @@ def test_stronger_send_keeps_evidence_through_fallback_and_only_affects_one_turn
         "role": "tool", "name": "web_search", "tool_call_id": "entrance", "content": result,
     }
     assert db.get_history(session_id)[0] == {"role": "user", "content": "Find campus hours."}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_configured_stronger_fallback_reuses_completed_tool_exchange(
+    provider_client, load_provider_config, monkeypatch, stream,
+):
+    client, install = provider_client
+    fallback = "openrouter-stronger"
+    settings = load_provider_config(
+        **_OPENAI_STRONGER_ENV, **_OPENROUTER_STRONGER_ENV,
+        GEMINI_STRONGER_MODEL=_GEMINI_STRONGER_MODEL, GEMINI_STRONGER_API_KEY="test-dedicated",
+        AGENT_STRONGER_PROVIDER="gemini-stronger", AGENT_STRONGER_FALLBACK_PROVIDER=fallback,
+    )
+    requests = []
+    searches = []
+    query = "library hours"
+    evidence = "The library closes at 8 p.m. Source: https://campus.example/library"
+    answer = "The library closes at 8 p.m."
+
+    def search(query):
+        searches.append(query)
+        return evidence
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append((request, body))
+        if body["model"] == _GEMINI_STRONGER_MODEL:
+            if len(requests) == 1:
+                return _tool_call_response(
+                    stream, call_id="library", name="web_search", arguments={"query": query},
+                )
+            return _quota_error(None)
+        return _answer(stream, answer=answer)
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", settings["AGENT_STRONGER_PROVIDER"])
+    monkeypatch.setattr(
+        agent.config, "AGENT_STRONGER_FALLBACK_PROVIDER",
+        settings.get("AGENT_STRONGER_FALLBACK_PROVIDER", fallback), raising=False,
+    )
+    monkeypatch.setattr(agent.config, "OPENROUTER_STRONGER_EFFORT", settings["OPENROUTER_STRONGER_EFFORT"])
+    monkeypatch.setattr(agent.config, "OPENROUTER_STRONGER_UPSTREAM", settings["OPENROUTER_STRONGER_UPSTREAM"])
+    monkeypatch.setattr(agent.config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=settings["PROVIDERS"])
+
+    session_id = "configured-stronger-fallback"
+    _assert_answer(client, stream, session_id, fallback, answer=answer, stronger=True, message="Find library hours.")
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", answer=answer, message="Thanks.")
+
+    assert [body["model"] for _, body in requests] == [
+        _GEMINI_STRONGER_MODEL, _GEMINI_STRONGER_MODEL, _OPENROUTER_MODEL, "gemma-4-26b-a4b-it",
+    ]
+    assert searches == [query]
+    (_, initial), (_, rejected), (backup_request, backup), _ = requests
+    assert str(backup_request.url) == f"{_OPENROUTER_BASE_URL}/chat/completions"
+    assert backup_request.headers["Authorization"] == "Bearer test-openrouter"
+    assert backup["provider"] == {"zdr": True, "data_collection": "deny", "require_parameters": True}
+    assert "parallel_tool_calls" not in backup
+    assert rejected["parallel_tool_calls"] is True
+    assert backup["tools"] == rejected["tools"] == initial["tools"]
+    assert backup["tool_choice"] == rejected["tool_choice"] == "auto"
+    assert backup["messages"] == rejected["messages"]
+    assert backup["messages"][:-2] == initial["messages"]
+    assistant, tool = backup["messages"][-2:]
+    assert assistant["tool_calls"] == [_native_call("library", "web_search", {"query": query})]
+    assert tool == {"role": "tool", "name": "web_search", "tool_call_id": "library", "content": evidence}
 
 
 @pytest.mark.parametrize(
