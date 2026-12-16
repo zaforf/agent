@@ -52,6 +52,9 @@ Use `--model` to send a different model ID to the selected provider for that inv
 The runner uses that provider's configured endpoint and credentials.
 Select `--provider gemini-stronger` to isolate and evaluate the configured
 `GEMINI_STRONGER_MODEL` through the stronger turn path.
+Select `--provider openai-stronger` to measure the dedicated Responses API route
+with its configured model and reasoning effort. This uses the OpenAI API project's
+quota.
 
 ```sh
 python -B -m evals.turns --live --provider groq \

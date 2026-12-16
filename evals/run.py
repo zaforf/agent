@@ -51,14 +51,13 @@ async def _run_case(provider: dict, case: dict) -> dict:
     tool_calls: list[dict] = []
     error = None
     try:
-        stream = await client.chat.completions.create(
-            model=provider["model"],
-            messages=messages,
-            tools=agent.TOOL_SCHEMAS,
-            tool_choice="auto",
-            stream=True,
-            extra_headers=agent._completion_header_overrides(provider["name"]),
-        )
+        request = {
+            "model": provider["model"], "messages": messages, "tools": agent.TOOL_SCHEMAS,
+            "tool_choice": "auto", "stream": True,
+        }
+        if headers := agent._completion_header_overrides(provider["name"]):
+            request["extra_headers"] = headers
+        stream = await agent._create_provider_completion({**provider, "client": client}, request)
         async for chunk in stream:
             if first_chunk is None:
                 first_chunk = time.perf_counter()

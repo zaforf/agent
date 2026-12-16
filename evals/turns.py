@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from evals import codex
+import openai_responses
 
 
 DEFAULT_TIMEOUT_SECONDS = 45
@@ -69,7 +70,8 @@ def _recall_prefetch(query, **kwargs):
 
 
 def _prompt_tokens(response):
-    return getattr(getattr(response, "usage", None), "prompt_tokens", None)
+    usage = getattr(getattr(response, "response", response), "usage", None)
+    return getattr(usage, "prompt_tokens", getattr(usage, "input_tokens", None))
 
 
 class _Completions:
@@ -204,8 +206,13 @@ async def run_suite(
     selected = next((entry for entry in agent._clients if entry["name"] == provider_name), None)
     if selected is None:
         raise ValueError("The selected provider is not configured.")
-    completions = _Completions(selected["client"].chat.completions)
-    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    is_responses = provider_name == openai_responses.PROVIDER
+    if is_responses:
+        completions = _Completions(selected["client"].responses)
+        client = SimpleNamespace(responses=completions)
+    else:
+        completions = _Completions(selected["client"].chat.completions)
+        client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
     provider = {
         **selected,
         "client": client,
@@ -255,7 +262,7 @@ async def run_suite(
             if results["turns"] and pause_seconds:
                 await asyncio.sleep(pause_seconds)
             completions.reset()
-            events = agent.run_stream(prompt, history, stronger=selected["name"] == "gemini-stronger")
+            events = agent.run_stream(prompt, history, stronger=is_responses or provider_name == "gemini-stronger")
             row, turn_messages = await _measure(events, completions, timeout_seconds)
             if is_codex:
                 await completions.completions.reset()

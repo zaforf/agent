@@ -16,6 +16,7 @@ import httpx
 from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, AsyncStream, Omit, RateLimitError
 from openai.types.chat import ChatCompletionChunk
 import config
+import openai_responses
 from config import PROVIDERS
 from summarizer import summarize_gemma
 from tools import TOOL_SCHEMAS, TOOL_FUNCTIONS
@@ -46,6 +47,7 @@ _PROVIDER_LABELS = {
     "gemini-chat": "Gemini chat model",
     "gemini-chat-fallback": "Gemini fallback model",
     "gemini-stronger": "Dedicated Gemini model",
+    "openai-stronger": "OpenAI stronger model",
     "gemini-gemma4-26b": "Gemma 26B",
     "gemini-gemma4-31b": "Gemma 31B",
     "groq": "Groq",
@@ -156,9 +158,10 @@ def _request_profile(messages: list[dict]) -> str:
 
 
 def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[str, list[dict]]:
+    dedicated = {"gemini-stronger", openai_responses.PROVIDER}
     clients = [
         entry for entry in _clients
-        if entry["name"] != "gemini-stronger" or (stronger and config.AGENT_STRONGER_PROVIDER == "gemini-stronger")
+        if entry["name"] not in dedicated or (stronger and config.AGENT_STRONGER_PROVIDER == entry["name"])
     ]
     if stronger or config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
@@ -875,7 +878,7 @@ def _messages_for_provider(
                 message = {**message, "content": "\n\n".join(part["text"] for part in content)}
             normalized.append(message)
         return normalized
-    if not signatures:
+    if not signatures or not provider.startswith("gemini-"):
         return messages
     # Keep opaque signatures out of shared history. Only attach a signature
     # to the exact tool call and Gemini client that originally produced it.
@@ -895,17 +898,23 @@ def _messages_for_provider(
 
 @dataclass
 class _ProviderStream:
-    stream: AsyncStream[ChatCompletionChunk]
+    stream: AsyncStream[ChatCompletionChunk] | openai_responses.ResponsesStream
     provider: str
     deadline: float | None
     prefetched: tuple[list[ChatCompletionChunk], AsyncIterator[ChatCompletionChunk]] | None = None
+
+
+async def _create_provider_completion(entry: dict, kwargs: dict):
+    if entry["name"] == openai_responses.PROVIDER:
+        return await openai_responses.create(entry["client"], effort=config.OPENAI_STRONGER_EFFORT, **kwargs)
+    return await entry["client"].chat.completions.create(**kwargs)
 
 
 async def _open_provider_stream(entry: dict, kwargs: dict) -> _ProviderStream:
     limit = config.PROVIDER_FIRST_OUTPUT_TIMEOUT_S
     deadline = asyncio.get_running_loop().time() + limit if math.isfinite(limit) and limit > 0 else None
     async with asyncio.timeout_at(deadline):
-        stream = await entry["client"].chat.completions.create(**kwargs)
+        stream = await _create_provider_completion(entry, kwargs)
     return _ProviderStream(stream, entry["name"], deadline)
 
 
@@ -980,6 +989,7 @@ class _ToolQuotaRetry:
         self.synthesizing = False
         self.candidates: dict[str, tuple[float, float | None, dict, dict, bool]] = {}
         self.synthesis: tuple[float | None, dict, dict] | None = None
+        self.responses_replay: dict[int, list[dict]] = {}
 
     def reset_step(self) -> None:
         self.candidates.clear()
@@ -1052,7 +1062,7 @@ class _ToolQuotaRetry:
             if kwargs.get("stream"):
                 response = await _open_provider_stream(entry, kwargs)
             else:
-                response = await entry["client"].chat.completions.create(**kwargs), name
+                response = await _create_provider_completion(entry, kwargs), name
         except (APIError, TimeoutError) as e:
             outcomes[name] = _provider_error_reason(e)
             if isinstance(e, RateLimitError) and outcomes[name] != "context":
@@ -1144,6 +1154,8 @@ class _ProviderRequests:
         }
         if headers := _completion_header_overrides(entry["name"]):
             kwargs["extra_headers"] = headers
+        if self.use_tools and entry["name"] == openai_responses.PROVIDER:
+            kwargs["replay"] = self.quota_retry.responses_replay
         if self.stream:
             kwargs["stream"] = True
         if self.use_tools:
@@ -1267,7 +1279,7 @@ class _ProviderRequests:
             if self.stream:
                 response = await _open_provider_stream(entry, kwargs)
             else:
-                response = await entry["client"].chat.completions.create(**kwargs), name
+                response = await _create_provider_completion(entry, kwargs), name
         except RateLimitError as e:
             reason = self.outcomes[name] = _provider_error_reason(e)
             if reason == "context":
@@ -1309,6 +1321,9 @@ class _ProviderRequests:
         compact = self._kwargs(attempt.entry, compacted=True)
         if compact["messages"] == kwargs["messages"]:
             return
+        if name == openai_responses.PROVIDER:
+            # The shorter prompt changes the prefix for all subsequent Responses requests.
+            self.quota_retry.responses_replay.clear()
         self.pending.insert(0, _ProviderAttempt(attempt.entry, attempt.number + 1, compacted=True, kwargs=compact))
         log.info("%sprovider=%s input too large; retrying with active-turn context", self.log_prefix, name)
 
@@ -1655,6 +1670,8 @@ async def run(
                 for tc, call in zip(msg.tool_calls, assistant_entry["tool_calls"]):
                     if signature := _google_thought_signature(tc):
                         signatures[id(call)] = (provider, signature)
+            elif provider == openai_responses.PROVIDER and (items := getattr(msg, "responses_output", None)):
+                quota_retry.responses_replay[id(assistant_entry)] = items
         messages.append(assistant_entry)
 
         if not getattr(msg, "tool_calls", None):
@@ -1787,6 +1804,7 @@ async def run_stream(
             raw_parts: list[str] = []
             visible_parts: list[str] = []
             tool_calls_slots: list[dict] = []
+            responses_output = None
             # Keep the SSE connection informative while the provider is still
             # establishing the stream.  Some reasoning models do not emit a
             # first chunk for many seconds, and their first chunk may be
@@ -1843,6 +1861,8 @@ async def run_stream(
                 hit_length_limit |= finish_reason == "length"
                 completed_tool_batch |= finish_reason == "tool_calls"
                 delta = choice.delta
+                if provider == openai_responses.PROVIDER and finish_reason == "tool_calls":
+                    responses_output = getattr(delta, "responses_output", None)
                 received_refusal |= bool(getattr(delta, "refusal", None)) or (
                     finish_reason == "content_filter"
                 )
@@ -1948,11 +1968,14 @@ async def run_stream(
                     if signature := tc.get("thought_signature"):
                         signatures[id(call)] = (provider, signature)
 
-                messages.append({
+                assistant_entry = {
                     "role":       "assistant",
                     "content":    visible_content or None,
                     "tool_calls": native_tc_list,
-                })
+                }
+                messages.append(assistant_entry)
+                if responses_output:
+                    quota_retry.responses_replay[id(assistant_entry)] = responses_output
 
                 specs: list[tuple[str, str, dict]] = []
                 for ntc in native_tc_list:

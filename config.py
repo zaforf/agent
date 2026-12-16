@@ -27,6 +27,12 @@ GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
 GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
 GEMINI_STRONGER_MODEL = os.environ.get("GEMINI_STRONGER_MODEL", "").strip()
 GEMINI_STRONGER_API_KEY = os.environ.get("GEMINI_STRONGER_API_KEY", "").strip() or GEMINI_API_KEY
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+OPENAI_STRONGER_MODEL = os.environ.get("OPENAI_STRONGER_MODEL", "").strip()
+OPENAI_STRONGER_EFFORT = os.environ.get("OPENAI_STRONGER_EFFORT", "low").strip().lower()
+if OPENAI_STRONGER_EFFORT not in {"low", "medium", "high", "xhigh", "max"}:
+    log.warning("Invalid OPENAI_STRONGER_EFFORT; using low")
+    OPENAI_STRONGER_EFFORT = "low"
 AGENT_LOCAL_BASE_URL = os.environ.get("AGENT_LOCAL_BASE_URL", "").strip()
 AGENT_LOCAL_MODEL = os.environ.get("AGENT_LOCAL_MODEL", "").strip()
 AGENT_LOCAL_API_KEY = os.environ.get("AGENT_LOCAL_API_KEY", "").strip()
@@ -90,9 +96,12 @@ if _provider_mode_raw not in {"responsive", "quality"}:
 AGENT_PROVIDER_MODE = _provider_mode_raw
 
 # A stronger turn tries the dedicated route when configured, unless overridden.
-AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or (
-    "gemini-stronger" if GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY else "gemini-gemma4-31b"
-)
+_default_stronger_provider = "gemini-gemma4-31b"
+if OPENAI_STRONGER_MODEL and OPENAI_API_KEY:
+    _default_stronger_provider = "openai-stronger"
+elif GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
+    _default_stronger_provider = "gemini-stronger"
+AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or _default_stronger_provider
 
 # In quality mode, deep/ambiguous requests retain the quality-first chain;
 # obvious quick/current/inspection requests can use a faster provider without
@@ -174,6 +183,14 @@ if GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
         "api_key": GEMINI_STRONGER_API_KEY,
         "base_url": GEMINI_BASE_URL,
         "model": GEMINI_STRONGER_MODEL,
+    })
+
+if OPENAI_STRONGER_MODEL and OPENAI_API_KEY:
+    PROVIDERS.append({
+        "name": "openai-stronger",
+        "api_key": OPENAI_API_KEY,
+        "base_url": "https://api.openai.com/v1",
+        "model": OPENAI_STRONGER_MODEL,
     })
 
 if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:

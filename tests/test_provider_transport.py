@@ -22,6 +22,8 @@ _CLOUDFLARE_ENV = {
 }
 _CLOUDFLARE_DEFAULT_MODEL = "@cf/openai/gpt-oss-120b"
 _GEMINI_STRONGER_MODEL = "gemini-test-stronger"
+_OPENAI_STRONGER_ENV = {"OPENAI_API_KEY": "test-openai", "OPENAI_STRONGER_MODEL": "test-astra"}
+_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _LOCAL_MODEL = "test-local-model"
 _LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 _LOCAL_ENV = {"AGENT_LOCAL_MODEL": _LOCAL_MODEL, "AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}
@@ -37,6 +39,8 @@ def load_provider_config(monkeypatch):
             "GEMINI_CHAT_FALLBACK_MODEL": None,
             "GEMINI_STRONGER_MODEL": None,
             "GEMINI_STRONGER_API_KEY": None,
+            "OPENAI_API_KEY": None,
+            "OPENAI_STRONGER_MODEL": None,
             "AGENT_STRONGER_PROVIDER": None,
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
@@ -126,6 +130,29 @@ def test_config_gemini_stronger_route(load_provider_config, overrides, expected_
     assert [(entry["model"], entry["api_key"], entry["base_url"]) for entry in dedicated] == (
         [(_GEMINI_STRONGER_MODEL, expected_key, "https://generativelanguage.googleapis.com/v1beta/openai/")]
         if expected_key else []
+    )
+    assert settings["AGENT_STRONGER_PROVIDER"] == expected_provider
+
+
+@pytest.mark.parametrize(
+    "overrides, enabled, expected_provider",
+    [
+        ({}, True, "openai-stronger"),
+        ({"GEMINI_STRONGER_MODEL": None}, True, "openai-stronger"),
+        ({"OPENAI_API_KEY": None}, False, "gemini-stronger"),
+        ({"OPENAI_STRONGER_MODEL": None}, False, "gemini-stronger"),
+        ({"OPENAI_STRONGER_MODEL": " \t"}, False, "gemini-stronger"),
+        ({"AGENT_STRONGER_PROVIDER": "gemini-stronger"}, True, "gemini-stronger"),
+    ],
+    ids=["preferred-over-gemini", "openai-only", "no-key", "no-model", "blank-model", "explicit-override"],
+)
+def test_config_openai_stronger_route(load_provider_config, overrides, enabled, expected_provider):
+    env = _OPENAI_STRONGER_ENV | {"GEMINI_STRONGER_MODEL": _GEMINI_STRONGER_MODEL} | overrides
+    settings = load_provider_config(**env)
+    dedicated = [entry for entry in settings["PROVIDERS"] if entry["name"] == "openai-stronger"]
+
+    assert [(entry["model"], entry["api_key"], entry["base_url"]) for entry in dedicated] == (
+        [(env["OPENAI_STRONGER_MODEL"], env["OPENAI_API_KEY"], _OPENAI_BASE_URL)] if enabled else []
     )
     assert settings["AGENT_STRONGER_PROVIDER"] == expected_provider
 
@@ -538,6 +565,32 @@ def test_gemini_stronger_is_excluded_from_ordinary_routes(
     assert sorted(requests) == sorted(entry["model"] for entry in ordinary)
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("override", [None, "groq"], ids=["ordinary", "stronger-with-override"])
+def test_openai_stronger_is_excluded_from_unselected_routes(
+    provider_client, load_provider_config, monkeypatch, stream, override,
+):
+    client, install = provider_client
+    settings = load_provider_config(**_OPENAI_STRONGER_ENV, AGENT_STRONGER_PROVIDER=override)
+    models = {entry["name"]: entry["model"] for entry in settings["PROVIDERS"]}
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["model"])
+        return _quota_error(None)
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", settings["AGENT_STRONGER_PROVIDER"])
+    install(handler, providers=settings["PROVIDERS"])
+
+    _exhaustion_detail(client, stream, "openai-unselected", stronger=override is not None)
+    order = (
+        ["gemini-gemma4-26b", "groq", "gemini-gemma4-31b", "cerebras"] if override is None
+        else ["groq", "gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras"]
+    )
+    assert requests == [models[name] for name in order]
+    assert "openai-stronger" in models
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_provider_exhaustion_timeout_and_unavailable(provider_client, caplog, stream):
     client, install = provider_client
@@ -690,17 +743,17 @@ def _assert_compact_retry_keeps_tools(rejected, retry):
 _GROQ_TPM = "Rate limit reached for model on tokens per minute (TPM): Limit 8000, Used 4383, Requested 5114"
 
 
-def _assert_answer(client, stream, session_id, provider, **turn):
+def _assert_answer(client, stream, session_id, provider, *, answer="Fallback answer.", **turn):
     if stream:
         events = _stream_turn(client, session_id, **turn)
         assert events[-1]["type"] == "done", events[-1]
         assert events[-1]["provider"] == provider
-        assert [e["text"] for e in events if e["type"] == "text_chunk"] == ["Fallback answer."]
+        assert [e["text"] for e in events if e["type"] == "text_chunk"] == [answer]
     else:
         response = client.post("/chat", json={"message": "hello", "session_id": session_id, **turn})
         assert response.status_code == 200, response.text
         assert response.json()["provider"] == provider
-        assert response.json()["response"] == "Fallback answer."
+        assert response.json()["response"] == answer
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
@@ -906,6 +959,189 @@ def test_gemini_stronger_uses_separate_auth_and_replays_its_signature(
         "content": "The library closes at 8 p.m.",
     }
     assert "fixture-signature" not in json.dumps(db.get_history(session_id))
+
+
+def _responses_api_reply(stream, *, response_id, request_body, output,
+                         status="completed", incomplete_details=None, end_stream=True):
+    response = {
+        "id": response_id,
+        "object": "response",
+        "created_at": 0,
+        "status": status,
+        "error": None,
+        "incomplete_details": incomplete_details,
+        "model": request_body["model"],
+        "output": output,
+        "parallel_tool_calls": request_body.get("parallel_tool_calls", True),
+        "tool_choice": "auto",
+        "tools": request_body.get("tools", []),
+    }
+    if not stream:
+        return httpx.Response(200, json=response)
+
+    events = [{"type": "response.created", "response": dict(response, status="in_progress", output=[])}]
+    if output and output[0]["type"] == "reasoning":
+        events.append({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "reasoning", "id": output[0]["id"], "summary": [], "status": "in_progress"},
+        })
+    # The completed snapshot carries the full tool arguments and final text.
+    if end_stream:
+        events.append({"type": f"response.{status}", "response": response})
+    content = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(dict(event, sequence_number=index))}\n\n"
+        for index, event in enumerate(events)
+    )
+    return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=content)
+
+
+def _responses_message_text(item):
+    content = item["content"]
+    return content if isinstance(content, str) else "".join(part["text"] for part in content)
+
+
+@pytest.mark.parametrize("terminal", ["length", "content-filter", "disconnect"])
+def test_openai_stronger_does_not_dispatch_incomplete_tool_batches(
+    provider_client, load_provider_config, monkeypatch, terminal,
+):
+    client, install = provider_client
+    settings = load_provider_config(**_OPENAI_STRONGER_ENV)
+    searches = []
+    requests = []
+    call = {
+        "type": "function_call", "id": "fc_partial", "call_id": "call_partial",
+        "name": "web_search", "arguments": '{"query":"example"}', "status": "incomplete",
+    }
+    status = "incomplete" if terminal != "disconnect" else "completed"
+    reason = "max_output_tokens" if terminal == "length" else "content_filter"
+
+    def handler(request):
+        requests.append(request.url.host)
+        if request.url.host != "api.openai.com":
+            return _answer(True)
+        return _responses_api_reply(
+            True, response_id="resp_partial", request_body=json.loads(request.content), output=[call],
+            status=status, incomplete_details={"reason": reason} if status == "incomplete" else None,
+            end_stream=terminal != "disconnect",
+        )
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", settings["AGENT_STRONGER_PROVIDER"])
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", searches.append)
+    install(handler, providers=settings["PROVIDERS"])
+
+    if terminal == "disconnect":
+        _assert_answer(client, True, "openai-disconnected", "gemini-gemma4-31b", stronger=True)
+        assert len(requests) == 2
+    else:
+        detail = _exhaustion_detail(client, True, "openai-incomplete", stronger=True)
+        assert detail == (agent.REPLY_LENGTH_ERROR if terminal == "length" else agent.openai_responses.FILTER_ERROR)
+        assert requests == ["api.openai.com"]
+    assert searches == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("parallel_tools", [False, True], ids=["serial-tools", "parallel-tools"])
+def test_openai_stronger_responses_tool_round_trip(
+    provider_client, load_provider_config, monkeypatch, tmp_system_prompt, stream, parallel_tools,
+):
+    client, install = provider_client
+    settings = load_provider_config(**_OPENAI_STRONGER_ENV, GEMINI_STRONGER_MODEL=_GEMINI_STRONGER_MODEL)
+    requests = []
+    searches = []
+    message = "Find library hours."
+    result = "Main library schedule: open until 8 p.m."
+    answer = "The main library closes at 8 p.m."
+    arguments = {"query": "library hours"}
+    reasoning = {
+        "type": "reasoning", "id": "rs_library", "summary": [], "encrypted_content": "fixture-ciphertext",
+    }
+    tool_call = {
+        "type": "function_call", "id": "fc_library", "call_id": "call_library", "status": "completed",
+        "name": "web_search", "arguments": json.dumps(arguments),
+    }
+    final_message = {
+        "type": "message", "id": "msg_library", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": answer, "annotations": []}],
+    }
+
+    async def prefetch(_, __):
+        return ["Prefers short answers about library hours."]
+
+    def search(query):
+        searches.append(query)
+        return result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append((request.method, str(request.url), request.headers["Authorization"], body))
+        if request.url.host != "api.openai.com":
+            return _answer(stream)
+        response_id, output = (
+            ("resp_tool", [reasoning, tool_call]) if len(requests) == 1 else ("resp_answer", [final_message])
+        )
+        return _responses_api_reply(stream, response_id=response_id, request_body=body, output=output)
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", settings["AGENT_STRONGER_PROVIDER"])
+    monkeypatch.setattr(agent.config, "AGENT_PARALLEL_TOOL_CALLS", parallel_tools)
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=settings["PROVIDERS"])
+    session_id = "openai-stronger-tool-turn"
+    db.append_turn(session_id, "Which library?", [
+        {"role": "user", "content": "Which library?"},
+        {"role": "assistant", "content": "The main library."},
+    ])
+
+    _assert_answer(client, stream, session_id, "openai-stronger", answer=answer, stronger=True, message=message,
+                   attachments=[{"type": "text", "filename": "note.txt", "content": "Check the main library."}])
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message="Thanks.")
+
+    assert [(method, url, auth) for method, url, auth, _ in requests] == [
+        ("POST", f"{_OPENAI_BASE_URL}/responses", "Bearer test-openai"),
+        ("POST", f"{_OPENAI_BASE_URL}/responses", "Bearer test-openai"),
+        ("POST", f"{agent.config.GEMINI_BASE_URL}chat/completions", "Bearer test-gemini"),
+    ]
+    assert searches == ["library hours"]
+    initial, followup, ordinary = [body for _, _, _, body in requests]
+    for body in (initial, followup):
+        assert body["model"] == _OPENAI_STRONGER_ENV["OPENAI_STRONGER_MODEL"]
+        assert body.get("stream", False) is stream
+        assert body["store"] is False
+        assert body.get("previous_response_id") is None
+        assert body["reasoning"]["effort"] == "low"
+        assert body["parallel_tool_calls"] is parallel_tools
+        assert "reasoning.encrypted_content" in body["include"]
+        assert body["tools"] == [
+            {"type": schema["type"], **schema["function"], "strict": False}
+            for schema in agent.TOOL_SCHEMAS
+        ]
+    assert "# Test system prompt" in json.dumps([initial.get("instructions"), initial["input"]])
+    assert [
+        (item["role"], _responses_message_text(item))
+        for item in initial["input"] if item.get("role") in {"user", "assistant"}
+    ] == [
+        ("user", "Which library?"), ("assistant", "The main library."),
+        ("user", "[Memory: prefetched context]\n- Prefers short answers about library hours."),
+        ("user", "[File: note.txt]\nCheck the main library." + message),
+    ]
+    assert followup.get("instructions") == initial.get("instructions")
+    assert followup["input"][:len(initial["input"])] == initial["input"]
+    replayed_reasoning, replayed_call, tool_output = followup["input"][len(initial["input"]):]
+    assert {field: replayed_reasoning[field] for field in reasoning} == reasoning
+    assert replayed_call["type"] == "function_call"
+    assert replayed_call["call_id"] == tool_call["call_id"]
+    assert replayed_call["name"] == "web_search"
+    assert json.loads(replayed_call["arguments"]) == arguments
+    assert tool_output["type"] == "function_call_output"
+    assert tool_output["call_id"] == tool_call["call_id"]
+    assert tool_output["output"] == result
+    assert ordinary["model"] == "gemma-4-26b-a4b-it"
+    assert ordinary["messages"][-3] == {"role": "assistant", "content": answer}
+    assert ordinary["messages"][-1] == {"role": "user", "content": "Thanks."}
+    assert reasoning["encrypted_content"] not in json.dumps(ordinary)
+    persisted = json.dumps(db.get_history(session_id))
+    assert reasoning["encrypted_content"] not in persisted
+    assert "Prefers short answers" not in persisted
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
