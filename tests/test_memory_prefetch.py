@@ -155,9 +155,8 @@ def test_followup_prefetch_grounds_query_in_nearest_turn(
 
     (query,) = recall_queries
     assert query.startswith(request)
-    user_snippet, assistant_snippet = query[len(request):].rsplit(reply, 1)
-    assert not assistant_snippet.strip()
-    user_snippet = user_snippet.strip()
+    assert query.endswith(reply)
+    user_snippet = query[len(request):-len(reply)].strip()
     if prior_typed_text:
         assert user_snippet.startswith(opening)
         assert user_snippet.endswith(ending)
