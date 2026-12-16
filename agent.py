@@ -1122,7 +1122,7 @@ async def _next_stream_chunk(iterator, deadline: float | None):
     try:
         async with timeout:
             return await anext(iterator, None)
-    except TimeoutError as exc:
+    except TimeoutError:
         if timeout.expired():
             raise _FirstVisibleOutputTimeout() from None
         raise
