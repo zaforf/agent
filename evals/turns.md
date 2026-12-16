@@ -55,6 +55,9 @@ Select `--provider gemini-stronger` to isolate and evaluate the configured
 Select `--provider openai-stronger` to measure the dedicated Responses API route
 with its configured model and reasoning effort. This uses the OpenAI API project's
 quota.
+Select `--provider openrouter-stronger` to measure the OpenRouter route with its
+configured upstream and reasoning effort. This uses the OpenRouter account's quota
+and can incur charges when a paid model is selected.
 
 ```sh
 python -B -m evals.turns --live --provider groq \

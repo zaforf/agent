@@ -126,8 +126,9 @@ def test_turn_report_records_groq_effort_for_the_requested_model(providers, monk
     assert report["reasoning_effort"] == "low"
 
 
-def test_turn_suite_exercises_dedicated_provider_as_a_stronger_turn(providers, monkeypatch):
-    selected = providers([[[text_chunk("Fixture answer.")]]], names=["gemini-stronger"])
+@pytest.mark.parametrize("provider", ["gemini-stronger", "openrouter-stronger"])
+def test_turn_suite_exercises_dedicated_provider_as_a_stronger_turn(providers, monkeypatch, provider):
+    selected = providers([[[text_chunk("Fixture answer.")]]], names=[provider])
     run_stream = agent.run_stream
     stronger_flags = []
 
@@ -137,7 +138,7 @@ def test_turn_suite_exercises_dedicated_provider_as_a_stronger_turn(providers, m
 
     monkeypatch.setattr(agent, "run_stream", observe_run_stream)
 
-    result = asyncio.run(turns.run_suite("gemini-stronger", case="tutor"))
+    result = asyncio.run(turns.run_suite(provider, case="tutor"))
 
     assert stronger_flags == [True]
     assert result["turns"][0]["terminal"] == {"type": "done"}

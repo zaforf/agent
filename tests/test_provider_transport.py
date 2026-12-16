@@ -24,6 +24,9 @@ _CLOUDFLARE_DEFAULT_MODEL = "@cf/openai/gpt-oss-120b"
 _GEMINI_STRONGER_MODEL = "gemini-test-stronger"
 _OPENAI_STRONGER_ENV = {"OPENAI_API_KEY": "test-openai", "OPENAI_STRONGER_MODEL": "test-astra"}
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
+_OPENROUTER_MODEL = "z-ai/glm-5.3:free"
+_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+_OPENROUTER_STRONGER_ENV = {"OPENROUTER_API_KEY": "test-openrouter", "OPENROUTER_STRONGER_MODEL": _OPENROUTER_MODEL}
 _LOCAL_MODEL = "test-local-model"
 _LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 _LOCAL_ENV = {"AGENT_LOCAL_MODEL": _LOCAL_MODEL, "AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}
@@ -42,6 +45,10 @@ def load_provider_config(monkeypatch):
             "GEMINI_STRONGER_API_KEY": None,
             "OPENAI_API_KEY": None,
             "OPENAI_STRONGER_MODEL": None,
+            "OPENROUTER_API_KEY": None,
+            "OPENROUTER_STRONGER_MODEL": None,
+            "OPENROUTER_STRONGER_EFFORT": None,
+            "OPENROUTER_STRONGER_UPSTREAM": None,
             "AGENT_STRONGER_PROVIDER": None,
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
@@ -155,6 +162,29 @@ def test_config_openai_stronger_route(load_provider_config, overrides, enabled, 
 
     assert [(entry["model"], entry["api_key"], entry["base_url"]) for entry in dedicated] == (
         [(env["OPENAI_STRONGER_MODEL"], env["OPENAI_API_KEY"], _OPENAI_BASE_URL)] if enabled else []
+    )
+    assert settings["AGENT_STRONGER_PROVIDER"] == expected_provider
+
+
+@pytest.mark.parametrize(
+    "overrides, enabled, expected_provider",
+    [
+        ({}, True, "openrouter-stronger"),
+        ({"OPENROUTER_API_KEY": None}, False, "gemini-gemma4-31b"),
+        ({"OPENROUTER_STRONGER_MODEL": None}, False, "gemini-gemma4-31b"),
+        ({"OPENROUTER_STRONGER_MODEL": " \t"}, False, "gemini-gemma4-31b"),
+        ({"GEMINI_STRONGER_MODEL": _GEMINI_STRONGER_MODEL}, True, "gemini-stronger"),
+        (_OPENAI_STRONGER_ENV | {"GEMINI_STRONGER_MODEL": _GEMINI_STRONGER_MODEL}, True, "openai-stronger"),
+        (_OPENAI_STRONGER_ENV | {"AGENT_STRONGER_PROVIDER": "openrouter-stronger"}, True, "openrouter-stronger"),
+    ],
+    ids=["enabled", "no-key", "no-model", "blank-model", "gemini-first", "openai-first", "explicit-override"],
+)
+def test_config_openrouter_stronger_route(load_provider_config, overrides, enabled, expected_provider):
+    settings = load_provider_config(**(_OPENROUTER_STRONGER_ENV | overrides))
+    dedicated = [entry for entry in settings["PROVIDERS"] if entry["name"] == "openrouter-stronger"]
+
+    assert [(entry["model"], entry["api_key"], entry["base_url"]) for entry in dedicated] == (
+        [(_OPENROUTER_MODEL, "test-openrouter", _OPENROUTER_BASE_URL)] if enabled else []
     )
     assert settings["AGENT_STRONGER_PROVIDER"] == expected_provider
 
@@ -591,6 +621,31 @@ def test_openai_stronger_is_excluded_from_unselected_routes(
     )
     assert requests == [models[name] for name in order]
     assert "openai-stronger" in models
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("override", ["openrouter-stronger", "groq"], ids=["ordinary", "unselected-stronger"])
+def test_openrouter_stronger_is_excluded_from_unselected_routes(
+    provider_client, load_configured_providers, monkeypatch, stream, override,
+):
+    client, install = provider_client
+    providers = load_configured_providers()
+    providers.append({
+        "name": "openrouter-stronger", "model": _OPENROUTER_MODEL,
+        "api_key": "test-openrouter", "base_url": _OPENROUTER_BASE_URL,
+    })
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["model"])
+        return _quota_error(None)
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", override)
+    install(handler, providers=providers)
+
+    _exhaustion_detail(client, stream, "openrouter-unselected", stronger=override == "groq")
+
+    assert set(requests) == {entry["model"] for entry in providers if entry["name"] != "openrouter-stronger"}
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1083,6 +1138,147 @@ def test_gemini_stronger_uses_separate_auth_and_replays_its_signature(
         "content": "The library closes at 8 p.m.",
     }
     assert "fixture-signature" not in json.dumps(db.get_history(session_id))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    "effort, upstream, fall_back, text_only",
+    [
+        (None, None, False, True),
+        ("low", "decart/fp4", True, False),
+        ("high", None, False, False),
+        ("max", "decart/fp4", False, False),
+    ],
+    ids=["defaults", "pinned-low-fallback", "unpinned-high", "pinned-max"],
+)
+def test_openrouter_stronger_replays_reasoning_details_for_tool_continuation(
+    provider_client, load_provider_config, monkeypatch, stream, effort, upstream, fall_back, text_only,
+):
+    client, install = provider_client
+    requests = []
+    queries = []
+    query = "library hours"
+    result = "The library closes at 8 p.m."
+    raw_reasoning = "private-reasoning-text"
+    details = [
+        {"type": "reasoning.text", "text": "private-reasoning-detail", "index": 0},
+        {"type": "reasoning.encrypted", "data": "private-reasoning-data", "index": 1},
+    ]
+    call = {
+        "id": "library-lookup", "type": "function",
+        "function": {"name": "web_search", "arguments": json.dumps({"query": query})},
+    }
+
+    def search(query):
+        queries.append(query)
+        return result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append((request, body))
+        if request.url.host != "openrouter.ai":
+            return _answer(stream)
+        if len(requests) != 1:
+            return _quota_error(None) if fall_back else _answer(stream, model=_OPENROUTER_MODEL)
+        if stream:
+            first = {"reasoning": raw_reasoning[:8]} if text_only else {"reasoning_details": [details[0]]}
+            second = {"reasoning": raw_reasoning[8:]} if text_only else {"reasoning_details": [details[1]]}
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"},
+                content=(
+                    _sse_chunk(model=_OPENROUTER_MODEL, role="assistant", **first)
+                    + _sse_chunk(model=_OPENROUTER_MODEL, tool_calls=[{"index": 0, **call}], **second)
+                    + _sse_chunk(model=_OPENROUTER_MODEL, finish_reason="tool_calls")
+                    + b"data: [DONE]\n\n"
+                ),
+            )
+        return httpx.Response(200, json={
+            "id": "test", "object": "chat.completion", "created": 0, "model": _OPENROUTER_MODEL,
+            "choices": [{
+                "index": 0, "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant", "content": None, "tool_calls": [call],
+                    "reasoning": raw_reasoning, **({} if text_only else {"reasoning_details": details}),
+                },
+            }],
+        })
+
+    settings = load_provider_config(
+        **_OPENROUTER_STRONGER_ENV, OPENROUTER_STRONGER_EFFORT=effort, OPENROUTER_STRONGER_UPSTREAM=upstream,
+    )
+    for name in ("AGENT_STRONGER_PROVIDER", "OPENROUTER_STRONGER_EFFORT", "OPENROUTER_STRONGER_UPSTREAM"):
+        if name in settings:
+            monkeypatch.setattr(agent.config, name, settings[name])
+    monkeypatch.setattr(agent.config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=settings["PROVIDERS"])
+    session_id = "openrouter-stronger-tool-turn"
+    expected_provider = "gemini-gemma4-31b" if fall_back else "openrouter-stronger"
+    if stream:
+        events = _stream_turn(client, session_id, stronger=True)
+        assert events[-1]["type"] == "done", events[-1]
+        assert events[-1]["provider"] == expected_provider
+        assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+        assert any(event.get("stage") == "reasoning" for event in events)
+        public_payload = json.dumps(events)
+    else:
+        response = client.post("/chat", json={"message": "hello", "session_id": session_id, "stronger": True})
+        assert response.status_code == 200, response.text
+        assert response.json()["provider"] == expected_provider
+        assert response.json()["response"] == "Fallback answer."
+        public_payload = response.text
+
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message="Thanks.")
+    assert queries == [query]
+    assert [request.url.host for request, _ in requests] == [
+        "openrouter.ai", "openrouter.ai", *(["generativelanguage.googleapis.com"] if fall_back else []),
+        "generativelanguage.googleapis.com",
+    ]
+    policy = {"zdr": True, "data_collection": "deny", "require_parameters": True}
+    if upstream:
+        policy.update(only=[upstream], allow_fallbacks=False)
+    for request, body in requests[:2]:
+        assert request.method == "POST"
+        assert str(request.url) == f"{_OPENROUTER_BASE_URL}/chat/completions"
+        assert request.headers["Authorization"] == "Bearer test-openrouter"
+        assert body["model"] == _OPENROUTER_MODEL
+        assert body.get("stream", False) is stream
+        assert body["provider"] == policy
+        if effort:
+            assert body["reasoning"] == {"effort": effort}
+        else:
+            assert "reasoning" not in body
+        assert {"parallel_tool_calls", "reasoning_effort", "reasoning_details"}.isdisjoint(body)
+        assert body["tool_choice"] == "auto"
+        assert any(tool["function"]["name"] == "web_search" for tool in body["tools"])
+
+    initial, continuation = (body for _, body in requests[:2])
+    prior_messages = initial["messages"]
+    assert continuation["messages"][:-2] == prior_messages
+    assert all("reasoning_details" not in message for message in prior_messages)
+    assistant, tool = continuation["messages"][-2:]
+    assert assistant["role"] == "assistant"
+    assert assistant["tool_calls"] == [call]
+    if text_only:
+        assert assistant["reasoning"] == raw_reasoning
+        assert "reasoning_details" not in assistant
+    else:
+        assert assistant["reasoning_details"] == details
+        assert "reasoning" not in assistant
+    assert tool == {"role": "tool", "tool_call_id": call["id"], "name": "web_search", "content": result}
+    if fall_back:
+        assert requests[2][1]["messages"] == [
+            *prior_messages, {key: value for key, value in assistant.items() if key != "reasoning_details"}, tool,
+        ]
+    for request, body in requests[2:]:
+        assert request.headers["Authorization"] == "Bearer test-gemini"
+        assert body["parallel_tool_calls"] is True
+        assert {"provider", "reasoning", "reasoning_effort"}.isdisjoint(body)
+
+    for payload in (public_payload, json.dumps(db.get_history(session_id)),
+                    *(json.dumps(body) for _, body in requests[2:])):
+        assert "reasoning_details" not in payload
+        assert "private-reasoning-" not in payload
 
 
 def _responses_api_reply(stream, *, response_id, request_body, output,

@@ -37,6 +37,13 @@ OPENAI_STRONGER_EFFORT = os.environ.get("OPENAI_STRONGER_EFFORT", "low").strip()
 if OPENAI_STRONGER_EFFORT not in {"low", "medium", "high", "xhigh", "max"}:
     log.warning("Invalid OPENAI_STRONGER_EFFORT; using low")
     OPENAI_STRONGER_EFFORT = "low"
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_STRONGER_MODEL = os.environ.get("OPENROUTER_STRONGER_MODEL", "").strip()
+OPENROUTER_STRONGER_UPSTREAM = os.environ.get("OPENROUTER_STRONGER_UPSTREAM", "").strip()
+OPENROUTER_STRONGER_EFFORT = os.environ.get("OPENROUTER_STRONGER_EFFORT", "").strip().lower()
+if OPENROUTER_STRONGER_EFFORT not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
+    log.warning("Invalid OPENROUTER_STRONGER_EFFORT; using the model default")
+    OPENROUTER_STRONGER_EFFORT = ""
 AGENT_LOCAL_BASE_URL = os.environ.get("AGENT_LOCAL_BASE_URL", "").strip()
 AGENT_LOCAL_MODEL = os.environ.get("AGENT_LOCAL_MODEL", "").strip()
 AGENT_LOCAL_API_KEY = os.environ.get("AGENT_LOCAL_API_KEY", "").strip()
@@ -105,6 +112,8 @@ if OPENAI_STRONGER_MODEL and OPENAI_API_KEY:
     _default_stronger_provider = "openai-stronger"
 elif GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
     _default_stronger_provider = "gemini-stronger"
+elif OPENROUTER_STRONGER_MODEL and OPENROUTER_API_KEY:
+    _default_stronger_provider = "openrouter-stronger"
 AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or _default_stronger_provider
 
 # In quality mode, deep/ambiguous requests retain the quality-first chain;
@@ -195,6 +204,14 @@ if OPENAI_STRONGER_MODEL and OPENAI_API_KEY:
         "api_key": OPENAI_API_KEY,
         "base_url": "https://api.openai.com/v1",
         "model": OPENAI_STRONGER_MODEL,
+    })
+
+if OPENROUTER_STRONGER_MODEL and OPENROUTER_API_KEY:
+    PROVIDERS.append({
+        "name": "openrouter-stronger",
+        "api_key": OPENROUTER_API_KEY,
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": OPENROUTER_STRONGER_MODEL,
     })
 
 if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:

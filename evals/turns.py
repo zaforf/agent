@@ -264,7 +264,8 @@ async def run_suite(
             if results["turns"] and pause_seconds:
                 await asyncio.sleep(pause_seconds)
             completions.reset()
-            events = agent.run_stream(prompt, history, stronger=is_responses or provider_name == "gemini-stronger")
+            stronger = is_responses or provider_name in {"gemini-stronger", "openrouter-stronger"}
+            events = agent.run_stream(prompt, history, stronger=stronger)
             row, turn_messages = await _measure(events, completions, timeout_seconds)
             if is_codex:
                 await completions.completions.reset()

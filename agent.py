@@ -48,6 +48,7 @@ _PROVIDER_LABELS = {
     "gemini-chat-fallback": "Gemini fallback model",
     "gemini-stronger": "Dedicated Gemini model",
     "openai-stronger": "OpenAI stronger model",
+    "openrouter-stronger": "OpenRouter stronger model",
     "gemini-gemma4-26b": "Gemma 26B",
     "gemini-gemma4-31b": "Gemma 31B",
     "groq": "Groq",
@@ -158,7 +159,7 @@ def _request_profile(messages: list[dict]) -> str:
 
 
 def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[str, list[dict]]:
-    dedicated = {"gemini-stronger", openai_responses.PROVIDER}
+    dedicated = {"gemini-stronger", openai_responses.PROVIDER, "openrouter-stronger"}
     clients = [
         entry for entry in _clients
         if entry["name"] not in dedicated or (stronger and config.AGENT_STRONGER_PROVIDER == entry["name"])
@@ -917,6 +918,16 @@ async def _create_provider_completion(entry: dict, kwargs: dict):
         if kwargs["model"] == "qwen/qwen3.8-27b":
             # Parsed reasoning stays separate from answer text and works with tools.
             kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}), "reasoning_format": "parsed"}
+    if entry["name"] == "openrouter-stronger":
+        provider = {"zdr": True, "data_collection": "deny", "require_parameters": True}
+        if upstream := config.OPENROUTER_STRONGER_UPSTREAM:
+            provider.update({"only": [upstream], "allow_fallbacks": False})
+        options = {"provider": provider}
+        if effort := config.OPENROUTER_STRONGER_EFFORT:
+            options["reasoning"] = {"effort": effort}
+        kwargs = {**kwargs, "extra_body": options}
+        # The eligible GLM and Astra endpoints don't advertise this optional hint.
+        kwargs.pop("parallel_tool_calls", None)
     return await entry["client"].chat.completions.create(**kwargs)
 
 
@@ -936,7 +947,7 @@ async def _close_provider_stream(stream) -> None:
 
 
 def _has_native_reasoning(delta) -> bool:
-    return any(
+    return bool(getattr(delta, "reasoning_details", None)) or any(
         isinstance(value := getattr(delta, name, None), str) and bool(value.strip())
         for name in ("reasoning", "reasoning_content")
     )
@@ -1088,6 +1099,7 @@ class _ToolQuotaRetry:
         self.candidates: dict[str, tuple[float, float | None, dict, dict, bool]] = {}
         self.synthesis: tuple[float | None, dict, dict] | None = None
         self.responses_replay: dict[int, list[dict]] = {}
+        self.openrouter_reasoning: dict[int, dict] = {}
 
     def reset_step(self) -> None:
         self.candidates.clear()
@@ -1245,6 +1257,12 @@ class _ProviderRequests:
         messages = self.messages
         if compacted:
             messages = _compact_messages(messages, from_saved_tools=self.stream and not self.use_tools)
+        if entry["name"] == "openrouter-stronger" and self.quota_retry.openrouter_reasoning:
+            replay = self.quota_retry.openrouter_reasoning
+            messages = [
+                {**message, **replay[id(message)]} if id(message) in replay else message
+                for message in messages
+            ]
         kwargs = {
             "model": entry["model"],
             "messages": _messages_for_provider(messages, entry["name"], self.signatures),
@@ -1781,6 +1799,11 @@ async def run(
                         signatures[id(call)] = (provider, signature)
             elif provider == openai_responses.PROVIDER and (items := getattr(msg, "responses_output", None)):
                 quota_retry.responses_replay[id(assistant_entry)] = items
+            elif provider == "openrouter-stronger":
+                if details := getattr(msg, "reasoning_details", None):
+                    quota_retry.openrouter_reasoning[id(assistant_entry)] = {"reasoning_details": details}
+                elif reasoning := getattr(msg, "reasoning", None):
+                    quota_retry.openrouter_reasoning[id(assistant_entry)] = {"reasoning": reasoning}
         messages.append(assistant_entry)
 
         if not getattr(msg, "tool_calls", None):
@@ -1915,6 +1938,8 @@ async def run_stream(
             visible_parts: list[str] = []
             tool_calls_slots: list[dict] = []
             responses_output = None
+            openrouter_reasoning: list[dict] = []
+            openrouter_reasoning_text: list[str] = []
             # Keep the SSE connection informative while the provider is still
             # establishing the stream.  Some reasoning models do not emit a
             # first chunk for many seconds, and their first chunk may be
@@ -1978,6 +2003,11 @@ async def run_stream(
                 delta = choice.delta
                 if provider == openai_responses.PROVIDER and finish_reason == "tool_calls":
                     responses_output = getattr(delta, "responses_output", None)
+                if provider == "openrouter-stronger":
+                    if details := getattr(delta, "reasoning_details", None):
+                        openrouter_reasoning.extend(details)
+                    if reasoning := getattr(delta, "reasoning", None):
+                        openrouter_reasoning_text.append(reasoning)
                 received_refusal |= bool(getattr(delta, "refusal", None)) or (
                     finish_reason == "content_filter"
                 )
@@ -2102,6 +2132,12 @@ async def run_stream(
                 messages.append(assistant_entry)
                 if responses_output:
                     quota_retry.responses_replay[id(assistant_entry)] = responses_output
+                if openrouter_reasoning:
+                    quota_retry.openrouter_reasoning[id(assistant_entry)] = {"reasoning_details": openrouter_reasoning}
+                elif openrouter_reasoning_text:
+                    quota_retry.openrouter_reasoning[id(assistant_entry)] = {
+                        "reasoning": "".join(openrouter_reasoning_text),
+                    }
 
                 specs: list[tuple[str, str, dict]] = []
                 for ntc in native_tc_list:
