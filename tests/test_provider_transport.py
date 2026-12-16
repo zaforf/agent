@@ -16,6 +16,13 @@ import db
 import main
 
 
+_CLOUDFLARE_ENV = {
+    "CLOUDFLARE_ACCOUNT_ID": "test-account",
+    "CLOUDFLARE_API_TOKEN": "test-cloudflare-token",
+}
+_CLOUDFLARE_DEFAULT_MODEL = "@cf/openai/gpt-oss-120b"
+
+
 @pytest.fixture
 def load_configured_providers(monkeypatch):
     def load(**overrides):
@@ -27,6 +34,9 @@ def load_configured_providers(monkeypatch):
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
             "CEREBRAS_API_KEY": "test-cerebras",
+            "CLOUDFLARE_ACCOUNT_ID": None,
+            "CLOUDFLARE_API_TOKEN": None,
+            "CLOUDFLARE_MODEL": None,
         }
         with monkeypatch.context() as setup:
             setup.setattr("dotenv.load_dotenv", lambda: None)
@@ -79,6 +89,30 @@ def test_config_skips_unconfigured_or_duplicate_gemini_chat_fallback(load_config
     assert "gemini-chat-fallback" not in [entry["name"] for entry in providers]
 
 
+@pytest.mark.parametrize(
+    "credentials",
+    [{}, {"CLOUDFLARE_ACCOUNT_ID": "test-account"}, {"CLOUDFLARE_API_TOKEN": "test-cloudflare-token"}],
+    ids=["unset", "account-only", "token-only"],
+)
+def test_config_skips_cloudflare_without_both_credentials(load_configured_providers, credentials):
+    providers = load_configured_providers(**credentials)
+
+    assert "cloudflare" not in [entry["name"] for entry in providers]
+
+
+@pytest.mark.parametrize(
+    "override, expected_model",
+    [(None, _CLOUDFLARE_DEFAULT_MODEL), ("@cf/openai/gpt-oss-20b", "@cf/openai/gpt-oss-20b")],
+    ids=["default-model", "model-override"],
+)
+def test_config_loads_cloudflare_with_both_credentials(load_configured_providers, override, expected_model):
+    providers = load_configured_providers(**_CLOUDFLARE_ENV, CLOUDFLARE_MODEL=override)
+
+    assert [(entry["model"], entry["api_key"]) for entry in providers if entry["name"] == "cloudflare"] == [
+        (expected_model, "test-cloudflare-token"),
+    ]
+
+
 @pytest.fixture
 def provider_client(monkeypatch, tmp_db):
     sdk_client = openai.AsyncOpenAI
@@ -120,6 +154,38 @@ def provider_client(monkeypatch, tmp_db):
         yield client, install
         for entry in entries:
             client.portal.call(entry["client"].close)
+
+
+@pytest.mark.parametrize(
+    "mode, message, expected",
+    [
+        (
+            "responsive", "Explain why this works",
+            ["gemini-gemma4-26b", "groq", "cloudflare", "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras"],
+        ),
+        (
+            "quality", "Look up the current weather",
+            ["groq", "cloudflare", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras", "gemini-gemma4-31b"],
+        ),
+        (
+            "quality", "Explain why this works",
+            ["gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq", "gemini-chat-fallback", "cloudflare"],
+        ),
+    ],
+    ids=["responsive", "quality-fast", "quality-conservative"],
+)
+def test_configured_cloudflare_provider_order(provider_client, load_configured_providers, monkeypatch, mode, message, expected):
+    _, install = provider_client
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
+    install(
+        lambda request: pytest.fail(f"Unexpected request to {request.url}"),
+        providers=load_configured_providers(**_CLOUDFLARE_ENV, GEMINI_CHAT_FALLBACK_MODEL="gemini-test-fallback"),
+    )
+
+    _, ordered = agent._ordered_clients([{"role": "user", "content": message}])
+
+    assert [entry["name"] for entry in ordered] == expected
 
 
 @pytest.fixture
@@ -361,9 +427,13 @@ def quota_timeline(monkeypatch):
 
 
 def _lookup(stream, query="Austin"):
+    return _tool_call_response(stream, call_id=f"lookup-{query}", name="web_search", arguments={"query": query})
+
+
+def _tool_call_response(stream, *, call_id, name, arguments):
     call = {
-        "id": f"lookup-{query}", "type": "function",
-        "function": {"name": "web_search", "arguments": json.dumps({"query": query})},
+        "id": call_id, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
     }
     if stream:
         return httpx.Response(
@@ -392,14 +462,14 @@ def _quota_error(retry_after, message="quota", **error_fields):
 _GROQ_TPM = "Rate limit reached for model on tokens per minute (TPM): Limit 8000, Used 4383, Requested 5114"
 
 
-def _assert_answer(client, stream, session_id, provider):
+def _assert_answer(client, stream, session_id, provider, **turn):
     if stream:
-        events = _stream_turn(client, session_id)
+        events = _stream_turn(client, session_id, **turn)
         assert events[-1]["type"] == "done", events[-1]
         assert events[-1]["provider"] == provider
         assert [e["text"] for e in events if e["type"] == "text_chunk"] == ["Fallback answer."]
     else:
-        response = client.post("/chat", json={"message": "hello", "session_id": session_id})
+        response = client.post("/chat", json={"message": "hello", "session_id": session_id, **turn})
         assert response.status_code == 200, response.text
         assert response.json()["provider"] == provider
         assert response.json()["response"] == "Fallback answer."
@@ -459,6 +529,90 @@ def test_configured_gemini_chat_fallback_resumes_tool_step_after_429s(
     }]
     assert tool_result == {
         "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": search_result,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_configured_cloudflare_continues_tool_turn(
+    provider_client, load_configured_providers, quota_timeline, monkeypatch, stream
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    requests = []
+    cloudflare_requests = []
+    memory = "Prefers the accessible entrance."
+    source = "https://campus.test/entrances"
+    fetch_result = "The south entrance ramp stays open until 8 p.m.\n"
+    question = "Which entrance should I use after 6 p.m.?"
+    attachment = {"type": "text", "filename": "hours.txt", "content": "Closes at 8 p.m."}
+
+    async def prefetch(_, __):
+        return [memory]
+
+    def fetch(url):
+        timeline.append(("fetch", url))
+        return fetch_result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        model = body["model"]
+        if len(requests) == 1:
+            return _lookup(stream)
+        if model == _CLOUDFLARE_DEFAULT_MODEL:
+            cloudflare_requests.append(request)
+            if len(cloudflare_requests) == 1:
+                return _tool_call_response(stream, call_id="fetch-entrances", name="fetch_url", arguments={"url": source})
+            return _answer(stream, model=model)
+        if model == "test-groq-model":
+            return _quota_error(None, "Daily quota exceeded")
+        if model == "test-cerebras-model":
+            return httpx.Response(402, json={"error": {"message": "Payment required"}})
+        return httpx.Response(503, json={"error": {"message": "Service unavailable"}})
+
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "quality")
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "fetch_url", fetch)
+    install(handler, providers=load_configured_providers(**_CLOUDFLARE_ENV, CEREBRAS_MODEL="test-cerebras-model"))
+
+    _assert_answer(
+        client, stream, "cloudflare-tool-step", "cloudflare", message=question, attachments=[attachment],
+    )
+
+    assert timeline == [("tool", "Austin"), ("fetch", source)]
+    assert [body["model"] for body in requests] == [
+        "gemma-4-31b-it", "gemma-4-31b-it", "gemma-4-26b-a4b-it", "test-cerebras-model", "test-groq-model",
+        _CLOUDFLARE_DEFAULT_MODEL, _CLOUDFLARE_DEFAULT_MODEL,
+    ]
+    for request in cloudflare_requests:
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.cloudflare.com/client/v4/accounts/test-account/ai/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer test-cloudflare-token"
+
+    continuation, completion = requests[-2:]
+    messages = continuation["messages"]
+    assert all(body["messages"] == messages for body in requests[1:-2])
+    assert requests[0]["messages"] == messages[:-2]
+    assert continuation["tool_choice"] == "auto"
+    assert any(tool["function"]["name"] == "fetch_url" for tool in continuation["tools"])
+    memory_message, user, search_call, search_result = messages[-4:]
+    assert memory_message["role"] == "user" and memory in memory_message["content"]
+    assert user == {"role": "user", "content": [
+        {"type": "text", "text": "[File: hours.txt]\nCloses at 8 p.m."},
+        {"type": "text", "text": question},
+    ]}
+    assert search_call["tool_calls"][0]["id"] == "lookup-Austin"
+    assert search_result == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": "Search results for Austin.",
+    }
+    assert completion["messages"][:-2] == messages
+    fetch_call, result = completion["messages"][-2:]
+    assert fetch_call["tool_calls"] == [{
+        "id": "fetch-entrances", "type": "function",
+        "function": {"name": "fetch_url", "arguments": json.dumps({"url": source})},
+    }]
+    assert result == {
+        "role": "tool", "name": "fetch_url", "tool_call_id": "fetch-entrances", "content": fetch_result,
     }
 
 
