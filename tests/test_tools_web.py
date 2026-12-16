@@ -334,6 +334,82 @@ def test_summarizer_failure_falls_back_to_raw(monkeypatch):
     assert fetch.fetch_url(url, raw=True, offset=8_000).endswith("End of page.")
 
 
+@pytest.mark.parametrize("evidence", [True, False], ids=["evidence", "failed-extraction"])
+def test_long_page_excerpts_keep_both_edges_on_complete_lines(monkeypatch, evidence):
+    url = "https://example.test/latest"
+    final_url = "https://docs.example.test/directory"
+    prompt = "Find Quasar and Vesper."
+    contact = (
+        "For access requests, include the applicant's full name and reference number in your message, "
+        "describe the issue and when it first appeared, and send the completed request to intake@example.invalid."
+    )
+    first = (
+        "Quasar support hours are listed below.\n"
+        + ("Outreach notice. " * 40).rstrip() + "\n" + contact
+    )
+    second = (
+        "Start with the original application. " * 9
+        + "Vesper follow-up requests go to the records desk."
+    )
+    separator = "\n" + "Background material.\n" * 420
+    second_start = len(first) + len(separator)
+    text = first + separator + second
+    extracted = []
+
+    def get_page(requested_url, headers):
+        assert requested_url == url
+        return httpx.Response(200, text=text, request=httpx.Request("GET", final_url))
+
+    def fail_extraction(system, request):
+        extracted.append(request)
+        raise httpx.ReadTimeout("synthetic extraction timeout")
+
+    monkeypatch.setattr(fetch, "_fetch_with_retries", get_page)
+    monkeypatch.setattr(fetch, "extract_with_gemma", fail_extraction)
+
+    out = fetch.fetch_url(url, prompt=prompt, evidence=evidence)
+
+    assert len(out) <= 4_000
+    header, *parts = re.split(r"\n\n\[Excerpt chars (\d+):(\d+)\]\n", out)
+    assert header.endswith(f"\nSource: {final_url}")
+    assert ("Structured page summarization was unavailable." in header) is (not evidence)
+    assert list(zip(map(int, parts[0::3]), map(int, parts[1::3]))) == [
+        (0, len(first)), (second_start, len(text)),
+    ]
+    assert parts[2::3] == [first, second]
+
+    assert fetch.fetch_url(url, prompt=prompt, raw=True, evidence=evidence) == (
+        text[:8_000] + f"\n\n[… {len(text) - 8_000:,} more chars — "
+        "call fetch_url with offset=8000 to continue in raw mode]"
+    )
+    assert fetch.fetch_url(url, prompt=prompt, offset=8_000, evidence=evidence) == text[8_000:]
+    assert fetch.fetch_url(url, prompt=prompt, offset=second_start, evidence=evidence) == second
+    assert extracted == ([] if evidence else [f"{prompt}\n\n---\n\n{text}"])
+
+
+def test_evidence_keeps_word_boundaries_when_match_line_exceeds_budget(monkeypatch):
+    url = "https://example.test/directory"
+    fact = "Quasar intake requests go to intake@example.invalid."
+    prefix = "Background information. " * 380
+    text = prefix + fact + " Archived material." * 300
+    _mock_fetch(monkeypatch, text, content_type="text/plain")
+
+    def unexpected_extraction(*args):
+        pytest.fail("Evidence mode must not call the summarizer.")
+
+    monkeypatch.setattr(fetch, "extract_with_gemma", unexpected_extraction)
+
+    out = fetch.fetch_url(url, prompt="Find Quasar.", evidence=True)
+
+    assert len(out) <= 4_000
+    assert f"\nSource: {url}\n\n" in out
+    [excerpt] = list(re.finditer(r"\[Excerpt chars (\d+):(\d+)\]\n", out))
+    start, end = map(int, excerpt.groups())
+    assert 0 < start <= len(prefix) < len(prefix) + len(fact) <= end < len(text)
+    assert text[start - 1] == text[end] == " "
+    assert out[excerpt.end():] == text[start:end]
+
+
 @pytest.mark.parametrize("extraction", ["timeout", " ", "<thinking>Internal notes</thinking>"])
 def test_failed_extraction_returns_deep_verbatim_excerpts(monkeypatch, extraction):
     url = "https://example.com/latest"

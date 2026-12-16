@@ -40,6 +40,7 @@ _FETCH_BACKOFF_BUDGET_S = 20
 _EXCERPT_SCAN_LIMIT    = 512_000
 _EXCERPT_TOTAL_LIMIT   = 4_000
 _EXCERPT_MAX_COUNT     = 3
+_EXCERPT_LINE_SLACK    = 120
 _EXCERPT_URL = re.compile(r"<?https?://[^\s<>]+>?", re.IGNORECASE)
 _EXCERPT_TERM = re.compile(r"\b(?:\d{1,4}/\d{1,4}|\w{3,})\b")
 _EXCERPT_STOP_WORDS = set("""
@@ -156,22 +157,35 @@ def _summarize_content(text: str, prompt: str) -> str:
 
 
 def _excerpt_span(text: str, anchor: int, match_end: int) -> tuple[int, int]:
-    """Keep more context after the hit, preferring line boundaries near the edges."""
+    """Keep more context after the hit and complete lines within a little extra space."""
     start = max(0, anchor - 300)
     end = min(len(text), anchor + 850)
+    slack = _EXCERPT_LINE_SLACK
     if start:
-        line = text.find("\n", start, min(anchor, start + 120))
-        if line < 0:
-            line = max(text.find(" ", start, anchor), text.find("\n", start, anchor))
-        start = line + 1 if line >= 0 else anchor
+        line = text.rfind("\n", max(0, start - slack - 1), start)
+        if line >= 0:
+            start = line + 1
+        elif start <= slack:
+            start = 0
+        else:
+            line = text.find("\n", start, min(anchor, start + slack))
+            if line < 0:
+                line = max(text.find(" ", start, anchor), text.find("\n", start, anchor))
+            start = line + 1 if line >= 0 else anchor
     if end < len(text):
-        line = text.rfind("\n", max(match_end, end - 120), end)
-        if line < 0:
-            line = max(text.rfind(" ", match_end, end), text.rfind("\n", match_end, end))
+        line = text.find("\n", end, end + slack + 1)
         if line >= 0:
             end = line
-        elif match_end < end:
-            end = match_end
+        elif len(text) <= end + slack:
+            end = len(text)
+        else:
+            line = text.rfind("\n", max(match_end, end - slack), end)
+            if line < 0:
+                line = max(text.rfind(" ", match_end, end), text.rfind("\n", match_end, end))
+            if line >= 0:
+                end = line
+            elif match_end < end:
+                end = match_end
     return start, end
 
 
