@@ -39,6 +39,7 @@ _clients: list[dict] = [
 _provider_cooldowns: dict[str, float] = {}
 
 _PROVIDER_LABELS = {
+    "gemini-chat": "Gemini chat model",
     "gemini-gemma4-26b": "Gemma 26B",
     "gemini-gemma4-31b": "Gemma 31B",
     "groq": "Groq",
@@ -148,7 +149,7 @@ def _request_profile(messages: list[dict]) -> str:
 def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
     if config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
-            "gemini-gemma4-26b", "groq", "gemini-gemma4-31b", "cerebras"
+            "gemini-chat", "gemini-gemma4-26b", "groq", "gemini-gemma4-31b", "cerebras"
         )
         by_name = {entry["name"]: entry for entry in _clients}
         preferred = [by_name[name] for name in preferred_order if name in by_name]
@@ -159,7 +160,7 @@ def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
     profile = _request_profile(messages)
     if profile != "fast":
         return profile, _clients
-    preferred_order = ("groq", "gemini-gemma4-26b", "cerebras")
+    preferred_order = ("gemini-chat", "groq", "gemini-gemma4-26b", "cerebras")
     by_name = {entry["name"]: entry for entry in _clients}
     preferred = [by_name[name] for name in preferred_order if name in by_name]
     return profile, preferred + [
@@ -728,6 +729,36 @@ def _retry_after_seconds(error: RateLimitError) -> float | None:
     return delay if math.isfinite(delay) and delay >= 0 else None
 
 
+def _google_thought_signature(tool_call) -> str | None:
+    extra = getattr(tool_call, "extra_content", None)
+    google = extra.get("google") if isinstance(extra, dict) else None
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) and signature else None
+
+
+def _messages_for_provider(
+    messages: list[dict],
+    provider: str,
+    signatures: dict[int, tuple[str, str]] | None,
+) -> list[dict]:
+    if not signatures:
+        return messages
+    # Keep opaque signatures out of shared history. Only attach a signature
+    # to the exact tool call and Gemini client that originally produced it.
+    return [
+        {
+            **message,
+            "tool_calls": [
+                {**call, "extra_content": {"google": {"thought_signature": entry[1]}}}
+                if (entry := signatures.get(id(call))) and entry[0] == provider else call
+                for call in message["tool_calls"]
+            ],
+        }
+        if message.get("tool_calls") else message
+        for message in messages
+    ]
+
+
 class _ToolQuotaRetry:
     """One extra model request per turn, after tools have already returned."""
 
@@ -791,7 +822,10 @@ class _ToolQuotaRetry:
         raise ProviderExhausted(outcomes)
 
 
-async def _call(messages: list[dict], use_tools: bool = True, *, quota_retry: _ToolQuotaRetry | None = None) -> tuple:
+async def _call(
+    messages: list[dict], use_tools: bool = True, *, quota_retry: _ToolQuotaRetry | None = None,
+    signatures: dict[int, tuple[str, str]] | None = None,
+) -> tuple:
     """Non-streaming call; walks provider chain with retries."""
     if not _clients:
         raise ProviderExhausted({})
@@ -806,7 +840,10 @@ async def _call(messages: list[dict], use_tools: bool = True, *, quota_retry: _T
             outcomes[name] = "cooldown"
             log.info("provider=%s temporarily unavailable; skipping", name)
             continue
-        kwargs = dict(model=entry["model"], messages=messages, max_tokens=8192)
+        kwargs = dict(
+            model=entry["model"], messages=_messages_for_provider(messages, name, signatures),
+            max_tokens=8192,
+        )
         if use_tools:
             kwargs["tools"] = TOOL_SCHEMAS
             kwargs["tool_choice"] = "auto"
@@ -842,7 +879,7 @@ async def _call(messages: list[dict], use_tools: bool = True, *, quota_retry: _T
                         await asyncio.sleep(2 ** attempt)
                     continue
                 if _is_input_too_large(e) and not compacted:
-                    kwargs["messages"] = _compact_messages(messages)
+                    kwargs["messages"] = _messages_for_provider(_compact_messages(messages), name, signatures)
                     compacted = True
                     log.warning("provider=%s input too large; retrying with active-turn context: %s", name, e)
                     continue
@@ -863,6 +900,7 @@ async def _call(messages: list[dict], use_tools: bool = True, *, quota_retry: _T
 async def _call_stream(
     messages: list[dict], *, interrupted_providers: set[str], outcomes: dict[str, str],
     quota_retry: _ToolQuotaRetry | None = None, use_tools: bool = True,
+    signatures: dict[int, tuple[str, str]] | None = None,
 ) -> tuple:
     """Streaming call; walks provider chain with retries."""
     if not _clients:
@@ -879,7 +917,7 @@ async def _call_stream(
             continue
         kwargs = dict(
             model       = entry["model"],
-            messages    = messages,
+            messages    = _messages_for_provider(messages, name, signatures),
             max_tokens  = 8192,
             stream      = True,
         )
@@ -916,7 +954,8 @@ async def _call_stream(
                         await asyncio.sleep(2 ** attempt)
                     continue
                 if _is_input_too_large(e) and not compacted:
-                    kwargs["messages"] = _compact_messages(messages, from_saved_tools=not use_tools)
+                    compacted_messages = _compact_messages(messages, from_saved_tools=not use_tools)
+                    kwargs["messages"] = _messages_for_provider(compacted_messages, name, signatures)
                     compacted = True
                     log.warning("stream provider=%s input too large; retrying with active-turn context: %s", name, e)
                     continue
@@ -1219,9 +1258,11 @@ async def run(
     # Pending background summarization tasks: (message_dict, asyncio.Task)
     pending_summaries: list[tuple[dict, asyncio.Task]] = []
     quota_retry = _ToolQuotaRetry()
+    signatures: dict[int, tuple[str, str]] = {}
 
     for iteration in range(MAX_TOOL_ITERATIONS):
-        response, provider = await _call(messages, quota_retry=quota_retry)
+        options = {"signatures": signatures} if signatures else {}
+        response, provider = await _call(messages, quota_retry=quota_retry, **options)
         quota_retry.candidates.clear()
         session_log.log("THOUGHT", response.choices[0].message.content or "")
 
@@ -1236,13 +1277,18 @@ async def run(
                  "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
                 for tc in msg.tool_calls
             ]
+            if provider.startswith("gemini-"):
+                for tc, call in zip(msg.tool_calls, assistant_entry["tool_calls"]):
+                    if signature := _google_thought_signature(tc):
+                        signatures[id(call)] = (provider, signature)
         messages.append(assistant_entry)
 
         if not getattr(msg, "tool_calls", None):
             final = _visible_after_think(content)
             if not final and content.strip():
                 repair_messages = messages + [{"role": "user", "content": _REPAIR_USER}]
-                response2, provider2 = await _call(repair_messages, use_tools=False)
+                options = {"signatures": signatures} if signatures else {}
+                response2, provider2 = await _call(repair_messages, use_tools=False, **options)
                 provider_used = provider2
                 content2 = response2.choices[0].message.content or ""
                 # Never fall back to raw repair text; malformed/unclosed thought
@@ -1344,6 +1390,7 @@ async def run_stream(
     interrupted_providers: set[str] = set()
     outcomes: dict[str, str] = {}
     quota_retry = _ToolQuotaRetry()
+    signatures: dict[int, tuple[str, str]] = {}
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         provider = None
@@ -1357,6 +1404,8 @@ async def run_stream(
             # first chunk for many seconds, and their first chunk may be
             # hidden thinking rather than visible text.
             stream_options = {"use_tools": False} if from_saved_tools else {}
+            if signatures:
+                stream_options["signatures"] = signatures
             stream_task = asyncio.create_task(
                 _call_stream(
                     messages, interrupted_providers=interrupted_providers, outcomes=outcomes,
@@ -1401,13 +1450,14 @@ async def run_stream(
                         return
                     tool_mode = True
                     for tc in delta.tool_calls:
-                        if not tc.function:
+                        signature = _google_thought_signature(tc) if provider.startswith("gemini-") else None
+                        if not tc.function and signature is None:
                             continue
                         idx = tc.index if tc.index is not None else 0
                         tid = (tc.id or "").strip()
                         fn = tc.function
-                        name_frag = (fn.name or "").strip()
-                        has_args = fn.arguments is not None
+                        name_frag = (fn.name or "").strip() if fn else ""
+                        has_args = fn is not None and fn.arguments is not None
 
                         slot: dict | None = None
                         if name_frag:
@@ -1434,6 +1484,10 @@ async def run_stream(
                             slot["arguments"] = _merge_stream_fragment(
                                 slot["arguments"], fn.arguments
                             )
+                        if signature is not None:
+                            if slot is None:
+                                slot = _stream_resolve_slot_for_name(tool_calls_slots, tid, idx)
+                            slot["thought_signature"] = signature
 
                 if delta.content and not tool_mode:
                     raw_parts.append(delta.content)
@@ -1474,11 +1528,14 @@ async def run_stream(
                         args_obj = json.loads(tc["arguments"] or "{}")
                     except json.JSONDecodeError:
                         args_obj = {}
-                    native_tc_list.append({
+                    call = {
                         "id":   tc_id,
                         "type": "function",
                         "function": {"name": tc["name"], "arguments": json.dumps(args_obj)},
-                    })
+                    }
+                    native_tc_list.append(call)
+                    if signature := tc.get("thought_signature"):
+                        signatures[id(call)] = (provider, signature)
 
                 messages.append({
                     "role":       "assistant",
@@ -1554,7 +1611,8 @@ async def run_stream(
                         {"role": "assistant", "content": full_content},
                         {"role": "user", "content": _REPAIR_USER},
                     ]
-                    response2, provider2 = await _call(repair_messages, use_tools=False)
+                    options = {"signatures": signatures} if signatures else {}
+                    response2, provider2 = await _call(repair_messages, use_tools=False, **options)
                     provider_used = provider2
                     rtxt = _visible_after_think(response2.choices[0].message.content or "")
                     if not rtxt:

@@ -208,6 +208,23 @@ def test_responsive_mode_uses_fixed_26b_first_order(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("mode", ["responsive", "quality"])
+def test_opt_in_gemini_model_starts_the_turn_with_existing_fallbacks(monkeypatch, mode):
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent, "_clients", [
+        {"name": "gemini-gemma4-31b"},
+        {"name": "gemini-gemma4-26b"},
+        {"name": "cerebras"},
+        {"name": "groq"},
+        {"name": "gemini-chat", "model": "gemini-4-hydrogen"},
+    ])
+
+    _, ordered = agent._ordered_clients([{"role": "user", "content": "Find the current docs"}])
+    names = [entry["name"] for entry in ordered]
+    assert names[0] == "gemini-chat"
+    assert set(names[1:]) == {"gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq"}
+
+
 def test_memory_tool_timeout_returns_model_visible_error(monkeypatch):
     import time
 

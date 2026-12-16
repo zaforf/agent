@@ -35,6 +35,52 @@ def _install_fake_tool(monkeypatch, name, impl):
     monkeypatch.setattr(agent, "TOOL_FUNCTIONS", {name: impl})
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_gemini_replays_its_thought_signature_only_to_its_own_endpoint(
+    monkeypatch, tmp_system_prompt, providers, streaming,
+):
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    signature = {"google": {"thought_signature": "fixture-signature"}}
+    tool_call = {
+        "id": "signed", "type": "function", "function": {"name": "fake_tool", "arguments": "{}"},
+        "extra_content": signature,
+    }
+    if streaming:
+        tool_reply = [ChatCompletionChunk.model_validate({
+            "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, **tool_call}]}}],
+        })]
+        final = [text_chunk("answer")]
+    else:
+        tool_reply = ChatCompletion.model_validate({
+            "id": "test", "object": "chat.completion", "created": 0, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "tool_calls": [tool_call]}}],
+        })
+        final = make_response(content="answer")
+
+    _install_fake_tool(monkeypatch, "fake_tool", lambda: "saved reply")
+    source = "gemini-gemma4-26b"
+    gemini, other = providers([[tool_reply, RuntimeError("provider failed")], [final]], names=[source, "groq"])
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setitem(agent._clients[0], "model", "gemini-4-hydrogen")
+
+    async def run_turn():
+        if streaming:
+            events = [event async for event in agent.run_stream("find it", [])]
+            return events[-1]["turn_messages"]
+        _, _, turn, _ = await agent.run("find it", [])
+        return turn
+
+    turn = asyncio.run(run_turn())
+    assert turn[-1]["content"] == "answer"
+    assert gemini.calls[-1]["messages"][-2]["tool_calls"][0]["extra_content"] == signature
+    assert "extra_content" not in other.calls[-1]["messages"][-2]["tool_calls"][0]
+    assert other.calls[-1]["messages"][-1]["content"] == "saved reply"
+    assert "extra_content" not in turn[1]["tool_calls"][0]
+
+
 # ── 1. Tool results flow back into next LLM call ─────────────────────────────
 
 def test_tool_results_flow_back_into_next_llm_call(monkeypatch, tmp_system_prompt, providers):

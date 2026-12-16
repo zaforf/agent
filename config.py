@@ -18,6 +18,7 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 # editing several modules independently.
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
 
 # Optional: Telegram bot long-polling transport (issue #60). Empty = disabled.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -128,6 +129,13 @@ PROVIDERS: list[dict] = [
         "model":    GROQ_MODEL,
     },
 ]
+if GEMINI_CHAT_MODEL:
+    PROVIDERS.insert(0, {
+        "name": "gemini-chat",
+        "api_key": GEMINI_API_KEY,
+        "base_url": GEMINI_BASE_URL,
+        "model": GEMINI_CHAT_MODEL,
+    })
 
 DATA_DIR           = Path(__file__).parent / "data"
 SYSTEM_PROMPT_PATH = DATA_DIR / "system_prompt.md"
