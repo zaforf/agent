@@ -691,7 +691,7 @@ def test_first_output_deadline_includes_request_opening(provider_client, monkeyp
             timeline.append("primary body read")
             await asyncio.sleep(0.1)
             timeline.append("primary output ready")
-            yield _sse_chunk(content="Primary answer.") + b"data: [DONE]\n\n"
+            yield _sse_chunk(content="Primary answer.")
 
     async def handler(request):
         timeline.append(request.url.host)
