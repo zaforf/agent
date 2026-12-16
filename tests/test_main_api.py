@@ -391,6 +391,30 @@ def test_chat_passes_stronger_only_for_selected_turn(client, monkeypatch, path):
     assert [prior for prior, _ in calls] == [[], history[:2], history[:4]]
 
 
+@pytest.mark.parametrize("arguments", [None, []], ids=["null", "array"])
+def test_chat_recovers_from_non_object_remember_arguments(client, monkeypatch, providers, arguments):
+    from tests.conftest import make_response
+
+    remember = AsyncMock(side_effect=AssertionError("Malformed call should not reach the memory store"))
+    monkeypatch.setattr(agent, "_prefetch_memories", AsyncMock(return_value=[]))
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "remember", remember)
+    provider = providers([[
+        make_response(tool_calls=[{"id": "bad-remember", "name": "remember", "args": arguments}]),
+        make_response("I can explain the next step."),
+    ]])
+
+    response = client.post("/chat", json={"session_id": "invalid-remember", "message": "Explain the next step."})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["response"] == "I can explain the next step."
+    result = provider.calls[1]["messages"][-1]
+    assert result == {
+        "role": "tool", "name": "remember", "tool_call_id": "bad-remember",
+        "content": "Error in remember: tool arguments must be a JSON object.",
+    }
+    remember.assert_not_called()
+
+
 def test_review_latest_answer_appends_turn_with_original_context(client, monkeypatch):
     session_id = "review-latest"
     history_path = f"/sessions/{session_id}/history"

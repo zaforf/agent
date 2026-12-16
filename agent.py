@@ -583,6 +583,8 @@ _Remembered = set[tuple[str, str | None]]
 
 
 def _remember_key(args: dict) -> tuple[str, str] | None:
+    if not isinstance(args, dict):
+        return None
     content = args.get("content")
     category = args.get("category", "fact")
     if set(args) <= {"content", "category"} and isinstance(content, str) and isinstance(category, str):
@@ -1843,6 +1845,8 @@ def _build_system_prompt(*, output_channel: str = "default") -> str:
 # ── Tool execution helper ─────────────────────────────────────────────────────
 
 async def _run_tool_async(name: str, args: dict) -> str:
+    if not isinstance(args, dict):
+        return f"Error in {name}: tool arguments must be a JSON object."
     if name not in TOOL_FUNCTIONS:
         return f"Unknown tool: {name}"
     fn = TOOL_FUNCTIONS[name]
