@@ -79,6 +79,31 @@ still see the full schema list, but any other tool call receives an unknown-tool
 A fetch or file read outside the fixture set also returns a fixture error. History
 stays in memory and provider error bodies are omitted from the report.
 
+### Verify an actual code repair
+
+`--case repair` starts a separate synthetic workspace on macOS and asks the model
+to fix an async HTTP handler. It sees only numbered file reads, the two workspace
+edit tools, and a `shell_exec` callback for the fixed command
+`python -m unittest test_handler.py`. The callback runs a trusted verifier on a
+read-only snapshot. The verifier uses `sandbox-exec`, a minimal environment, no
+external network, and bounded runtime and output. If that sandbox is unavailable
+or cannot grade the known broken starter, the CLI stops before calling the model.
+The fixture uses synthetic source and no personal memory.
+
+```sh
+python -B -m evals.turns --live --provider codex-app-server \
+  --model gpt-6.3-astra --case repair --timeout-seconds 90
+```
+
+Read the stream's `terminal` separately from `repair.status`. A repair passes
+when the file changes, the model runs the checks after its last edit, and an
+independent run on the final file passes. The report records the check outcomes,
+runner exit code, and final SHA-256. A provider failure before any edit is
+ungraded. The CLI exits nonzero for an incomplete turn or a repair that did
+not pass. The cases exercise numeric and date-based delays, the missing-header
+rule, attempt count, one overall timeout, and cancellation. Use this as a
+controlled coding comparison with cooperative models.
+
 Each turn has a 45-second cap, including all of its model and tool rounds. Adjust it
 with `--timeout-seconds`. In a linked run, add `--pause-seconds 60` to wait between
 turns on a quota-limited account. The pause falls outside the turn timings and time cap.

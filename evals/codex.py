@@ -155,10 +155,11 @@ def _chunk(model, *, content=None, tool_calls=None, finish_reason=None):
 class CodexCompletions:
     """Bridge one eval turn at a time into the agent's native completions loop."""
 
-    def __init__(self, rpc, cwd, effort="low"):
+    def __init__(self, rpc, cwd, effort="low", *, fixture_names=FIXTURE_NAMES):
         self.rpc = rpc
         self.cwd = str(cwd)
         self.effort = effort
+        self.fixture_names = fixture_names
         self.thread_id = None
         self.turn_id = None
         self.pending_tool = None
@@ -184,7 +185,7 @@ class CodexCompletions:
                 "type": "function", "name": fn["name"], "description": fn["description"],
                 "inputSchema": fn["parameters"],
             }
-            for schema in tools if (fn := schema["function"])["name"] in FIXTURE_NAMES
+            for schema in tools if (fn := schema["function"])["name"] in self.fixture_names
         ]
         self.tool_names = {tool["name"] for tool in registered}
         started = await self.rpc.request("thread/start", {

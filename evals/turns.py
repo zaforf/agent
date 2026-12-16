@@ -6,13 +6,14 @@ import json
 import logging
 import math
 import time
-from contextlib import aclosing, suppress
+from contextlib import ExitStack, aclosing, suppress
 from datetime import date
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from evals import codex
+from evals import codex, repair
 import openai_responses
 
 
@@ -137,7 +138,7 @@ class _Completions:
         return None
 
 
-async def _measure(events, completions, timeout_seconds):
+async def _measure(events, completions, timeout_seconds, fixture_tools=FIXTURE_TOOLS):
     from agent import REPLY_LENGTH_ERROR
 
     start = time.perf_counter()
@@ -160,7 +161,7 @@ async def _measure(events, completions, timeout_seconds):
                     if first_tool is None:
                         first_tool = time.perf_counter()
                     name = event["name"]
-                    calls.append({"name": name, "args": event["args"], "allowed": name in FIXTURE_TOOLS})
+                    calls.append({"name": name, "args": event["args"], "allowed": name in fixture_tools})
                 elif kind == "text_chunk":
                     if first_text is None and event["text"].strip():
                         first_text = time.perf_counter()
@@ -219,9 +220,11 @@ async def run_suite(
         "model": selected["model"] if model is None else model,
     }
     is_codex = provider_name == codex.PROVIDER
+    is_repair = case == "repair"
+    schemas = repair.schemas_for_repair(agent.TOOL_SCHEMAS) if is_repair else agent.TOOL_SCHEMAS
     tool_names = [
-        schema["function"]["name"] for schema in agent.TOOL_SCHEMAS
-        if not is_codex or schema["function"]["name"] in codex.FIXTURE_NAMES
+        schema["function"]["name"] for schema in schemas
+        if not is_codex or is_repair or schema["function"]["name"] in codex.FIXTURE_NAMES
     ]
     results = {
         "provider": selected["name"],
@@ -236,7 +239,10 @@ async def run_suite(
         results["reasoning_effort"] = agent.config.GROQ_REASONING_EFFORT or "provider default"
     history = []
     prompts = PROMPTS
-    if case is not None:
+    if is_repair:
+        prompts = {"repair": repair.PROMPT}
+        results["case"] = case
+    elif case is not None:
         prompts = {case: PROMPTS[case]}
         results["case"] = case
         for prior in PROMPTS:
@@ -248,12 +254,12 @@ async def run_suite(
             ])
 
     with (
+        ExitStack() as fixture_scope,
         patch.object(agent, "_clients", [provider]),
         patch.object(agent.config, "AGENT_STRONGER_PROVIDER", selected["name"]),
         patch.object(agent, "_provider_cooldowns", {}),
         patch.object(agent, "_provider_overloaded_until", {}),
         patch.object(agent, "_session_loggers", {}),
-        patch.object(agent, "TOOL_FUNCTIONS", FIXTURE_TOOLS),
         patch.object(agent, "_summarize_for_history", return_value="Fixture output exceeded the history budget."),
         patch.object(agent.log, "disabled", True),
         patch.object(agent.config, "DEBUG_LOGGING", False),
@@ -261,17 +267,32 @@ async def run_suite(
         patch.object(memory, "recall_prefetch", _recall_prefetch),
         patch.object(memory_pins, "load_pinned_memories", return_value=[]),
     ):
+        fixture_tools = FIXTURE_TOOLS
+        if is_repair:
+            root = Path(fixture_scope.enter_context(TemporaryDirectory(prefix="agent-repair-")))
+            workspace = repair.RepairWorkspace(root)
+            fixture_scope.callback(workspace.close)
+            fixture_tools = workspace.tools
+            fixture_scope.enter_context(patch.object(agent, "TOOL_SCHEMAS", schemas))
+            fixture_scope.enter_context(patch.object(agent.config, "MEMORY_PREFETCH_ENABLED", False))
+            fixture_scope.enter_context(patch.object(agent, "_build_system_prompt", return_value=repair.SYSTEM_PROMPT))
+            fixture_scope.enter_context(patch.object(
+                agent, "append_workspace_edit_verification", lambda path, result: result,
+            ))
+        fixture_scope.enter_context(patch.object(agent, "TOOL_FUNCTIONS", fixture_tools))
         for name, prompt in prompts.items():
             if results["turns"] and pause_seconds:
                 await asyncio.sleep(pause_seconds)
             completions.reset()
             stronger = is_responses or provider_name in {"gemini-stronger", "openrouter-stronger"}
             events = agent.run_stream(prompt, history, stronger=stronger)
-            row, turn_messages = await _measure(events, completions, timeout_seconds)
+            row, turn_messages = await _measure(events, completions, timeout_seconds, fixture_tools)
             if is_codex:
                 await completions.completions.reset()
                 row["agent_completion_steps"] = row.pop("completion_calls")
             results["turns"].append({"id": name, "prompt": prompt, **row})
+            if is_repair:
+                results["repair"] = await asyncio.to_thread(workspace.finish, row["terminal"]["type"])
             if row["terminal"]["type"] != "done":
                 break
             history.extend(turn_messages)
@@ -283,10 +304,17 @@ async def _live(provider_name, *, model, effort, case, pause_seconds, timeout_se
     import agent
 
     try:
+        if case == "repair":
+            with TemporaryDirectory(prefix="agent-repair-check-") as directory:
+                workspace = repair.RepairWorkspace(Path(directory))
+                baseline = await asyncio.to_thread(repair.run_checks, workspace.handler)
+            if baseline.get("error") or baseline["exit_code"] != 1 or baseline["checks"].get("signature") != "pass":
+                raise codex.CodexEvalError("The repair verifier could not grade the known broken starter.")
         if provider_name == codex.PROVIDER:
             with TemporaryDirectory(prefix="agent-codex-eval-") as cwd:
                 async with codex.open_rpc(cwd) as (rpc, workspace):
-                    completions = codex.CodexCompletions(rpc, workspace, effort)
+                    fixture_names = repair.TOOL_NAMES if case == "repair" else codex.FIXTURE_NAMES
+                    completions = codex.CodexCompletions(rpc, workspace, effort, fixture_names=fixture_names)
                     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
                     entry = {"name": provider_name, "model": model or codex.DEFAULT_MODEL, "client": client}
                     with patch.object(agent, "_clients", [entry]):
@@ -310,7 +338,7 @@ def main():
     parser.add_argument("--model", type=str.strip, help="Override the model on the selected provider")
     parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="low",
                         help="Reasoning effort for codex-app-server")
-    parser.add_argument("--case", choices=PROMPTS, help="Measure one turn with fixed prior history")
+    parser.add_argument("--case", choices=(*PROMPTS, "repair"), help="Measure one isolated turn")
     parser.add_argument(
         "--pause-seconds", type=float, default=0, help="Wait between completed turns"
     )
@@ -342,7 +370,8 @@ def main():
 
     result["date"] = date.today().isoformat()
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return int(result["turns"][-1]["terminal"]["type"] != "done")
+    return int(result["turns"][-1]["terminal"]["type"] != "done"
+               or ("repair" in result and result["repair"]["status"] != "pass"))
 
 
 if __name__ == "__main__":

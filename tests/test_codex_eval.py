@@ -7,6 +7,7 @@ from collections import deque
 from openai.types.chat import ChatCompletionChunk
 
 from evals.codex import CodexCompletions
+from evals.repair import TOOL_NAMES, schemas_for_repair
 from tools import TOOL_SCHEMAS
 
 
@@ -100,6 +101,23 @@ def _assert_finished(choices, reason):
     assert choices
     assert choices[-1].finish_reason == reason
     assert all(choice.finish_reason is None for choice in choices[:-1])
+
+
+def test_codex_registers_the_same_repair_tools_as_hosted_providers(tmp_path):
+    async def exercise():
+        rpc = _FakeRpc()
+        rpc.events[0]["params"].update(tool="workspace_read", arguments={"path": "handler.py"})
+        adapter = CodexCompletions(rpc, cwd=tmp_path, fixture_names=TOOL_NAMES)
+        schemas = schemas_for_repair(TOOL_SCHEMAS)
+        stream = await adapter.create(model=MODEL, messages=MESSAGES, tools=schemas, stream=True)
+        chunks = [chunk async for chunk in stream]
+        return rpc.calls[0][1]["dynamicTools"], chunks
+
+    registered, [chunk] = asyncio.run(exercise())
+    assert {tool["name"] for tool in registered} == TOOL_NAMES
+    [shell] = [tool for tool in registered if tool["name"] == "shell_exec"]
+    assert shell["inputSchema"]["additionalProperties"] is False
+    assert chunk.choices[0].delta.tool_calls[0].function.name == "workspace_read"
 
 
 def test_codex_stream_suspends_for_tool_result_then_finishes_same_turn(tmp_path):

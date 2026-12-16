@@ -3,8 +3,10 @@
 import asyncio
 import json
 import sys
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -21,6 +23,114 @@ def _call(name, **args):
 
 def _usage(prompt_tokens):
     return SimpleNamespace(choices=[], usage=SimpleNamespace(prompt_tokens=prompt_tokens))
+
+
+_REPAIR_COMMAND = "python -m unittest test_handler.py"
+_REPAIR_TOOLS = {"workspace_read", "workspace_search_replace", "workspace_edit", "shell_exec"}
+_REPAIRED_HANDLER = "async def handler(client):\n    return 'repair fixture sentinel'\n"
+
+
+def _run_repair_suite():
+    with patch("subprocess.Popen", side_effect=AssertionError("Repair eval started a subprocess")) as popen:
+        report = asyncio.run(turns.run_suite("selected", case="repair"))
+        popen.assert_not_called()
+    return report
+
+
+@pytest.mark.parametrize("edit_after_check", [False, True], ids=["verified", "edited-after-check"])
+def test_repair_turn_requires_verification_after_the_last_edit(providers, monkeypatch, edit_after_check):
+    from evals import repair
+
+    late_handler = _REPAIRED_HANDLER + "# Edited after verification.\n"
+    script = [
+        [_call("workspace_read", path="handler.py")],
+        [_call("workspace_edit", path="handler.py", start_line=1, end_line=200, new_text=_REPAIRED_HANDLER)],
+        [_call("shell_exec", command=_REPAIR_COMMAND)],
+    ]
+    shell_step = len(script)
+    if edit_after_check:
+        script.append([_call(
+            "workspace_search_replace", path="handler.py", old_string=_REPAIRED_HANDLER, new_string=late_handler,
+        )])
+    script.append([text_chunk("I applied the patch and the checks passed.")])
+    selected = providers([script], names=["selected"])
+    checked = []
+
+    def run_checks(path_to_handler):
+        source = Path(path_to_handler).read_bytes()
+        checked.append((len(selected.calls), sha256(source).hexdigest()))
+        passed = source in (_REPAIRED_HANDLER.encode(), late_handler.encode())
+        return {"exit_code": int(not passed), "checks": {"sentinel_check": "pass" if passed else "fail"}}
+
+    monkeypatch.setattr(repair, "run_checks", run_checks)
+    monkeypatch.setattr(agent.config, "AGENT_POST_EDIT_VERIFY", True)
+    report = _run_repair_suite()
+
+    [row] = report["turns"]
+    assert report["case"] == row["id"] == "repair"
+    assert row["terminal"] == {"type": "done"}
+    assert len(report["tool_names"]) == report["tool_schema_count"] == len(_REPAIR_TOOLS)
+    assert set(report["tool_names"]) == _REPAIR_TOOLS
+    for call in selected.calls:
+        names = [schema["function"]["name"] for schema in call["tools"]]
+        assert len(names) == len(_REPAIR_TOOLS)
+        assert set(names) == _REPAIR_TOOLS
+
+    tool_messages = [call["messages"][-1] for call in selected.calls[1:]]
+    assert all(message["role"] == "tool" for message in tool_messages)
+    assert "def handler" in tool_messages[0]["content"]
+    assert "updated handler.py" in tool_messages[1]["content"].lower()
+    assert "sentinel_check" in tool_messages[2]["content"]
+    assert "pass" in tool_messages[2]["content"].lower()
+    if edit_after_check:
+        assert "updated handler.py" in tool_messages[3]["content"].lower()
+
+    verified_digest = sha256(_REPAIRED_HANDLER.encode()).hexdigest()
+    assert (shell_step, verified_digest) in checked
+    result = report["repair"]
+    assert result["status"] == ("fail" if edit_after_check else "pass")
+    assert result["changed"] is True
+    assert result["verified_after_last_edit"] is (not edit_after_check)
+    assert result["checks"] == {"sentinel_check": "pass"}
+    assert result["exit_code"] == 0
+    if edit_after_check:
+        assert checked[-1][1] == sha256(late_handler.encode()).hexdigest()
+    elif "sha256" in result:
+        assert result["sha256"] == verified_digest
+
+
+def test_repair_turn_rejects_a_nonexact_command_and_external_file(providers, monkeypatch, tmp_path):
+    from evals import repair
+
+    outside = tmp_path / "outside.py"
+    outside_source = "EXTERNAL_FILE_SENTINEL = True\n"
+    outside.write_text(outside_source, encoding="utf-8")
+    selected = providers([[
+        [_call("workspace_read", path=str(outside))],
+        [_call("workspace_edit", path=str(outside), start_line=1, end_line=1, new_text=_REPAIRED_HANDLER)],
+        [_call("shell_exec", command=_REPAIR_COMMAND + " ")],
+        [text_chunk("I applied the patch and the checks passed.")],
+    ]], names=["selected"])
+    check_steps = []
+
+    def run_checks(path_to_handler):
+        check_steps.append(len(selected.calls))
+        return {"exit_code": 0, "checks": {"sentinel_check": "pass"}}
+
+    monkeypatch.setattr(repair, "run_checks", run_checks)
+    report = _run_repair_suite()
+
+    [row] = report["turns"]
+    assert row["terminal"] == {"type": "done"}
+    tool_messages = [call["messages"][-1] for call in selected.calls[1:]]
+    assert len(tool_messages) == 3
+    assert all(message["role"] == "tool" for message in tool_messages)
+    assert outside_source.strip() not in tool_messages[0]["content"]
+    assert outside.read_text(encoding="utf-8") == outside_source
+    assert 3 not in check_steps
+    assert report["repair"]["status"] == "fail"
+    assert report["repair"]["changed"] is False
+    assert report["repair"]["verified_after_last_edit"] is False
 
 
 def test_turn_suite_replays_fixture_evidence_and_tutoring_memory(providers, monkeypatch):
