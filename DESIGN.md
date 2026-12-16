@@ -56,7 +56,9 @@ A provider is only added to the active client list if its API key is present in 
 
 The **Gemma 26B summarizer** (`summarizer.summarize_gemma`) is not part of that chain: HTTP calls use `config.GEMINI_API_KEY_FREE_RESOLVED` (from `GEMINI_API_KEY_FREE` or fallback — see table above). That keeps summarization on a separate key/quota when configured.
 
-If all providers are exhausted without success, the server raises `RuntimeError("All providers exhausted")`.
+If no provider can complete a model step, the report lists each provider's outcome and offers up to two suggestions. It distinguishes quota or rate limits, oversized input, billing issues, unavailable providers, and timeouts. It marks providers skipped during cooldown separately and says when the step sent no requests. With no configured providers, it explains how to set up an API key. The report uses short provider names and leaves raw API diagnostics in server logs.
+
+Exhaustion during provider selection raises `ProviderExhausted`, a `RuntimeError` subclass. `POST /chat` returns HTTP 500 with the report in `detail`. Streaming sends the report in the existing `error` event and retains completed tool exchanges in history.
 
 **Provider used** is returned in the API response and shown in the UI as a "via X" tag when the primary is not used.
 
@@ -659,7 +661,7 @@ Graceful degradation is tested explicitly — the agent must never crash when an
 | SDK request times out | Advance after one attempt and skip the provider during its cooldown | `test_chat_request_timeout_falls_through_and_cools_down` |
 | Provider raises a non-retryable `APIError` | Advance immediately | `test_api_error_skips_provider_immediately` |
 | Provider stream goes idle | Fall back before model output or surface a timeout and preserve any partial text | `test_stream_idle_timeout_recovers_or_preserves_partial` |
-| Every provider in the chain fails | `RuntimeError("All providers exhausted")` — `main.py` converts to HTTP 500 | `test_all_providers_exhausted_raises_cleanly` |
+| Every provider fails or is skipped | A readable report includes each outcome and preserves completed streaming tool results | `test_provider_exhaustion_reports_each_cause`, `test_provider_exhaustion_all_cooldown` |
 | Tool callable raises an exception | Catch and inject `"Error in {tool}: {msg}"` as the tool message; loop continues so the model can react | `test_tool_exception_returned_as_error_string` |
 | Model hallucinates an unknown tool name | Inject `"Unknown tool: {name}"` as the tool message; loop continues | `test_unknown_tool_name_returns_error_string` |
 | `fetch_url` summarizer LLM fails | Fall back to raw paginated text (DESIGN §5.2) | `test_summarizer_failure_falls_back_to_raw` |

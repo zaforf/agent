@@ -36,6 +36,55 @@ _clients: list[dict] = [
 
 _provider_cooldowns: dict[str, float] = {}
 
+_PROVIDER_LABELS = {
+    "gemini-gemma4-26b": "Gemma 26B",
+    "gemini-gemma4-31b": "Gemma 31B",
+    "groq": "Groq",
+    "cerebras": "Cerebras",
+}
+
+_RETRY_LATER = "Wait a moment and try again."
+# Prefer fixes the user can try in chat before changes to provider setup.
+_PROVIDER_OUTCOMES = {
+    "context": ("rejected the request as too large", "Shorten the request."),
+    "quota": ("reached a chat quota or rate limit", "Wait for the quota to reset and try again."),
+    "payment": ("reported a billing issue", "Check provider billing."),
+    "unavailable": ("is unavailable or access was denied", "Check provider access and configuration."),
+    "cooldown": ("was skipped during cooldown", _RETRY_LATER),
+    "timeout": ("timed out", _RETRY_LATER),
+    "connection": ("lost its connection", _RETRY_LATER),
+    "failed": ("could not respond", _RETRY_LATER),
+}
+
+
+class ProviderExhausted(RuntimeError):
+    """A safe public message with the outcome of each chat provider."""
+
+    def __init__(self, outcomes: dict[str, str]):
+        self.outcomes = outcomes.copy()
+        reasons = set(outcomes.values())
+        if not reasons:
+            super().__init__(
+                "No providers configured. Set a chat provider API key in the server configuration and restart the server."
+            )
+            return
+        if reasons == {"cooldown"}:
+            super().__init__(
+                f"All chat providers are in cooldown. No chat request was sent for this step. {_RETRY_LATER}"
+            )
+            return
+
+        details = []
+        for provider, reason in outcomes.items():
+            explanation, _ = _PROVIDER_OUTCOMES[reason]
+            label = _PROVIDER_LABELS.get(provider, "A chat provider")
+            details.append(f"{label} {explanation}.")
+        hints = dict.fromkeys(hint for reason, (_, hint) in _PROVIDER_OUTCOMES.items() if reason in reasons)
+        if "quota" in reasons:
+            hints.pop(_RETRY_LATER, None)
+        super().__init__(" ".join(["All providers exhausted.", *details, *list(hints)[:2]]))
+
+
 _COMPACT_SYSTEM_PROMPT = (
     "You are Zafir's personal AI assistant for technical work, learning, research, and general tasks.\n"
     "Be correct, direct, and useful. Ask one focused question only when a missing detail would materially change the result; otherwise make a reasonable assumption and proceed.\n"
@@ -136,10 +185,13 @@ def _compact_messages(messages: list[dict]) -> list[dict]:
     return [{"role": "system", "content": compact_system}, *active]
 
 
+_INPUT_LIMIT_MARKERS = ("too large", "too long", "tokens per minute", "context length")
+
+
 def _is_input_too_large(error: APIError) -> bool:
     return getattr(error, "status_code", None) in (400, 413) and any(
         marker in str(error).lower()
-        for marker in ("too large", "too long", "tokens per minute", "context length", "prompt")
+        for marker in (*_INPUT_LIMIT_MARKERS, "prompt")
     )
 
 MAX_TOOL_ITERATIONS = 30
@@ -619,6 +671,28 @@ def _extract_calls(msg) -> list[dict]:
 
 # ── Provider calls ────────────────────────────────────────────────────────────
 
+def _provider_error_reason(error: APIError | httpx.TransportError) -> str:
+    status = getattr(error, "status_code", None)
+    if isinstance(error, (APITimeoutError, httpx.TimeoutException)) or status in (408, 504):
+        return "timeout"
+    if isinstance(error, (APIConnectionError, httpx.TransportError)):
+        return "connection"
+    if status == 413 or (
+        status == 400 and any(marker in str(error).lower() for marker in _INPUT_LIMIT_MARKERS)
+    ):
+        return "context"
+    # Explicit request-size failures can arrive as 429. The distinction is for
+    # the report only, so the usual 429 cooldown and fallback still apply.
+    if status in (400, 429) and (
+        getattr(error, "code", None) in ("context_length_exceeded", "request_too_large")
+        or re.search(r"\b(?:request|prompt|input)(?: is)? too (?:large|long)\b", str(error).lower())
+    ):
+        return "context"
+    return {
+        401: "unavailable", 402: "payment", 403: "unavailable", 404: "unavailable", 429: "quota",
+    }.get(status, "failed")
+
+
 def _is_transient_provider_error(error: APIError) -> bool:
     status = getattr(error, "status_code", 0) or 0
     return isinstance(error, APIConnectionError) or status in (408, 409) or 500 <= status < 600
@@ -627,14 +701,16 @@ def _is_transient_provider_error(error: APIError) -> bool:
 async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
     """Non-streaming call; walks provider chain with retries."""
     if not _clients:
-        raise RuntimeError("No providers configured — set at least one API key.")
+        raise ProviderExhausted({})
 
     profile, clients = _ordered_clients(messages)
     log.info("request profile=%s", profile)
-    last_err = None
+    outcomes: dict[str, str] = {}
     for entry in clients:
-        if not _provider_available(entry["name"]):
-            log.info("provider=%s temporarily unavailable; skipping", entry["name"])
+        name = entry["name"]
+        if not _provider_available(name):
+            outcomes[name] = "cooldown"
+            log.info("provider=%s temporarily unavailable; skipping", name)
             continue
         kwargs = dict(model=entry["model"], messages=messages, max_tokens=8192)
         if use_tools:
@@ -653,21 +729,21 @@ async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
                 # the same request.  Move on immediately so a fallback can
                 # produce the first token instead of adding several seconds
                 # of avoidable dead air.
-                last_err = e
+                outcomes[name] = _provider_error_reason(e)
                 _cooldown_provider(
                     entry["name"], config.PROVIDER_RATE_LIMIT_COOLDOWN_S, "rate_limit"
                 )
                 log.warning("provider=%s rate limited; skipping to next provider: %s", entry["name"], e)
                 break
             except APITimeoutError as e:
-                last_err = e
+                outcomes[name] = "timeout"
                 _cooldown_provider(
                     entry["name"], config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout"
                 )
-                log.warning("provider=%s request timed out; skipping to next provider", entry["name"])
+                log.warning("provider=%s request timed out; skipping to next provider: %s", name, e.__cause__ or e)
                 break
             except APIError as e:
-                last_err = e
+                outcomes[name] = _provider_error_reason(e)
                 if _is_transient_provider_error(e):
                     log.warning("provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
                     if attempt < 2:
@@ -676,7 +752,7 @@ async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
                 if _is_input_too_large(e) and not compacted:
                     kwargs["messages"] = _compact_messages(messages)
                     compacted = True
-                    log.warning("provider=%s input too large; retrying with active-turn context", entry["name"])
+                    log.warning("provider=%s input too large; retrying with active-turn context: %s", name, e)
                     continue
                 if getattr(e, "status_code", None) in (402, 403, 404):
                     _cooldown_provider(
@@ -685,24 +761,27 @@ async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
                 log.warning("provider=%s attempt=%d api error (skipping): %s", entry["name"], attempt, e)
                 break
             except Exception as e:
-                last_err = e
+                outcomes[name] = "failed"
                 log.warning("provider=%s attempt=%d unexpected error (skipping): %s", entry["name"], attempt, e)
                 break
 
-    raise RuntimeError(f"All providers exhausted. Last error: {last_err}")
+    raise ProviderExhausted(outcomes)
 
 
-async def _call_stream(messages: list[dict], *, interrupted_providers: set[str]) -> tuple:
+async def _call_stream(
+    messages: list[dict], *, interrupted_providers: set[str], outcomes: dict[str, str]
+) -> tuple:
     """Streaming call; walks provider chain with retries."""
     if not _clients:
-        raise RuntimeError("No providers configured.")
+        raise ProviderExhausted({})
 
     profile, clients = _ordered_clients(messages)
     log.info("stream request profile=%s", profile)
-    last_err = None
     for entry in clients:
-        if entry["name"] in interrupted_providers or not _provider_available(entry["name"]):
-            log.info("stream provider=%s temporarily unavailable; skipping", entry["name"])
+        name = entry["name"]
+        if name in interrupted_providers or not _provider_available(name):
+            outcomes.setdefault(name, "cooldown")
+            log.info("stream provider=%s temporarily unavailable; skipping", name)
             continue
         kwargs = dict(
             model       = entry["model"],
@@ -723,22 +802,22 @@ async def _call_stream(messages: list[dict], *, interrupted_providers: set[str])
             except RateLimitError as e:
                 # Quota exhaustion is provider-specific and retrying it here
                 # only delays the next provider in the chain.
-                last_err = e
+                outcomes[name] = _provider_error_reason(e)
                 _cooldown_provider(
                     entry["name"], config.PROVIDER_RATE_LIMIT_COOLDOWN_S, "rate_limit"
                 )
                 log.warning("stream provider=%s rate limited; skipping to next provider: %s", entry["name"], e)
                 break
             except APITimeoutError as e:
-                last_err = e
+                outcomes[name] = "timeout"
                 interrupted_providers.add(entry["name"])
                 _cooldown_provider(
                     entry["name"], config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout"
                 )
-                log.warning("stream provider=%s request timed out; skipping to next provider", entry["name"])
+                log.warning("stream provider=%s request timed out; skipping to next provider: %s", name, e.__cause__ or e)
                 break
             except APIError as e:
-                last_err = e
+                outcomes[name] = _provider_error_reason(e)
                 if _is_transient_provider_error(e):
                     log.warning("stream provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
                     if attempt < 2:
@@ -747,7 +826,7 @@ async def _call_stream(messages: list[dict], *, interrupted_providers: set[str])
                 if _is_input_too_large(e) and not compacted:
                     kwargs["messages"] = _compact_messages(messages)
                     compacted = True
-                    log.warning("stream provider=%s input too large; retrying with active-turn context", entry["name"])
+                    log.warning("stream provider=%s input too large; retrying with active-turn context: %s", name, e)
                     continue
                 if getattr(e, "status_code", None) in (402, 403, 404):
                     _cooldown_provider(
@@ -756,11 +835,11 @@ async def _call_stream(messages: list[dict], *, interrupted_providers: set[str])
                 log.warning("stream provider=%s attempt=%d api error (skipping): %s", entry["name"], attempt, e)
                 break
             except Exception as e:
-                last_err = e
+                outcomes[name] = "failed"
                 log.warning("stream provider=%s attempt=%d unexpected error (skipping): %s", entry["name"], attempt, e)
                 break
 
-    raise RuntimeError(f"All providers exhausted for streaming. Last error: {last_err}")
+    raise ProviderExhausted(outcomes)
 
 
 # ── System prompt helpers ─────────────────────────────────────────────────────
@@ -1155,6 +1234,7 @@ async def run_stream(
     # Pending background summarization tasks: (message_dict, asyncio.Task)
     pending_summaries: list[tuple[dict, asyncio.Task]] = []
     interrupted_providers: set[str] = set()
+    outcomes: dict[str, str] = {}
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         provider = None
@@ -1167,7 +1247,7 @@ async def run_stream(
             # first chunk for many seconds, and their first chunk may be
             # hidden thinking rather than visible text.
             stream_task = asyncio.create_task(
-                _call_stream(messages, interrupted_providers=interrupted_providers)
+                _call_stream(messages, interrupted_providers=interrupted_providers, outcomes=outcomes)
             )
             wait_started = time.monotonic()
             try:
@@ -1254,6 +1334,7 @@ async def run_stream(
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
 
             interrupted_providers.clear()
+            outcomes.clear()
             # Flush any partial thought buffer
             tail = stripper.finalize()
             if tail and not tool_mode:
@@ -1384,19 +1465,23 @@ async def run_stream(
                 return
         except asyncio.CancelledError:
             raise
-        except (APIConnectionError, httpx.TransportError) as e:
+        except (APIError, httpx.TransportError) as e:
             # Body reads run outside the SDK's request retry loop and can raise raw HTTPX errors.
-            detail = str(e) or type(e).__name__
-            if isinstance(e, httpx.ReadTimeout):
-                detail = f"Provider stream timed out after {config.PROVIDER_IDLE_READ_TIMEOUT_S:g}s without data."
+            log.warning("stream provider=%s interrupted: %s", provider, e)
+            reason = _provider_error_reason(e)
+            explanation, hint = _PROVIDER_OUTCOMES[reason]
+            label = _PROVIDER_LABELS.get(provider, "The chat provider")
+            detail = f"{label} {explanation}. {hint}"
             # An interrupted stream can restart safely before receiving model output.
             if (
                 provider
+                and isinstance(e, (APIConnectionError, httpx.TransportError))
                 and not raw_parts
                 and not visible_parts
                 and not tool_calls_slots
                 and iteration + 1 < MAX_TOOL_ITERATIONS
             ):
+                outcomes[provider] = reason
                 interrupted_providers.add(provider)
                 _cooldown_provider(
                     provider,
@@ -1407,9 +1492,11 @@ async def run_stream(
                     entry["name"] not in interrupted_providers and _provider_available(entry["name"])
                     for entry in _clients
                 ):
-                    log.warning("stream provider=%s interrupted before output: %s", provider, detail)
                     yield {"type": "status", "stage": "fallback"}
                     continue
+                for entry in _clients:
+                    outcomes.setdefault(entry["name"], "cooldown")
+                detail = str(ProviderExhausted(outcomes))
             tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), detail)
             yield {"type": "error", "detail": detail, "turn_messages": tm}
             return
