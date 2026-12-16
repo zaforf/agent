@@ -51,6 +51,8 @@ If the stream connection fails before any model text or tool-call fragments arri
 
 Set `GEMINI_CHAT_MODEL` to try a specific model, such as `gemini-4-hydrogen`, first in either mode. It uses `GEMINI_API_KEY` and falls through to the existing chain. The setting defaults to empty and affects chat only.
 
+Set `GEMINI_CHAT_FALLBACK_MODEL` to add a separate model, such as `gemini-3.8-flash`, as a fallback with the same Gemini chat key. It follows Groq in responsive mode and in the fast order under quality mode. It goes last in the conservative quality order. It can continue an in-progress tool turn using the current messages and completed results. The option is empty by default. It needs a Gemini chat key and a model ID distinct from the other Gemini chat entries. Each model has its own cooldown. Models that use the same key still share the Gemini project.
+
 The configured order starts each new user turn. After a model produces a tool step, its client gets first chance to continue that turn. Cooldowns still apply, and the remaining clients keep their configured fallback order. A model also gets first chance to repair its own thinking-only response.
 
 If a provider rejects a request specifically because its input is too large, the adapter retries that provider once with a compact system prompt and only the active user turn (plus ambient memory and live tool results). This preserves the current task while dropping older replay history; ordinary requests retain the full prompt and history.

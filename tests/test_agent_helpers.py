@@ -225,6 +225,42 @@ def test_opt_in_gemini_model_starts_the_turn_with_existing_fallbacks(monkeypatch
     assert set(names[1:]) == {"gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq"}
 
 
+@pytest.mark.parametrize(
+    "mode, message, expected_profile, expected_fallbacks",
+    [
+        (
+            "responsive", "Teach me why this works", "responsive",
+            ["gemini-gemma4-26b", "groq", "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras"],
+        ),
+        (
+            "quality", "current weather", "fast",
+            ["groq", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras", "gemini-gemma4-31b"],
+        ),
+        (
+            "quality", "Teach me why this works", "deep",
+            ["gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq", "gemini-chat-fallback"],
+        ),
+    ],
+    ids=["responsive", "quality-fast", "quality-conservative"],
+)
+def test_configured_gemini_chat_fallback_order(monkeypatch, mode, message, expected_profile, expected_fallbacks):
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
+    monkeypatch.setattr(agent, "_clients", [
+        {"name": "gemini-chat"},
+        {"name": "gemini-gemma4-31b"},
+        {"name": "gemini-gemma4-26b"},
+        {"name": "cerebras"},
+        {"name": "groq"},
+        {"name": "gemini-chat-fallback"},
+    ])
+
+    profile, ordered = agent._ordered_clients([{"role": "user", "content": message}])
+
+    assert profile == expected_profile
+    assert [entry["name"] for entry in ordered] == ["gemini-chat", *expected_fallbacks]
+
+
 def test_memory_tool_timeout_returns_model_visible_error(monkeypatch):
     import time
 

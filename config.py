@@ -19,6 +19,7 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
+GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
 
 # Optional: Telegram bot long-polling transport (issue #60). Empty = disabled.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -137,6 +138,17 @@ if GEMINI_CHAT_MODEL:
         "api_key": GEMINI_API_KEY,
         "base_url": GEMINI_BASE_URL,
         "model": GEMINI_CHAT_MODEL,
+    })
+
+if GEMINI_API_KEY and GEMINI_CHAT_FALLBACK_MODEL and not any(
+    provider["base_url"] == GEMINI_BASE_URL and provider["model"] == GEMINI_CHAT_FALLBACK_MODEL
+    for provider in PROVIDERS
+):
+    PROVIDERS.append({
+        "name": "gemini-chat-fallback",
+        "api_key": GEMINI_API_KEY,
+        "base_url": GEMINI_BASE_URL,
+        "model": GEMINI_CHAT_FALLBACK_MODEL,
     })
 
 DATA_DIR           = Path(__file__).parent / "data"
