@@ -300,6 +300,45 @@ def blocked_stream(tmp_db, monkeypatch):
     return finish, calls
 
 
+@pytest.mark.parametrize("path", ["/chat", "/chat/stream"], ids=["chat", "stream"])
+def test_chat_passes_stronger_only_for_selected_turn(client, monkeypatch, path):
+    calls = []
+
+    async def fake_run(user_message, history, **kwargs):
+        calls.append((list(history), kwargs))
+        return "ok", "fake", [
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": "ok"},
+        ], []
+
+    async def fake_stream(user_message, history, **kwargs):
+        _, provider, turn, _ = await fake_run(user_message, history, **kwargs)
+        yield {"type": "done", "provider": provider, "turn_messages": turn}
+
+    monkeypatch.setattr(agent, "run", fake_run)
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+
+    session_id = "stronger-once"
+    for payload in (
+        {"message": "first", "stronger": True},
+        {"message": "second", "stronger": False},
+        {"message": "third"},
+    ):
+        response = client.post(path, json={"session_id": session_id, **payload})
+        assert response.status_code == 200
+        assert '"fake"' in response.text
+
+    assert calls[0][1].get("stronger") is True
+    assert all("stronger" not in kwargs for _, kwargs in calls[1:])
+    history = db.get_history(session_id)
+    assert history == [
+        {"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "second"}, {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "third"}, {"role": "assistant", "content": "ok"},
+    ]
+    assert [prior for prior, _ in calls] == [[], history[:2], history[:4]]
+
+
 def test_recover_saved_tool_work_without_executing_tools(client, monkeypatch, providers):
     from tests.conftest import text_chunk, tool_chunk
 
@@ -416,6 +455,37 @@ def failed_recovery_turn(tmp_db):
     return main.RecoverChatRequest(session_id=session_id, failed_turn_id=failed_turn_id), trace
 
 
+@pytest.mark.parametrize("metadata", [
+    {}, {"_stronger": False}, {"_stronger": 1}, {"_stronger": "true"}, {"_stronger": True},
+], ids=["old-row", "false", "integer", "string", "true"])
+def test_recovery_inherits_only_literal_true_from_failure_footer(
+    client, monkeypatch, failed_recovery_turn, metadata,
+):
+    request, trace = failed_recovery_turn
+    trace[-1].update(metadata)
+    assert db.update_turn_messages(request.failed_turn_id, trace)
+    calls = []
+
+    async def fake_stream(user_message, history, *, session_id, **kwargs):
+        calls.append((history, kwargs))
+        yield {"type": "done", "provider": "fake", "turn_messages": [
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": "Recovered reply"},
+        ]}
+
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+    response = client.post("/chat/stream/recover", json=request.model_dump())
+
+    assert response.status_code == 200
+    assert '"type": "done"' in response.text
+    assert "_stronger" not in response.text
+    expected_options = {"from_saved_tools": True}
+    if metadata.get("_stronger") is True:
+        expected_options["stronger"] = True
+    assert calls == [(trace[:-1], expected_options)]
+    assert db.get_history(request.session_id)[:len(trace)] == trace
+
+
 @pytest.mark.parametrize("write_failure", ["exception", "not_updated"])
 def test_recovery_write_failure_releases_reservation_and_allows_retry(
     client, monkeypatch, failed_recovery_turn, write_failure,
@@ -512,12 +582,13 @@ def test_recovery_can_be_cancelled_after_model_done_before_persistence(monkeypat
     asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 
 
-def test_chat_stream_replays_matching_requests_and_rejects_conflicts(blocked_stream):
+@pytest.mark.parametrize("stronger", [False, True], ids=["default", "stronger"])
+def test_chat_stream_replays_matching_requests_and_rejects_conflicts(blocked_stream, stronger):
     finish, calls = blocked_stream
 
     async def scenario():
         attachment = main.Attachment(type="image", filename="graph.png", content="data:image/png;base64,AAAA")
-        req = main.ChatRequest(message="go", session_id="reconnect", attachments=[attachment])
+        req = main.ChatRequest(message="go", session_id="reconnect", attachments=[attachment], stronger=stronger)
         first = (await main.chat_stream(req)).body_iterator
         prefix = [await anext(first), await anext(first)]
 
@@ -529,6 +600,7 @@ def test_chat_stream_replays_matching_requests_and_rejects_conflicts(blocked_str
             {"message": "different"},
             {"attachments": [attachment.model_copy(update={"content": "data:image/png;base64,BBBB"})]},
             {"attachments": [attachment.model_copy(update={"filename": "renamed.png"})]},
+            {"stronger": not stronger},
         ):
             with pytest.raises(HTTPException) as exc:
                 await main.chat_stream(req.model_copy(update=update))
@@ -670,7 +742,8 @@ def test_chat_stream_cancel_before_producer_starts(tmp_db, monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 
 
-def test_chat_stream_error_uses_turn_messages_when_sent(client, monkeypatch):
+@pytest.mark.parametrize("stronger", [False, True], ids=["default", "stronger"])
+def test_chat_stream_error_uses_turn_messages_when_sent(client, monkeypatch, stronger):
     """Error payload may include full turn (e.g. tool_calls + tool + error footer)."""
     tc = {
         "id": "tc_0",
@@ -698,7 +771,7 @@ def test_chat_stream_error_uses_turn_messages_when_sent(client, monkeypatch):
     with client.stream(
         "POST",
         "/chat/stream",
-        json={"message": "ask", "session_id": "err-tm"},
+        json={"message": "ask", "session_id": "err-tm", "stronger": stronger},
     ) as r:
         assert r.status_code == 200
         body = b"".join(r.iter_bytes()).decode()
@@ -707,6 +780,13 @@ def test_chat_stream_error_uses_turn_messages_when_sent(client, monkeypatch):
     assert [m.get("role") for m in hist] == ["user", "assistant", "tool", "assistant"]
     assert hist[2]["name"] == "workspace_read"
     assert hist[2]["content"] == "file contents"
+    assert hist[-1] == {
+        "role": "assistant", "content": "**Error:** injected", "_failed": True,
+        **({"_stronger": True} if stronger else {}),
+    }
+    display = client.get("/sessions/err-tm/history")
+    assert display.json()["recoverable_turn_id"] is not None
+    assert "_stronger" not in display.text
     r = client.post("/chat/stream/cancel", json={"session_id": "nope"})
     assert r.status_code == 200
     assert r.json() == {"cancelled": False}

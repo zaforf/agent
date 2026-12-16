@@ -607,6 +607,57 @@ def _assert_answer(client, stream, session_id, provider, **turn):
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("custom_provider", [False, True], ids=["31b", "configured"])
+def test_stronger_send_keeps_evidence_through_fallback_and_only_affects_one_turn(
+    provider_client, load_configured_providers, monkeypatch, stream, custom_provider
+):
+    client, install = provider_client
+    requests = []
+    searches = []
+    candidates = load_configured_providers(GEMINI_CHAT_FALLBACK_MODEL="strong-model")
+    providers = [entry for entry in candidates if entry["name"].startswith("gemini-")]
+    strong = "gemini-chat-fallback" if custom_provider else "gemini-gemma4-31b"
+    fallback = "gemini-gemma4-31b" if custom_provider else "gemini-gemma4-26b"
+    models = {entry["name"]: entry["model"] for entry in providers}
+    result = "The south entrance closes at 8 p.m."
+
+    async def prefetch(text, history):
+        return ["Use the south entrance when possible."]
+
+    def search(query):
+        searches.append(query)
+        return result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return _tool_call_response(stream, call_id="entrance", name="web_search", arguments={"query": "hours"})
+        if len(requests) == 2:
+            return _quota_error(None, "Daily quota exceeded")
+        return _answer(stream)
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", strong)
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=providers)
+    session_id = "stronger-turn"
+    _assert_answer(client, stream, session_id, fallback, stronger=True, message="Find campus hours.")
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message="Thanks.")
+
+    assert [request["model"] for request in requests] == [
+        models[strong], models[strong], models[fallback], models["gemini-gemma4-26b"],
+    ]
+    assert searches == ["hours"]
+    assert "Use the south entrance when possible." in requests[0]["messages"][-2]["content"]
+    assert requests[2]["messages"] == requests[1]["messages"]
+    assert requests[2]["messages"][-1] == {
+        "role": "tool", "name": "web_search", "tool_call_id": "entrance", "content": result,
+    }
+    assert db.get_history(session_id)[0] == {"role": "user", "content": "Find campus hours."}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
 def test_configured_gemini_chat_fallback_resumes_tool_step_after_429s(
     provider_client, load_configured_providers, monkeypatch, stream
 ):

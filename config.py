@@ -85,6 +85,10 @@ if _provider_mode_raw not in {"responsive", "quality"}:
     _provider_mode_raw = "responsive"
 AGENT_PROVIDER_MODE = _provider_mode_raw
 
+# A one-turn stronger request promotes an existing provider by name. If it
+# cannot run, the turn tries 31B and then the responsive fallbacks.
+AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or "gemini-gemma4-31b"
+
 # In quality mode, deep/ambiguous requests retain the quality-first chain;
 # obvious quick/current/inspection requests can use a faster provider without
 # changing the fallback set.

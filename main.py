@@ -136,6 +136,7 @@ class _StreamTurnState:
         user_content: "str | list | None" = None,
         web_events: _WebStreamEvents | None = None,
         from_saved_tools: bool = False,
+        stronger: bool = False,
     ):
         self.session_id = session_id
         self.req_message = req_message
@@ -145,6 +146,7 @@ class _StreamTurnState:
         self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
         self.web_events = web_events
         self.from_saved_tools = from_saved_tools
+        self.stronger = stronger
         self.turn_messages: list[dict] = []
         self.pending: list[tuple[dict, asyncio.Task]] = []
         self.full_response = ""
@@ -244,8 +246,11 @@ async def _persist_stream_turn(state: _StreamTurnState, recovery_done: dict | No
                 err,
             )
         _patch_display_files(synthetic, state.display_files)
-        if synthetic[-1].get("role") == "assistant" and not synthetic[-1].get("tool_calls"):
-            synthetic[-1]["_failed"] = True
+        footer = synthetic[-1]
+        if footer.get("role") == "assistant" and not footer.get("tool_calls"):
+            footer["_failed"] = True
+            if state.stronger:
+                footer["_stronger"] = True
         history.extend(synthetic)
         db.update_turn_messages(state.pending_row_id, synthetic)
         _spawn_title_update(state.session_id, state.req_message)
@@ -284,6 +289,8 @@ async def _run_stream_turn(
         kwargs = {"output_channel": output_channel} if "output_channel" in run_stream_sig.parameters else {}
         if state.from_saved_tools:
             kwargs["from_saved_tools"] = True
+        if state.stronger:
+            kwargs["stronger"] = True
         async for event in agent.run_stream(user_content, history, session_id=state.session_id, **kwargs):
             event_type = event.get("type")
             if timing["first_event_ms"] is None:
@@ -497,6 +504,7 @@ class ChatRequest(BaseModel):
     message:     str
     session_id:  str             = "default"
     attachments: list[Attachment] = []
+    stronger:    bool = False
 
 
 class StreamCancelRequest(BaseModel):
@@ -580,6 +588,7 @@ async def complete_chat_turn(
     *,
     attachments: list[Attachment] | None = None,
     output_channel: str = "default",
+    stronger: bool = False,
 ) -> tuple[str, str]:
     """Run one non-streaming agent turn: same persistence rules as ``POST /chat``.
 
@@ -592,8 +601,9 @@ async def complete_chat_turn(
     history = _get_history(session_id)
     user_content = _build_user_content(message, attachments)
     display_files = [{"type": a.type, "filename": a.filename} for a in attachments]
+    options = {"stronger": True} if stronger else {}
     response, provider, turn_messages, pending = await agent.run(
-        user_content, history, session_id=session_id, output_channel=output_channel
+        user_content, history, session_id=session_id, output_channel=output_channel, **options,
     )
 
     nuke_summary = _extract_nuke_summary(turn_messages)
@@ -616,7 +626,7 @@ async def complete_chat_turn(
 async def chat(req: ChatRequest):
     try:
         response, provider = await complete_chat_turn(
-            req.message, req.session_id, attachments=req.attachments
+            req.message, req.session_id, attachments=req.attachments, stronger=req.stronger,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -633,15 +643,18 @@ async def chat_stream(req: ChatRequest):
 
     state = _active_stream_turns.get(req.session_id)
     if state is not None and not state.completed:
-        if state.from_saved_tools or (req.message, user_content, display_files) != (
-            state.req_message, state.user_content, state.display_files
+        if state.from_saved_tools or (req.message, user_content, display_files, req.stronger) != (
+            state.req_message, state.user_content, state.display_files, state.stronger,
         ):
             raise HTTPException(
                 status_code=409,
                 detail="A turn is already running for this session. Wait for it to finish, then retry your message.",
             )
     else:
-        state = _start_web_stream(req.session_id, req.message, user_content, display_files, _get_history(req.session_id))
+        state = _start_web_stream(
+            req.session_id, req.message, user_content, display_files, _get_history(req.session_id),
+            stronger=req.stronger,
+        )
     return _web_stream_response(state)
 
 
@@ -653,12 +666,14 @@ def _start_web_stream(
     history: list[dict],
     *,
     recovery_row_id: int | None = None,
+    stronger: bool = False,
 ) -> _StreamTurnState:
     pending_row_id = recovery_row_id if recovery_row_id is not None else db.create_pending_turn(session_id, message)
     web_events = _WebStreamEvents()
     state = _StreamTurnState(
         session_id, message, display_files, pending_row_id,
         user_content=user_content, web_events=web_events, from_saved_tools=recovery_row_id is not None,
+        stronger=stronger,
     )
 
     def finish_stream(task: asyncio.Task) -> None:
@@ -706,7 +721,11 @@ async def recover_chat_stream(req: RecoverChatRequest):
     pending_row_id, history = reservation
     # The last record is the synthetic error footer. Keep the original question,
     # complete tool exchanges and earlier context for the model.
-    state = _start_web_stream(req.session_id, message, message, [], history[:-1], recovery_row_id=pending_row_id)
+    stronger = history[-1].get("_stronger") is True
+    state = _start_web_stream(
+        req.session_id, message, message, [], history[:-1], recovery_row_id=pending_row_id,
+        stronger=stronger,
+    )
     return _web_stream_response(state)
 
 

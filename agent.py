@@ -150,15 +150,19 @@ def _request_profile(messages: list[dict]) -> str:
     return "default"
 
 
-def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
-    if config.AGENT_PROVIDER_MODE == "responsive":
+def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[str, list[dict]]:
+    if stronger or config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
             "gemini-chat", "gemini-gemma4-26b", "groq", "cloudflare",
             "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras",
         )
+        if stronger:
+            preferred_order = tuple(dict.fromkeys((
+                config.AGENT_STRONGER_PROVIDER, "gemini-gemma4-31b", *preferred_order,
+            )))
         by_name = {entry["name"]: entry for entry in _clients}
         preferred = [by_name[name] for name in preferred_order if name in by_name]
-        return "responsive", preferred + [
+        return "stronger" if stronger else "responsive", preferred + [
             entry for entry in _clients if entry["name"] not in preferred_order
         ]
 
@@ -1049,8 +1053,9 @@ class _ProviderRequests:
     def __init__(
         self, messages: list[dict], *, stream: bool, use_tools: bool, quota_retry: _ToolQuotaRetry,
         signatures: dict[int, tuple[str, str]] | None, preferred_provider: str | None,
+        stronger: bool = False,
     ):
-        profile, clients = _ordered_clients(messages)
+        profile, clients = _ordered_clients(messages, stronger=stronger)
         self.log_prefix = "stream " if stream else ""
         log.info("%srequest profile=%s", self.log_prefix, profile)
         self.pending = [_ProviderAttempt(entry) for entry in _prefer_turn_provider(clients, preferred_provider)]
@@ -1144,10 +1149,11 @@ async def _call(
     messages: list[dict], use_tools: bool = True, *, quota_retry: _ToolQuotaRetry | None = None,
     signatures: dict[int, tuple[str, str]] | None = None,
     preferred_provider: str | None = None,
+    stronger: bool = False,
 ) -> tuple:
     requests = _ProviderRequests(
         messages, stream=False, use_tools=use_tools, quota_retry=quota_retry or _ToolQuotaRetry(),
-        signatures=signatures, preferred_provider=preferred_provider,
+        signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
     )
     return await requests.next_response()
 
@@ -1400,6 +1406,7 @@ async def run(
     *,
     session_id: str = "default",
     output_channel: str = "default",
+    stronger: bool = False,
 ) -> tuple[str, str, list[dict], list[tuple[dict, asyncio.Task]]]:
     """Returns (final_response, provider, turn_messages, pending_summaries).
 
@@ -1446,7 +1453,7 @@ async def run(
     for iteration in range(MAX_TOOL_ITERATIONS):
         options = {"signatures": signatures} if signatures else {}
         response, provider = await _call(
-            messages, quota_retry=quota_retry, preferred_provider=preferred_provider, **options,
+            messages, quota_retry=quota_retry, preferred_provider=preferred_provider, stronger=stronger, **options,
         )
         quota_retry.reset_step()
         choice = response.choices[0]
@@ -1481,7 +1488,7 @@ async def run(
                 repair_messages = messages + [{"role": "user", "content": _REPAIR_USER}]
                 options = {"signatures": signatures} if signatures else {}
                 response2, provider2 = await _call(
-                    repair_messages, use_tools=False, preferred_provider=provider, **options,
+                    repair_messages, use_tools=False, preferred_provider=provider, stronger=stronger, **options,
                 )
                 provider_used = provider2
                 repair_choice = response2.choices[0]
@@ -1537,6 +1544,7 @@ async def run_stream(
     session_id: str = "default",
     output_channel: str = "default",
     from_saved_tools: bool = False,
+    stronger: bool = False,
 ):
     """
     Async generator yielding event dicts:
@@ -1609,7 +1617,7 @@ async def run_stream(
             if requests is None:
                 requests = _ProviderRequests(
                     messages, stream=True, use_tools=not from_saved_tools, quota_retry=quota_retry,
-                    signatures=signatures, preferred_provider=preferred_provider,
+                    signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
                 )
             stream_task = asyncio.create_task(requests.next_response())
             wait_started = time.monotonic()
@@ -1834,7 +1842,7 @@ async def run_stream(
                     ]
                     options = {"signatures": signatures} if signatures else {}
                     response2, provider2 = await _call(
-                        repair_messages, use_tools=False, preferred_provider=provider, **options,
+                        repair_messages, use_tools=False, preferred_provider=provider, stronger=stronger, **options,
                     )
                     provider_used = provider2
                     repair_choice = response2.choices[0]

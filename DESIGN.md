@@ -49,6 +49,8 @@ If a stream closes without an answer or disconnects before visible text or tool-
 
 `AGENT_PROVIDER_MODE` defaults to **`responsive`**: every request tries Gemma 4 26B first, then Groq, Gemma 4 31B, and Cerebras. This is intentionally a simple, low-latency prototype policy with no prompt classification; provider fallback happens only on errors or cooldowns. Set it to **`quality`** to use the older conservative policy: deep/ambiguous requests retain the 31B-first chain, while only obvious fast/current/inspection requests use the explicit faster-first order. `AGENT_PROVIDER_ROUTING_ENABLED` controls that heuristic only in `quality` mode.
 
+A request with `stronger: true` promotes the provider named by `AGENT_STRONGER_PROVIDER` (default `gemini-gemma4-31b`). It then tries the 31B provider if different, followed by the ordinary responsive order, skipping duplicates and unavailable providers. This order requires no prompt classification or extra model request. Provider continuity and cooldowns still apply, and the next ordinary message uses the normal server policy. For example, set `GEMINI_CHAT_FALLBACK_MODEL=gemini-4-hydrogen` with `AGENT_STRONGER_PROVIDER=gemini-chat-fallback` to try Hydrogen first on stronger turns while keeping Gemma 26B first on ordinary responsive turns.
+
 Set `GEMINI_CHAT_MODEL` to try a specific model, such as `gemini-4-hydrogen`, first in either mode. It uses `GEMINI_API_KEY` and falls through to the existing chain. The setting defaults to empty and affects chat only.
 
 Set `GEMINI_CHAT_FALLBACK_MODEL` to add a separate model, such as `gemini-3.8-flash`, as a fallback with the same Gemini chat key. It follows the Groq and Cloudflare entries when configured in responsive mode or the fast order under quality mode. In the conservative quality order it follows the four default providers. It can continue an in-progress tool turn using the current messages and completed results. The option is empty by default. It needs a Gemini chat key and a model ID distinct from the other Gemini chat entries. Each model has its own cooldown. Models that use the same key still share the Gemini project.
@@ -462,6 +464,8 @@ Table: `messages` — one row per completed turn.
 | `GET` | `/latency` | Returns the most recent bounded stream timing samples (first event, first model-visible event, first text, memory completion, tools, provider, total). In-process only; not a metrics database. |
 | `GET` | `/*` | Static files from `static/` (serves the web UI). |
 
+Both chat endpoints accept optional `stronger` (boolean, default `false`). The choice applies to the submitted turn.
+
 ### 8.1 Telegram bot transport (optional)
 
 When `TELEGRAM_BOT_TOKEN` is set, `main.py` starts **long-polling** `getUpdates` in the FastAPI lifespan (`telegram_transport.py`). The bot shares the browser's SQLite history and streaming agent loop. The `/nuke` command uses `main.complete_chat_turn()`, the same non-streaming path as `POST /chat`. Production starts Gunicorn with a configurable `GUNICORN_TIMEOUT` (default 90 seconds), which exceeds Telegram's 60-second HTTP long-poll timeout and leaves headroom for slower reasoning/tool turns while retaining worker recycling for genuinely stuck processes.
@@ -476,7 +480,7 @@ When `TELEGRAM_BOT_TOKEN` is set, `main.py` starts **long-polling** `getUpdates`
 
 **Per-chat routing**: An in-memory map `(chat_id, thread_key) → active session_id` chooses which `session_id` receives plain text messages. It is **process-local** (lost on restart); sessions on disk remain, and `/sessions` + `/switch` recover them.
 
-**Commands** (text starting with `/`): `/new`, `/sessions`, `/switch` (by **name**: short slug or `default`, or full internal `session_id` if needed), `/nuke` (instructs the model to call `nuke_chat`), `/help`, `/start`. Bot copy shows only the **slug** (or the label **default** for the base session), not the full `tg:…` id.
+**Commands** (text starting with `/`): `/new`, `/sessions`, `/switch` (by **name**: short slug or `default`, or full internal `session_id` if needed), `/stronger <message>` (send that message on the stronger route), `/nuke` (instructs the model to call `nuke_chat`), `/help`, `/start`. Bot copy shows only the **slug** (or the label **default** for the base session), not the full `tg:…` id.
 
 **Transport**: Bot messages use `sendMessage` with **`parse_mode: HTML`**. Incoming user text is still plain. No attachment forwarding from Telegram in this version.
 
@@ -506,7 +510,7 @@ After a successful turn, `main.py` extends the per-session in-memory cache and f
 
 **Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message. Intentional cancellation deletes the pending row.
 
-**Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results and conversation context. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. The completion event follows a successful SQLite write. If recovery fails, is stopped, or the reply cannot be saved, the server releases the reservation so the original failure can be retried. Older rows without the failure marker are displayed normally.
+**Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results, conversation context, and the failed turn's stronger selection. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. The completion event follows a successful SQLite write. If recovery fails, is stopped, or the reply cannot be saved, the server releases the reservation so the original failure can be retried. Older rows without the failure marker are displayed normally.
 
 The UI renders from `turn_messages` on `done` for successful turns; canonical history is `GET /sessions/{id}/history`. After an SSE `error` event, the web client calls `loadHistory()` so the feed matches SQLite (partial streamed text + error line) without orphan optimistic-only bubbles.
 
@@ -515,7 +519,7 @@ The composer keeps its draft while history loads during a session switch. Submis
 **Server-owned streaming (per session):**
 
 - **Multiple chats**: Web sessions may run in parallel, with at most **one** active web producer per `session_id`.
-- **Reattach while active**: A second `POST /chat/stream` with the same message and the same ordered attachments (content, type, and filename) subscribes to the active turn. Each response replays events from the beginning, then follows new events in order through EOF. A different payload receives HTTP 409. The browser keeps the draft in the composer and asks the user to retry after the active turn ends.
+- **Reattach while active**: A second `POST /chat/stream` with the same message, stronger selection, and ordered attachments (content, type, and filename) subscribes to the active turn. Each response replays events from the beginning, then follows new events in order through EOF. A different payload receives HTTP 409. The browser keeps the draft in the composer and asks the user to retry after the active turn ends.
 - **Replay lifetime**: The producer removes its session from the active registry when it terminates, including when no responses are connected. Existing response iterators can finish draining the turn's events and release the replay buffer as they close. SQLite-backed history remains the source for completed turns.
 - **Client disconnect**: Closing the tab or losing the SSE connection **cancels only the HTTP response handler** for that browser; the background producer keeps running until the turn finishes, errors, or is cancelled via `/chat/stream/cancel`.
 - **Persistence**: A successful turn is written to SQLite even when no client was connected at completion time. Failed normal turns persist the available partial output as described above. Failed recovery attempts delete their pending row.
@@ -539,6 +543,8 @@ Single-page app (`static/index.html`). All state is managed client-side except c
 - **Center** (chat): message feed + input bar (see §13 for file attach)
 - **Right sidebar** (memories panel): list of all Mem0 memories with per-entry delete
 
+The composer can send the current draft and attachments with the stronger model first. This applies to one submission. Enter and ordinary Send use the server's normal route.
+
 ### 9.2 Message rendering
 
 **User messages**: plain text, pre-wrap, dark bubble.
@@ -546,8 +552,6 @@ Single-page app (`static/index.html`). All state is managed client-side except c
 **Agent messages**: markdown rendered via Marked.js with `breaks: true, gfm: true`. Before `marked.parse`, `escapeBracketMathDelimitersForMarked()` in `static/index.html` (1) doubles backslashes on `\(` `\)` `\[` `\]` outside fenced code so CommonMark does not strip them to plain brackets, and (2) inside those math segments normalizes broken row breaks: a lone `\` before optional spaces and a newline (Markdown hard break) becomes `\\`, and `\` + spaces before a digit, `(`, or `&` (common mistaken matrix row separator) becomes `\\`. During streaming, KaTeX runs on each repaint so previously-closed math stays rendered while later text is still arriving. LaTeX is rendered via KaTeX `auto-render` with bracket delimiters as the primary style (`\(...\)` inline, `\[...\]` display), with `$...$` tolerated as a compatibility fallback for occasional model slip-ups. Each text segment between tool calls gets its own bubble. Fenced code blocks are syntax-highlighted via **highlight.js** (GitHub theme) and include a per-block **Copy** button (hover-to-reveal on desktop; always visible on mobile) that writes the raw code text to the clipboard.
 
 **Tool steps**: collapsible rows between bubbles. Collapsed: shows direction tag (`>`/`<`), tool name, and a short meta hint (first arg value or result character count). Expanded: shows full args/result (capped at 600 chars display).
-
-**Fallback tag**: if `provider` in the `done` event is not `"gemini-gemma4-31b"`, a small italic "via X" label appears above the response bubble.
 
 **Thinking indicator**: animated dots above the bottom bar while the model is generating (1 to 2 to 3 to 2 to 1 dots repeatedly). Shows "received N chars" when thinking blocks are being buffered.
 
@@ -578,7 +582,7 @@ Web shortcuts are implemented in `static/index.html`:
 
 - `Enter` — send from the input.
 - `Shift + Enter` — insert a newline.
-- `Tab` — focus the input from elsewhere on the page.
+- `Tab` — focus the input from outside the composer. Within the composer, Tab moves between the controls.
 - `Alt/Option + N` — new session (`newSession()`), then focus input.
 - `Alt/Option + M` — delete the current session after confirmation.
 - `Alt/Option + H` — toggle the sessions panel.

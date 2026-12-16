@@ -242,6 +242,57 @@ def test_allowed_user_ids_allows_listed_user(tmp_db, monkeypatch):
     assert calls == [("tg:8", "hello")]
 
 
+@pytest.mark.parametrize("command", ["/stronger", "/stronger@MyBot"])
+def test_stronger_streams_only_the_requested_turn(tmp_db, monkeypatch, command):
+    monkeypatch.setattr(main, "_cache", {})
+    monkeypatch.setattr(main, "_spawn_title_update", lambda *_: None)
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USER_IDS", None)
+    sid = "tg:8:7:s-abcde"
+    tt._set_active(8, 7, sid)
+    main.db.append_turn(sid, "earlier", [{"role": "user", "content": "earlier"}])
+    calls = []
+
+    async def fake_agent_stream(user_content, history, *, session_id, stronger=False):
+        previous = [msg["content"] for msg in history if msg["role"] == "user"]
+        calls.append((session_id, user_content, stronger, previous))
+        yield {"type": "text_chunk", "text": "ok"}
+        yield {"type": "done", "turn_messages": [
+            {"role": "user", "content": user_content},
+            {"role": "assistant", "content": "ok"},
+        ]}
+
+    monkeypatch.setattr(agent, "run_stream", fake_agent_stream)
+    client = FakeAsyncClient()
+    api = "https://api.telegram.org/botTEST"
+    message = {"chat": {"id": 8}, "message_thread_id": 7}
+
+    async def _run():
+        await tt._handle_message(client, api, {**message, "text": f"{command}  explain\nmore  "})
+        await tt._handle_message(client, api, {**message, "text": "follow-up"})
+
+    asyncio.run(_run())
+    assert calls == [
+        (sid, "explain\nmore", True, ["earlier"]),
+        (sid, "follow-up", False, ["earlier", "explain\nmore"]),
+    ]
+    assert tt._active_sid(8, 7) == sid
+
+
+@pytest.mark.parametrize("text", ["/stronger@MyBot   ", "/help"])
+def test_stronger_usage_and_help(tmp_db, monkeypatch, text):
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USER_IDS", None)
+    client = FakeAsyncClient()
+    message = {"chat": {"id": 8}, "message_thread_id": 7, "text": text}
+
+    asyncio.run(tt._handle_message(client, "https://api.telegram.org/botTEST", message))
+
+    [(url, body)] = client.post_calls
+    assert url.endswith("/sendMessage")
+    assert "/stronger &lt;message&gt;" in body["text"]
+    assert body["message_thread_id"] == 7
+    assert main.db.get_turn_count("tg:8:7") == 0
+
+
 def test_partial_stream_edit_and_sanitization(tmp_db, monkeypatch):
     monkeypatch.setattr(main, "_cache", {})
     # Disable allowlist so the test is hermetic regardless of local .env.

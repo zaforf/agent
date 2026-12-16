@@ -566,7 +566,7 @@
     .btn-send:hover:not(:disabled) { background: #2d2d2c; }
     .btn-send.stop-state { background: var(--call-accent); color: #fff; }
     .btn-send.stop-state:hover:not(:disabled) { background: #446b57; }
-    .btn-send:disabled { opacity: 0.35; cursor: default; }
+    .btn-send:disabled, #btn-stronger:disabled { opacity: 0.35; cursor: default; }
     #btn-loop { display: none; }
     #btn-loop.loop-active { display: inline-flex; color: var(--text-2); border-color: var(--border-2); }
     .needs-input-banner {
@@ -581,8 +581,9 @@
       width: 36px;
       font-size: 15px;
     }
-    .btn-icon:hover { background: var(--panel); color: var(--text); }
+    .btn-icon:hover:not(:disabled) { background: var(--panel); color: var(--text); }
     .btn-icon.active { background: var(--panel); border-color: var(--border-2); color: var(--text); }
+    #btn-stronger { width: auto; padding: 0 10px; font-size: 13px; }
     .btn-sm {
       background: none;
       border: 1px solid var(--border);
@@ -665,6 +666,17 @@
       .agent .bubble { max-width: 94%; }
       .user .bubble { max-width: 86%; }
     }
+    @media (max-width: 480px) {
+      #bar { flex-wrap: wrap; }
+      #input { flex-basis: 100%; order: -1; }
+      #btn-stronger { margin-left: auto; }
+      .token-counter { position: static; display: block; text-align: right; transform: none; }
+    }
+    @media (max-width: 350px) {
+      #bar { column-gap: 4px; }
+      #bar .btn-icon:not(#btn-stronger) { width: 28px; }
+      #btn-stronger, #send-btn { padding-inline: 8px; }
+    }
   </style>
 </head>
 <body>
@@ -699,6 +711,9 @@
              accept="image/*,.pdf,.txt,.md,.py,.js,.ts,.jsx,.tsx,.json,.csv,.html,.css,.yaml,.yml,.toml,.sh,.c,.cpp,.h,.java,.rs,.go">
       <div id="input" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="Message…"></div>
       <button class="btn btn-icon" id="btn-loop" onclick="_toggleLoop()" title="Loop mode">↻</button>
+      <button class="btn btn-icon" id="btn-stronger" type="button" disabled
+              onclick="send({ stronger: true })" aria-label="Send with stronger model"
+              title="Send this message with the stronger model first">Stronger model</button>
       <button class="btn btn-send" id="send-btn" onclick="sendOrStop()">Send</button>
       <button class="btn btn-icon" id="btn-mem" onclick="togglePanel('mem-panel','btn-mem')" title="Memories">◉</button>
     </div>
@@ -918,6 +933,7 @@
   const messagesEl = document.getElementById('messages');
   const input   = document.getElementById('input');
   const sendBtn = document.getElementById('send-btn');
+  const strongerBtn = document.getElementById('btn-stronger');
   const sendStatus = document.getElementById('send-status');
   const tokenText = document.getElementById('token-text');
   let stickToBottom = true;
@@ -1180,6 +1196,7 @@
     if (!inBackground) {
       messagesEl.style.visibility = 'hidden';
       sendBtn.disabled = !isStreaming;
+      strongerBtn.disabled = true;
     }
     try {
       const res  = await fetch(`/sessions/${historySid}/history`);
@@ -1216,6 +1233,7 @@
       if (ownsLoad()) {
         messagesEl.style.visibility = '';
         sendBtn.disabled = false;
+        strongerBtn.disabled = isStreaming;
         if (isCurrentLoad()) await updateTokenCount(isCurrentLoad);
       }
     }
@@ -1438,7 +1456,7 @@
     send();
   }
 
-  async function send() {
+  async function send({ stronger = false } = {}) {
     if (isStreaming || sendBtn.disabled) return;
     const streamSid = sid;
     const { text, attachments } = getInputContent();
@@ -1451,14 +1469,14 @@
       _startLoop();
       if (rest) { input.textContent = rest; }
       else { input.textContent = 'continue'; }
-      send();
+      send({ stronger });
       return;
     }
 
-    return streamChat(streamSid, { text, attachments, submittedDraft: input.innerHTML });
+    return streamChat(streamSid, { text, attachments, submittedDraft: input.innerHTML, stronger });
   }
 
-  async function streamChat(streamSid, { text, attachments, submittedDraft, failedTurnId, recoveryAction }) {
+  async function streamChat(streamSid, { text, attachments, submittedDraft, stronger, failedTurnId, recoveryAction }) {
     const streamId = ++streamStartId;
     const recovering = recoveryAction != null;
     const action = recoveryAction || feed.querySelector('.recovery-action');
@@ -1468,6 +1486,7 @@
     isStreaming = true;
     sendBtn.textContent = 'Stop';
     sendBtn.classList.add('stop-state');
+    strongerBtn.disabled = true;
     _showThinking('');
 
     const streamController = new AbortController();
@@ -1520,6 +1539,7 @@
         } : {
           message:     text,
           session_id:  streamSid,
+          ...(stronger ? { stronger: true } : {}),
           attachments: attachments.map(a => ({
             type:     a.type,
             filename: a.filename,
@@ -1700,6 +1720,7 @@
       isStreaming = false;
       sendBtn.textContent = 'Send';
       sendBtn.classList.remove('stop-state');
+      strongerBtn.disabled = sendBtn.disabled;
       _hideThinking();
       if (recovering) {
         if (recoverySucceeded && !recoveryStatus) {
@@ -2052,9 +2073,9 @@
     if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
   }, true);
 
-  // Tab focuses the input from anywhere on the page.
+  // Tab focuses the input from outside the composer.
   document.addEventListener('keydown', e => {
-    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && document.activeElement !== input) {
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest('#bar')) {
       e.preventDefault();
       input.focus();
     }
