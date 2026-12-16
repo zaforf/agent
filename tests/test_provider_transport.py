@@ -560,6 +560,8 @@ def test_configured_cloudflare_continues_tool_turn(
         if len(requests) == 1:
             return _lookup(stream)
         if model == _CLOUDFLARE_DEFAULT_MODEL:
+            if any(not isinstance(message["content"], str) for message in body["messages"]):
+                return httpx.Response(400, json={"error": {"message": "Expected string message content"}})
             cloudflare_requests.append(request)
             if len(cloudflare_requests) == 1:
                 return _tool_call_response(stream, call_id="fetch-entrances", name="fetch_url", arguments={"url": source})
@@ -591,22 +593,26 @@ def test_configured_cloudflare_continues_tool_turn(
 
     continuation, completion = requests[-2:]
     messages = continuation["messages"]
-    assert all(body["messages"] == messages for body in requests[1:-2])
-    assert requests[0]["messages"] == messages[:-2]
+    original = requests[1]["messages"]
+    assert all(body["messages"] == original for body in requests[1:-2])
+    assert requests[0]["messages"] == original[:-2]
     assert continuation["tool_choice"] == "auto"
     assert any(tool["function"]["name"] == "fetch_url" for tool in continuation["tools"])
     memory_message, user, search_call, search_result = messages[-4:]
     assert memory_message["role"] == "user" and memory in memory_message["content"]
-    assert user == {"role": "user", "content": [
+    assert original[-3] == {"role": "user", "content": [
         {"type": "text", "text": "[File: hours.txt]\nCloses at 8 p.m."},
         {"type": "text", "text": question},
     ]}
+    assert user == {"role": "user", "content": f"[File: hours.txt]\nCloses at 8 p.m.\n\n{question}"}
+    assert search_call == {**original[-2], "content": ""}
     assert search_call["tool_calls"][0]["id"] == "lookup-Austin"
     assert search_result == {
         "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": "Search results for Austin.",
     }
     assert completion["messages"][:-2] == messages
     fetch_call, result = completion["messages"][-2:]
+    assert fetch_call["content"] == ""
     assert fetch_call["tool_calls"] == [{
         "id": "fetch-entrances", "type": "function",
         "function": {"name": "fetch_url", "arguments": json.dumps({"url": source})},
