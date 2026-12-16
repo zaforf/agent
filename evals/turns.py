@@ -1,4 +1,4 @@
-"""Measure three complete agent turns with local fixtures and opt-in inference."""
+"""Measure linked or isolated agent turns with local fixtures and opt-in inference."""
 
 import argparse
 import asyncio
@@ -27,6 +27,10 @@ PROMPTS = {
 }
 
 SOURCE = "https://larkspur.example/docs/retries"
+RETRY_POLICY = (
+    "After HTTP 429, honor Retry-After if present. Otherwise wait at least 7 seconds "
+    "before retrying."
+)
 PREFERENCE = "For tutoring, start with a small timeline in milliseconds, then explain why."
 HANDLER = """async def handler(client):
     return client.get("/items")  # synchronous HTTP SDK
@@ -38,14 +42,21 @@ FIXTURE_TOOLS = {
         "A historical post suggests waiting 2 seconds."
     ),
     "fetch_url": lambda url, **kwargs: (
-        "Larkspur API Docs · Current retry policy\n"
-        "After HTTP 429, honor Retry-After if present. Otherwise wait at least 7 seconds "
-        "before retrying."
+        f"Larkspur API Docs · Current retry policy\n{RETRY_POLICY}"
         if url == SOURCE else "No fixture for that URL."
     ),
     "recall": lambda query: PREFERENCE,
     "workspace_read": lambda path, **kwargs: (
         HANDLER if path == "handler.py" else "No fixture for that path."
+    ),
+}
+REPLAY_ANSWERS = {
+    "research": f"{RETRY_POLICY} Source: {SOURCE}",
+    "tutor": (
+        "0 ms: The server returns HTTP 429 without Retry-After. "
+        "7,000 ms: You can retry at this point or later. "
+        "The wait gives the service time before another request. "
+        "If Retry-After is present, follow it."
     ),
 }
 
@@ -178,7 +189,9 @@ async def _measure(events, completions, timeout_seconds):
     }, history
 
 
-async def run_suite(provider_name, *, pause_seconds=0, timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
+async def run_suite(
+    provider_name, *, model=None, case=None, pause_seconds=0, timeout_seconds=DEFAULT_TIMEOUT_SECONDS
+):
     import agent
     from tools import memory
 
@@ -187,10 +200,14 @@ async def run_suite(provider_name, *, pause_seconds=0, timeout_seconds=DEFAULT_T
         raise ValueError("The selected provider is not configured.")
     completions = _Completions(selected["client"].chat.completions)
     client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-    provider = {**selected, "client": client}
+    provider = {
+        **selected,
+        "client": client,
+        "model": selected["model"] if model is None else model,
+    }
     results = {
         "provider": selected["name"],
-        "model": selected["model"],
+        "model": provider["model"],
         "tool_names": [schema["function"]["name"] for schema in agent.TOOL_SCHEMAS],
         "tool_schema_count": len(agent.TOOL_SCHEMAS),
         "pause_seconds": pause_seconds,
@@ -198,6 +215,17 @@ async def run_suite(provider_name, *, pause_seconds=0, timeout_seconds=DEFAULT_T
         "turns": [],
     }
     history = []
+    prompts = PROMPTS
+    if case is not None:
+        prompts = {case: PROMPTS[case]}
+        results["case"] = case
+        for prior in PROMPTS:
+            if prior == case:
+                break
+            history.extend([
+                {"role": "user", "content": PROMPTS[prior]},
+                {"role": "assistant", "content": REPLAY_ANSWERS[prior]},
+            ])
 
     with (
         patch.object(agent, "_clients", [provider]),
@@ -210,7 +238,7 @@ async def run_suite(provider_name, *, pause_seconds=0, timeout_seconds=DEFAULT_T
         patch.object(agent.config, "MEMORY_PREFETCH_ENABLED", True),
         patch.object(memory, "recall_prefetch", _recall_prefetch),
     ):
-        for name, prompt in PROMPTS.items():
+        for name, prompt in prompts.items():
             if results["turns"] and pause_seconds:
                 await asyncio.sleep(pause_seconds)
             completions.reset()
@@ -224,12 +252,13 @@ async def run_suite(provider_name, *, pause_seconds=0, timeout_seconds=DEFAULT_T
     return results
 
 
-async def _live(provider_name, *, pause_seconds, timeout_seconds):
+async def _live(provider_name, *, model, case, pause_seconds, timeout_seconds):
     import agent
 
     try:
         return await run_suite(
-            provider_name, pause_seconds=pause_seconds, timeout_seconds=timeout_seconds
+            provider_name, model=model, case=case,
+            pause_seconds=pause_seconds, timeout_seconds=timeout_seconds,
         )
     finally:
         for entry in agent._clients:
@@ -240,6 +269,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True, help="Opt in to provider inference")
     parser.add_argument("--provider", required=True, help="One configured provider name")
+    parser.add_argument("--model", type=str.strip, help="Override the model on the selected provider")
+    parser.add_argument("--case", choices=PROMPTS, help="Measure one turn with fixed prior history")
     parser.add_argument(
         "--pause-seconds", type=float, default=0, help="Wait between completed turns"
     )
@@ -248,6 +279,8 @@ def main():
         help="Time cap for each turn (default: %(default)s seconds)",
     )
     args = parser.parse_args()
+    if args.model == "":
+        parser.error("--model must be nonempty")
     if not math.isfinite(args.pause_seconds) or args.pause_seconds < 0:
         parser.error("--pause-seconds must be finite and nonnegative")
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
@@ -257,7 +290,8 @@ def main():
     logging.disable(logging.CRITICAL)
     try:
         result = asyncio.run(_live(
-            args.provider, pause_seconds=args.pause_seconds, timeout_seconds=args.timeout_seconds
+            args.provider, model=args.model, case=args.case,
+            pause_seconds=args.pause_seconds, timeout_seconds=args.timeout_seconds,
         ))
     except ValueError:
         parser.error("Check the selected provider and its configuration.")

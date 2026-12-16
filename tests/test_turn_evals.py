@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from openai import RateLimitError
 
 import agent
 from evals import turns
@@ -53,6 +57,7 @@ def test_turn_suite_replays_fixture_evidence_and_tutoring_memory(providers, monk
     assert result["tool_schema_count"] == len(agent.TOOL_SCHEMAS)
     assert result["provider"] == "selected"
     assert result["model"] == "m-selected"
+    assert "case" not in result
     assert other.calls == []
     assert agent._clients is original_clients
     assert agent.TOOL_FUNCTIONS is original_tools
@@ -84,6 +89,75 @@ def test_turn_suite_replays_fixture_evidence_and_tutoring_memory(providers, monk
     assert not any((msg.get("content") or "").startswith("[Memory") for msg in coding_initial)
     assert "async def handler" in selected.calls[6]["messages"][-1]["content"]
     assert all(call["tools"] == agent.TOOL_SCHEMAS for call in selected.calls)
+
+
+def test_turn_cli_overrides_model_on_configured_client(providers, monkeypatch, capsys):
+    selected, other = providers([
+        [
+            [_call("workspace_read", path="handler.py")],
+            [text_chunk("Use an async HTTP client.")],
+        ],
+        [],
+    ], names=["selected", "other"])
+    original_clients = agent._clients
+    for entry in original_clients:
+        monkeypatch.setattr(entry["client"], "close", AsyncMock(), raising=False)
+    monkeypatch.setattr(turns.logging, "disable", lambda level: None)
+    monkeypatch.setattr(sys, "argv", [
+        "turns", "--live", "--provider", "selected", "--model", "candidate", "--case", "coding",
+    ])
+
+    assert turns.main() == 0
+
+    report = json.loads(capsys.readouterr().out)
+    assert (report["provider"], report["model"], report["case"]) == ("selected", "candidate", "coding")
+    assert [row["id"] for row in report["turns"]] == ["coding"]
+    assert [call["model"] for call in selected.calls] == ["candidate", "candidate"]
+    assert "async def handler" in selected.calls[-1]["messages"][-1]["content"]
+    assert other.calls == []
+    assert agent._clients is original_clients
+    assert [entry["model"] for entry in original_clients] == ["m-selected", "m-other"]
+
+
+@pytest.mark.parametrize("case", ["research", "tutor", "coding"])
+def test_isolated_case_replays_fixed_history_after_research_rate_limit(providers, case):
+    response = httpx.Response(429, request=httpx.Request("POST", "https://provider.example/chat"))
+    selected = providers([[
+        RateLimitError("quota", response=response, body=None),
+        [text_chunk("First measured answer.")],
+        [text_chunk("Second measured answer.")],
+    ]], names=["selected"])
+
+    linked = asyncio.run(turns.run_suite("selected"))
+    [failed] = linked["turns"]
+    assert failed["id"] == "research"
+    assert failed["terminal"] == {"type": "error", "reason": "RateLimitError", "http_status": 429}
+
+    for model in ("candidate-a", "candidate-b"):
+        report = asyncio.run(turns.run_suite("selected", model=model, case=case))
+        [row] = report["turns"]
+        assert report["case"] == row["id"] == case
+        assert row["terminal"] == {"type": "done"}
+        assert row["completion_calls"] == 1
+
+    assert [call["model"] for call in selected.calls] == ["m-selected", "candidate-a", "candidate-b"]
+    _, first, second = [call["messages"][1:] for call in selected.calls]
+    assert first == second
+    assert first[-1] == {"role": "user", "content": turns.PROMPTS[case]}
+    if case == "research":
+        assert first == [first[-1]]
+    else:
+        assert first[0] == {"role": "user", "content": turns.PROMPTS["research"]}
+        assert first[1]["role"] == "assistant"
+        assert all(fact in first[1]["content"] for fact in ("Retry-After", "7 seconds", turns.SOURCE))
+        if case == "tutor":
+            assert len(first) == 4
+            assert turns.PREFERENCE in first[2]["content"]
+        else:
+            assert len(first) == 5
+            assert first[2] == {"role": "user", "content": turns.PROMPTS["tutor"]}
+            assert first[3]["role"] == "assistant"
+            assert "7,000 ms" in first[3]["content"]
 
 
 @pytest.mark.parametrize("failure", [SyntaxError, TypeError])
