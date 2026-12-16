@@ -2038,7 +2038,7 @@ def test_startup_hedge_keeps_primary_when_secondary_has_no_output(provider_clien
     assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Primary answer."]
     assert events[-1]["type"] == "done", events[-1]
     assert events[-1]["provider"] == "gemini-gemma4-26b"
-    if secondary_outcome == "body-timeout":
+    if secondary_outcome in ("body-timeout", "malformed-json"):
         assert agent._provider_cooldowns == {"groq": now + cooldown}
     elif secondary_outcome == "cancelled-while-pending":
         assert agent._provider_cooldowns == {}
