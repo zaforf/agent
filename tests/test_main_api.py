@@ -39,6 +39,25 @@ def test_health(client):
     assert "web_search_configured" in body
 
 
+def test_token_count_does_not_put_key_in_request_url_or_logs(client, monkeypatch, caplog):
+    import httpx
+
+    def handle(request):
+        assert request.headers.get("x-goog-api-key") == "fixture-count-key"
+        assert "fixture-count-key" not in str(request.url)
+        return httpx.Response(503, text="upstream echoed fixture-count-key")
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(main.config, "GEMINI_API_KEY", "fixture-count-key")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: async_client(transport=httpx.MockTransport(handle), **kw))
+
+    response = client.get("/tokens/no-history")
+    assert response.status_code == 200
+    assert response.json() == {"tokens": len(agent._build_system_prompt()) // 4}
+    assert "503" in caplog.text
+    assert "fixture-count-key" not in caplog.text
+
+
 def test_sessions_empty(client):
     r = client.get("/sessions")
     assert r.status_code == 200

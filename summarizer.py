@@ -48,7 +48,7 @@ def summarize_gemma(
 
     with httpx.Client(timeout=_HTTP_TIMEOUT_S) as client:
         for attempt in range(_RETRIES):
-            resp = client.post(_URL, params={"key": GEMINI_API_KEY_FREE_RESOLVED}, json=payload)
+            resp = client.post(_URL, headers={"x-goog-api-key": GEMINI_API_KEY_FREE_RESOLVED}, json=payload)
             if resp.status_code == 429 and attempt < _RETRIES - 1:
                 time.sleep(2 ** attempt)
                 continue
