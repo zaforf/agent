@@ -173,7 +173,7 @@ Two tools live here: **`fetch_url`** for retrieving and reading a known URL, and
 
 Fetches a URL and returns its content. HTML extraction preserves usable HTTP(S) destinations alongside their link text. Relative links resolve against the final page URL after redirects. Extraction omits same-page fragment links, non-web links, and malformed or credential-bearing destinations. It skips destinations longer than 1,024 characters and adds at most 4,000 characters of link annotations per page. Reading a linked page requires a separate tool call.
 
-**Default (summarizer) mode** — when `prompt` is provided and `raw` is not set:
+**Default (summarizer) mode** applies when `prompt` is provided at `offset=0` with `raw=False`:
 1. Fetch the URL with a browser-like User-Agent
 2. Parse HTML using `_TextExtractor`, preserving body text, block-level newlines, and link annotations while excluding `script`, `style`, `nav`, `header`, `footer`, `aside`, and `noscript` sections
 3. Truncate the extracted content to 256,000 characters if needed
@@ -182,12 +182,12 @@ Fetches a URL and returns its content. HTML extraction preserves usable HTTP(S) 
 
 The summarizer gives the model exactly what it asked for rather than a raw HTML dump. The prompt should describe what to extract (e.g., "list all albums in chronological order").
 
-**Raw/paginated mode** — when `raw=True` or no prompt given:
+**Raw/paginated mode** applies when `raw=True`, no prompt is provided, or `offset` is positive:
 - Returns up to 8,000 characters of extracted text, including any retained link annotations, starting from `offset`
-- Appends a pagination note: `[… N more chars — call fetch_url with offset=M to continue]`
-- The model can call `fetch_url` with an increasing offset to walk through large documents
+- Appends `[… N more chars — call fetch_url with offset=M to continue in raw mode]` when more text remains
+- After a raw result, including a fallback from failed extraction, pass the advertised offset to continue. The same prompt may be carried forward. Any positive offset skips Gemma extraction even when `raw=False`.
 
-**Verification pitfall:** prompt mode exposes the summarizer to up to 256,000 characters of extracted text. Raw mode returns up to 8,000 characters per call from a given `offset`. A fact may appear deeper in the page and require pagination or a second prompt-mode extraction.
+Prompt mode exposes the summarizer to up to 256,000 characters of extracted text. To run a separate structured extraction within that window, use a targeted prompt with `offset=0` and `raw=False`. Use raw pagination to read beyond the extraction window.
 
 The model can always paginate regardless of whether a pagination note is visible. The note exists only as a convenience hint; it is preserved through history summarization specifically so the model doesn't lose track of where it left off.
 
@@ -375,7 +375,7 @@ The upshot: **the HTTP response returns the moment the model's final answer is r
 
 **§4.1 ordering guard.** `_apply_finished_summaries` runs only at **turn end** (not between tool rounds), and the summary task never mutates the dict directly. Every in-turn `_call` therefore already sent the raw tool content to the API before any swap. Pinned by `test_raw_tool_content_preserved_even_when_summary_wins_race` and `test_multi_iteration_tools_prior_results_stay_raw_until_turn_end`.
 
-**Pagination note preservation**: For `fetch_url` results, any `[… N more chars — call fetch_url with offset=M to continue]` note in the original output is extracted before summarization and re-appended to the summary. This ensures the model can continue paginating even after the raw content is compressed in history.
+**Pagination note preservation** applies to `fetch_url` notes containing `call fetch_url with offset=M`. The note is extracted before summarization and re-appended to the summary so the model can resume pagination from history.
 
 **Fallback**: If the summarizer raises or returns thinking-only (empty visible) output, the raw content is truncated to 8 000 characters instead. The DB row is never overwritten with an error — the raw-truncated form simply sticks.
 

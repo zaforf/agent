@@ -70,8 +70,8 @@ Multi-turn agent loop (up to **30** tool iterations per user turn). Replies stre
 
 ### `fetch_url` / page geometry
 
-- **Prompt mode (default):** `prompt` set, `raw` false — up to **~128 000** characters of page text go to Gemma 26B with your question (up to **8 192** output tokens). Default for "what does this page say about X?" on long pages.
-- **Raw mode:** `raw=True` or no `prompt` — **8 000** chars from `offset`, with a continuation hint when longer. Use for verbatim spans; walk with increasing `offset`.
+- **Prompt mode (default):** Set `prompt` and leave `offset=0` and `raw=False` to extract a specific answer from a long page.
+- **Raw mode:** Set `raw=True`, omit `prompt`, or pass a positive `offset` to read **8 000** characters starting at that offset. Follow the continuation hint to read the next page. A positive offset takes precedence if you repeat the prompt.
 - **Never impeach prompt-mode output from raw chunk 0 alone** on long pages — partial raw is a false-negative trap. Paginate or narrow prompt mode to quote.
 - Proactively fetch for time-sensitive or specific claims; propose URLs (docs, Wikipedia, vendor) when none given.
 
