@@ -791,6 +791,21 @@ def _messages_for_provider(
     provider: str,
     signatures: dict[int, tuple[str, str]] | None,
 ) -> list[dict]:
+    if provider == "cloudflare":
+        # Keep the shared transcript intact. Workers AI can reject null
+        # assistant content and arrays of text blocks in tool turns.
+        normalized = []
+        for message in messages:
+            content = message.get("content")
+            if content is None and message.get("tool_calls"):
+                message = {**message, "content": ""}
+            elif isinstance(content, list) and all(
+                isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+                for part in content
+            ):
+                message = {**message, "content": "\n\n".join(part["text"] for part in content)}
+            normalized.append(message)
+        return normalized
     if not signatures:
         return messages
     # Keep opaque signatures out of shared history. Only attach a signature
