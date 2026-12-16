@@ -39,6 +39,8 @@ Providers are tried in order. The agent owns retries for chat calls and disables
 
 `PROVIDER_IDLE_READ_TIMEOUT_S` (default 20s) limits how long a provider read may wait for network data, including response headers and streaming body reads. Incoming bytes allow the stream to continue, so a turn can run longer than this interval. The connection timeout is 5s.
 
+If tools have returned in the current turn, all normal fallbacks fail, and a quota-limited provider gives an explicit `Retry-After` within `PROVIDER_TOOL_RETRY_MAX_WAIT_S` (default 10s, 0 disables), the agent can retry that model request once. It waits only for the remaining delay and reuses the same model payload with the completed tool results. It spends one extra provider request per turn and does not dispatch those tools again. Initial model calls, oversized requests, and quota errors without a short retry hint fall through as usual. The browser shows a quota-wait status during longer recovery waits, and stopping the turn cancels the wait.
+
 If the stream connection fails before any model text or tool-call fragments arrive, the agent cools down that provider and can try another available provider with the same messages. A provider that times out during the SDK request or interrupts the stream is excluded from attempts for that model step even when the cooldown is zero. Once model text or tool-call fragments have arrived, the agent ends the stream with an error and preserves visible partial text and completed tool exchanges.
 
 `AGENT_PROVIDER_MODE` defaults to **`responsive`**: every request tries Gemma 4 26B first, then Groq, Gemma 4 31B, and Cerebras. This is intentionally a simple, low-latency prototype policy with no prompt classification; provider fallback happens only on errors or cooldowns. Set it to **`quality`** to use the older conservative policy: deep/ambiguous requests retain the 31B-first chain, while only obvious fast/current/inspection requests use the explicit faster-first order. `AGENT_PROVIDER_ROUTING_ENABLED` controls that heuristic only in `quality` mode.
@@ -460,7 +462,7 @@ until the response is complete.
 | `type` | Fields | Description |
 |---|---|---|
 | `text_chunk` | `text: str` | Incremental visible text from the model |
-| `status` | `stage: str`, optional `elapsed_ms: int` | `started` acknowledges the turn. `waiting` repeats while the provider request is opening. `fallback` indicates recovery after a stream connection fails before model output. |
+| `status` | `stage: str`, optional `elapsed_ms: int` | `started` acknowledges the turn. `waiting` repeats while the provider request is opening. `fallback` indicates recovery after a stream connection fails before model output. `quota_wait` means the agent is waiting for a short quota reset before reusing completed tool results. |
 | `memory_prefetch_started` | *(none)* | Ambient memory retrieval has started |
 | `thinking_chars` | `count: int` | Number of thinking chars buffered so far (drives indicator) |
 | `tool_call` | `name: str`, `args: dict` | A tool is about to be called |

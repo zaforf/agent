@@ -1,8 +1,10 @@
 """Exercise the real chat SDK with an in-process HTTP transport."""
 
+import asyncio
 import json
 import runpy
 import time
+from types import SimpleNamespace
 
 import httpx
 import openai
@@ -269,6 +271,295 @@ def test_rate_limit_falls_through_without_sdk_retry(provider_client):
     requests.clear()
     assert _stream_turn(client, "quota")[-1]["provider"] == "groq"
     assert requests == ["fallback.test"]
+
+
+@pytest.fixture
+def quota_timeline(monkeypatch):
+    timeline = []
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    async def record_sleep(seconds):
+        timeline.append(("sleep", seconds))
+        advance(seconds)
+
+    def search(query):
+        timeline.append(("tool", query))
+        return f"Search results for {query}."
+
+    monkeypatch.setattr(agent, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(agent.asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(agent.config, "PROVIDER_TOOL_RETRY_MAX_WAIT_S", 10, raising=False)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    return timeline, advance
+
+
+def _lookup(stream, query="Austin"):
+    call = {
+        "id": f"lookup-{query}", "type": "function",
+        "function": {"name": "web_search", "arguments": json.dumps({"query": query})},
+    }
+    if stream:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_chunk(None, tool_calls=[{"index": 0, **call}]) + b"data: [DONE]\n\n",
+        )
+    return httpx.Response(200, json={
+        "id": "test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+            "finish_reason": "tool_calls",
+        }],
+    })
+
+
+def _quota_error(retry_after, message="quota"):
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return httpx.Response(429, headers=headers, json={"error": {"message": message}})
+
+
+def _assert_answer(client, stream, session_id, provider):
+    if stream:
+        events = _stream_turn(client, session_id)
+        assert events[-1]["type"] == "done", events[-1]
+        assert events[-1]["provider"] == provider
+        assert [e["text"] for e in events if e["type"] == "text_chunk"] == ["Fallback answer."]
+    else:
+        response = client.post("/chat", json={"message": "hello", "session_id": session_id})
+        assert response.status_code == 200, response.text
+        assert response.json()["provider"] == provider
+        assert response.json()["response"] == "Fallback answer."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("retry_after", ["0", "10"], ids=["already-due", "remaining-delay"])
+def test_short_quota_recovers_same_model_step(provider_client, quota_timeline, stream, retry_after):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    request_bodies = []
+    db.append_turn("quota-resume", "earlier question", [
+        {"role": "user", "content": "earlier question"},
+        {"role": "assistant", "content": "earlier answer"},
+    ])
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(("request", host))
+        request_bodies.append(json.loads(request.content))
+        if len(request_bodies) == 1:
+            return _lookup(stream)
+        if host == "primary.test":
+            return httpx.Response(403, json={"error": {"message": "denied"}})
+        if host == "cerebras.test":
+            advance(3)
+            return httpx.Response(402, json={"error": {"message": "billing"}})
+        if len(request_bodies) == 3:
+            return _quota_error(retry_after)
+        return _answer(stream)
+
+    install(handler, include_cerebras=True)
+    _assert_answer(client, stream, "quota-resume", "groq")
+    expected = [
+        ("request", "primary.test"), ("tool", "Austin"),
+        ("request", "primary.test"), ("request", "fallback.test"), ("request", "cerebras.test"),
+    ]
+    if retry_after == "10":
+        expected.append(("sleep", 7))
+    elif ("sleep", 0) in timeline:
+        expected.append(("sleep", 0))
+    assert timeline == [*expected, ("request", "fallback.test")]
+
+    rate_limited, resumed = request_bodies[2], request_bodies[-1]
+    assert resumed == rate_limited
+    messages = resumed["messages"]
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "user", "assistant", "tool"]
+    assert [m["content"] for m in messages[1:4]] == ["earlier question", "earlier answer", "hello"]
+    assert messages[-2]["tool_calls"][0]["id"] == messages[-1]["tool_call_id"] == "lookup-Austin"
+    assert messages[-1]["content"] == "Search results for Austin."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_short_quota_prefers_immediate_fallback(provider_client, quota_timeline, stream):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(("request", host))
+        if len(timeline) == 1:
+            return _lookup(stream)
+        if host == "primary.test":
+            return _quota_error("5")
+        return _answer(stream)
+
+    install(handler)
+    _assert_answer(client, stream, "quota-fallback", "groq")
+    assert timeline == [
+        ("request", "primary.test"), ("tool", "Austin"),
+        ("request", "primary.test"), ("request", "fallback.test"),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    ("current_tool", "retry_after", "message"),
+    [(False, "2", "quota"), (True, "11", "quota"), (True, None, "quota"), (True, "2", "prompt too large")],
+    ids=["first-model-call", "long-retry-after", "missing-retry-after", "size-limit"],
+)
+def test_short_quota_skips_ineligible_retry(
+    provider_client, quota_timeline, stream, current_tool, retry_after, message
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    if not current_tool:
+        db.append_turn("quota-ineligible", "earlier question", [
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "old-lookup", "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query":"earlier"}'},
+            }]},
+            {"role": "tool", "tool_call_id": "old-lookup", "content": "earlier result"},
+            {"role": "assistant", "content": "earlier answer"},
+        ])
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if current_tool and len(timeline) == 1:
+            return _lookup(stream)
+        return _quota_error(retry_after, message)
+
+    install(handler, primary_only=True)
+    detail = _exhaustion_detail(client, stream, "quota-ineligible")
+    assert ("too large" if message == "prompt too large" else "quota or rate limit") in detail
+    expected = [("request", "primary.test"), ("tool", "Austin")] if current_tool else []
+    assert timeline == [*expected, ("request", "primary.test")]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("retry_succeeds", [False, True], ids=["failed-retry", "later-tool-step"])
+def test_short_quota_retries_only_once_per_turn(provider_client, quota_timeline, stream, retry_succeeds):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    requests = []
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _lookup(stream)
+        if len(requests) == 3:
+            if retry_succeeds:
+                advance(61)  # Let this provider participate in the next normal cascade.
+                return _lookup(stream, "Dallas")
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        return _quota_error("2" if len(requests) == 2 else "0")
+
+    install(handler, primary_only=True)
+    _exhaustion_detail(client, stream, "quota-once")
+    expected = [
+        ("request", "primary.test"), ("tool", "Austin"), ("request", "primary.test"),
+        ("sleep", 2), ("request", "primary.test"),
+    ]
+    if retry_succeeds:
+        expected.extend([("tool", "Dallas"), ("request", "primary.test")])
+        assert requests[-1]["messages"][-1]["tool_call_id"] == "lookup-Dallas"
+    assert timeline == expected
+
+
+def test_short_quota_recovers_after_fallback_stream_interrupts(provider_client, quota_timeline):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+
+    class IdleStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b""
+            advance(2)
+            raise httpx.ReadTimeout("fallback stream went idle before output")
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(("request", host))
+        if len(timeline) == 1:
+            return _lookup(stream=True)
+        if host == "fallback.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=IdleStream())
+        if len(timeline) == 3:
+            return _quota_error("5")
+        return _answer()
+
+    install(handler)
+    _assert_answer(client, True, "quota-stream-interruption", "gemini-gemma4-26b")
+    assert timeline == [
+        ("request", "primary.test"), ("tool", "Austin"), ("request", "primary.test"),
+        ("request", "fallback.test"), ("sleep", 3), ("request", "primary.test"),
+    ]
+
+
+def test_cancel_stream_during_short_quota_wait(provider_client, quota_timeline, monkeypatch):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    session_id = "quota-cancel"
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if len(timeline) == 1:
+            return _lookup(stream=True)
+        return _quota_error("5")
+
+    async def scenario():
+        wait_started = asyncio.Event()
+        wait_cancelled = asyncio.Event()
+        release_wait = asyncio.Event()
+        record_sleep = agent.asyncio.sleep
+
+        async def hold_quota_wait(delay):
+            if delay != 5:
+                await record_sleep(delay)
+                return
+            timeline.append(("sleep", delay))
+            wait_started.set()
+            try:
+                await release_wait.wait()
+            except asyncio.CancelledError:
+                wait_cancelled.set()
+                raise
+
+        monkeypatch.setattr(agent.asyncio, "sleep", hold_quota_wait)
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            turn = asyncio.create_task(api.post("/chat/stream", json={"message": "hello", "session_id": session_id}))
+            try:
+                await asyncio.wait_for(wait_started.wait(), timeout=5)
+                assert db.get_history(session_id) == [{"role": "user", "content": "hello"}]
+                cancel = await api.post("/chat/stream/cancel", json={"session_id": session_id})
+                assert cancel.status_code == 200
+                assert cancel.json() == {"cancelled": True}
+                response = await asyncio.wait_for(turn, timeout=5)
+                assert wait_cancelled.is_set()
+            finally:
+                release_wait.set()
+                if not turn.done():
+                    turn.cancel()
+                    await asyncio.gather(turn, return_exceptions=True)
+
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "cancelled"
+        assert db.get_history(session_id) == []
+
+    install(handler, primary_only=True)
+    client.portal.call(scenario)
+    assert timeline == [
+        ("request", "primary.test"), ("tool", "Austin"), ("request", "primary.test"), ("sleep", 5),
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True])
