@@ -10,6 +10,8 @@ log = logging.getLogger(__name__)
 CEREBRAS_API_KEY      = os.environ.get("CEREBRAS_API_KEY", "")
 GROQ_API_KEY          = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY        = os.environ.get("GEMINI_API_KEY", "")
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_API_TOKEN  = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 BRAVE_SEARCH_API_KEY  = os.environ.get("BRAVE_SEARCH_API_KEY", "")
 SUPADATA_API_KEY      = os.environ.get("SUPADATA_API_KEY", "")
 BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOWN_S", "300"))
@@ -18,6 +20,7 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 # editing several modules independently.
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "").strip() or "@cf/openai/gpt-oss-120b"
 GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
 GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
 
@@ -149,6 +152,14 @@ if GEMINI_API_KEY and GEMINI_CHAT_FALLBACK_MODEL and not any(
         "api_key": GEMINI_API_KEY,
         "base_url": GEMINI_BASE_URL,
         "model": GEMINI_CHAT_FALLBACK_MODEL,
+    })
+
+if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
+    PROVIDERS.append({
+        "name": "cloudflare",
+        "api_key": CLOUDFLARE_API_TOKEN,
+        "base_url": f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+        "model": CLOUDFLARE_MODEL,
     })
 
 DATA_DIR           = Path(__file__).parent / "data"

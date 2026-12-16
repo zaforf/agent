@@ -45,6 +45,7 @@ _PROVIDER_LABELS = {
     "gemini-gemma4-26b": "Gemma 26B",
     "gemini-gemma4-31b": "Gemma 31B",
     "groq": "Groq",
+    "cloudflare": "Cloudflare Workers AI",
     "cerebras": "Cerebras",
 }
 
@@ -151,7 +152,8 @@ def _request_profile(messages: list[dict]) -> str:
 def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
     if config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
-            "gemini-chat", "gemini-gemma4-26b", "groq", "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras"
+            "gemini-chat", "gemini-gemma4-26b", "groq", "cloudflare",
+            "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras",
         )
         by_name = {entry["name"]: entry for entry in _clients}
         preferred = [by_name[name] for name in preferred_order if name in by_name]
@@ -162,7 +164,7 @@ def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
     profile = _request_profile(messages)
     if profile != "fast":
         return profile, _clients
-    preferred_order = ("gemini-chat", "groq", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras")
+    preferred_order = ("gemini-chat", "groq", "cloudflare", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras")
     by_name = {entry["name"]: entry for entry in _clients}
     preferred = [by_name[name] for name in preferred_order if name in by_name]
     return profile, preferred + [
