@@ -144,7 +144,10 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "Recall up to 5 relevant memories before answering.",
+            "description": (
+                "Find up to 5 relevant memories when needed context is missing or unclear in chat history "
+                "and prefetched memory, or when the user asks for a memory lookup."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

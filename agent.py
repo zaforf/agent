@@ -1077,10 +1077,7 @@ def _memories_user_block(memories: list[str]) -> dict:
     body = "\n".join(f"- {m}" for m in memories)
     return {
         "role": "user",
-        "content": (
-            "[Memory — these may help; call recall for more; call remember for new facts]\n"
-            + body
-        ),
+        "content": f"[Memory: prefetched context]\n{body}",
     }
 
 

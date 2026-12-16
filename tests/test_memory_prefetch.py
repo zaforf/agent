@@ -17,11 +17,10 @@ def enable_prefetch_for_tests(monkeypatch):
 
 def test_memories_block_format():
     block = agent._memories_user_block(["Zafir prefers concise answers", "Uses LaTeX for math"])
-    assert block["role"] == "user"
-    assert "Zafir prefers concise answers" in block["content"]
-    assert "Uses LaTeX for math" in block["content"]
-    assert "recall" in block["content"].lower()
-    assert "remember" in block["content"].lower()
+    assert block == {
+        "role": "user",
+        "content": "[Memory: prefetched context]\n- Zafir prefers concise answers\n- Uses LaTeX for math",
+    }
 
 
 def test_memories_block_single():
