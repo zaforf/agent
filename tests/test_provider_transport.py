@@ -871,8 +871,8 @@ def test_hosted_stream_discards_unusable_tool_batch_and_replays_completed_batch(
     assert events[-1]["provider"] == "cerebras"
     assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
     assert [event for event in events if event["type"] in {"tool_call", "tool_result"}] == [
-        {"type": "tool_call", "name": "list_memories", "args": {}},
-        {"type": "tool_result", "name": "list_memories", "result": result},
+        {"type": "tool_call", "tool_call_id": "completed", "name": "list_memories", "args": {}},
+        {"type": "tool_result", "tool_call_id": "completed", "name": "list_memories", "result": result},
     ]
     assert [host for host, _ in requests] == ["fallback.test", "fallback.test", "cerebras.test"]
     completed_messages = requests[0][1] + [

@@ -1168,7 +1168,7 @@
   }
 
   /** Add a collapsible tool step row. */
-  function addStep(type, name, payload, shouldScroll = true) {
+  function addStep(type, name, payload, shouldScroll = true, afterRow = null) {
     const row = document.createElement('div');
     row.className = `row step ${type}`;
 
@@ -1220,7 +1220,8 @@
     bub.addEventListener('click', () => bub.classList.toggle('expanded'));
 
     row.appendChild(bub);
-    feed.appendChild(row);
+    if (afterRow?.parentElement === feed) afterRow.after(row);
+    else feed.appendChild(row);
     if (shouldScroll) scrollFeed();
     return row;
   }
@@ -1502,7 +1503,7 @@
   let _dotIdx = 0, _dotTimer = null;
   // Throttle thinking_chars DOM updates to ≤10/s so rapid events don't starve
   // the renderer. performance.now() timestamp of last DOM write (issue #46 bug 1).
-  let _thinkLastUpdate = 0;
+  let _thinkLastUpdate = -Infinity;
 
   function _showThinking(label) {
     thinkLbl.textContent = label || '';
@@ -1651,12 +1652,14 @@
 
     const streamController = new AbortController();
     currentStreamController = streamController;
+    _thinkLastUpdate = -Infinity;
     const ownsStream = () => currentStreamController === streamController && sid === streamSid;
 
     let agentMd       = null;   // md-content div for the current text segment
     let textBuffer    = '';     // full response text (all segments)
     let bubbleBuffer  = '';     // text for the current bubble only
     let remembered    = false;
+    const toolCallRows = new Map();
 
     // Char-by-char animation state
     let _charQueue   = '';
@@ -1787,7 +1790,7 @@
             }
 
           } else if (event.type === 'thinking_done') {
-            _thinkLastUpdate = 0;
+            _thinkLastUpdate = -Infinity;
             _showThinking('preparing answer');
 
           } else if (event.type === 'status') {
@@ -1821,14 +1824,17 @@
               agentMd = null;
               bubbleBuffer = '';
             }
-            addStep('tool-call', event.name, event.args);
+            const callRow = addStep('tool-call', event.name, event.args);
+            if (event.tool_call_id) toolCallRows.set(event.tool_call_id, callRow);
             if (event.name === 'remember') remembered = true;
             _showThinking('');
 
           } else if (event.type === 'tool_result') {
             console.debug('[agent] tool_result:', event.name,
               String(event.result ?? '').slice(0, 120));
-            addStep('tool-result', event.name, event.result);
+            const callRow = toolCallRows.get(event.tool_call_id);
+            toolCallRows.delete(event.tool_call_id);
+            addStep('tool-result', event.name, event.result, true, callRow);
             _showThinking('');
 
           } else if (event.type === 'text_chunk') {

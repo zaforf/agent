@@ -7,7 +7,7 @@ import math
 import re
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -617,13 +617,17 @@ async def _run_tool_specs_to_results(
     *,
     web_reads: _WebReadCache | None = None,
 ) -> list[tuple[str, str, dict, str]]:
-    """Run tools in model order; parallelize read-only batches when enabled.
+    """Collect a non-streaming batch in the model's call order."""
+    results = {i: result async for i, result in _iter_tool_results(specs, web_reads=web_reads)}
+    return [(*spec, results[i]) for i, spec in enumerate(specs)]
 
-    Each spec is ``(tool_call_id, tool_name, args_dict)``. Returns rows
-    ``(tool_call_id, tool_name, args_dict, result_str)`` in the same order.
-    """
-    if not specs:
-        return []
+
+async def _iter_tool_results(
+    specs: list[tuple[str, str, dict]],
+    *,
+    web_reads: _WebReadCache | None = None,
+) -> AsyncIterator[tuple[int, str]]:
+    """Yield each completed tool result with its index in the model's batch."""
     if web_reads is None:
         web_reads = {}
 
@@ -639,31 +643,40 @@ async def _run_tool_specs_to_results(
 
     names = [s[1] for s in specs]
     if config.AGENT_PARALLEL_TOOL_CALLS and _tool_batch_parallel_eligible(names):
-        jobs = []
-        job_for_read: dict[_WebReadKey, int] = {}
-        row_jobs = []
-        for _, name, args in specs:
+        groups: list[list[int]] = []
+        group_for_read: dict[_WebReadKey, list[int]] = {}
+        for i, (_, name, args) in enumerate(specs):
             key = _web_read_key(name, args)
-            if key is not None and key in job_for_read:
-                row_jobs.append(job_for_read[key])
-                continue
-            row_jobs.append(len(jobs))
-            if key is not None:
-                job_for_read[key] = len(jobs)
-            jobs.append(execute(name, args, key))
-        results = await asyncio.gather(*jobs)
-        return [
-            (*spec, results[job_index])
-            for spec, job_index in zip(specs, row_jobs)
-        ]
-    out: list[tuple[str, str, dict, str]] = []
-    for tc_id, name, args in specs:
+            if key is not None and key in group_for_read:
+                group_for_read[key].append(i)
+            else:
+                group = [i]
+                groups.append(group)
+                if key is not None:
+                    group_for_read[key] = group
+
+        async def run_group(indices: list[int]) -> tuple[list[int], str]:
+            _, name, args = specs[indices[0]]
+            return indices, await execute(name, args, _web_read_key(name, args))
+
+        tasks = [asyncio.create_task(run_group(group)) for group in groups]
+        try:
+            for completed in asyncio.as_completed(tasks):
+                indices, result = await completed
+                for i in indices:
+                    yield i, result
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return
+
+    for i, (_, name, args) in enumerate(specs):
         if name not in _PARALLEL_SAFE_TOOLS:
             # A write or shell command may change a source read earlier in the turn.
             web_reads.clear()
-        res = await execute(name, args, _web_read_key(name, args))
-        out.append((tc_id, name, args, res))
-    return out
+        yield i, await execute(name, args, _web_read_key(name, args))
 
 
 _REGISTERED_TOOL_NAMES: frozenset[str] = frozenset(TOOL_FUNCTIONS)
@@ -1951,8 +1964,8 @@ async def run_stream(
 ):
     """
     Async generator yielding event dicts:
-      {"type": "tool_call",   "name": str, "args": dict}
-      {"type": "tool_result", "name": str, "result": str}
+      {"type": "tool_call",   "tool_call_id": str, "name": str, "args": dict}
+      {"type": "tool_result", "tool_call_id": str, "name": str, "result": str}
       {"type": "text_chunk",  "text": str}
       {"type": "done",        "provider": str, "turn_messages": list, "pending_summaries": list}
       {"type": "error",       "detail": str, optional "turn_messages" for failure persistence}
@@ -2237,39 +2250,44 @@ async def run_stream(
                 for tc_id, name, args in specs:
                     log.info("tool-call  %s  %s", name, str(args)[:120])
                     session_log.log("TOOL_CALL", f"{name}({json.dumps(args)})")
-                    yield {"type": "tool_call", "name": name, "args": args}
+                    yield {"type": "tool_call", "tool_call_id": tc_id, "name": name, "args": args}
 
-                rows = await _run_tool_specs_to_results(specs, web_reads=web_reads)
-                result_messages = []
-                for tc_id, name, args, result in rows:
-                    log.debug("stream: tool_result %s → %.120s", name, result)
-                    session_log.log("TOOL_RESULT", f"{name} -> {result}")
-                    yield {"type": "tool_result", "name": name, "result": result}
+                results_by_index: dict[int, str] = {}
+                nuke_summary = None
+                async with aclosing(_iter_tool_results(specs, web_reads=web_reads)) as results:
+                    async for i, result in results:
+                        if nuke_summary is not None:
+                            # Finish the submitted batch before committing a chat reset.
+                            continue
+                        tc_id, name, _ = specs[i]
+                        log.debug("stream: tool_result %s → %.120s", name, result)
+                        session_log.log("TOOL_RESULT", f"{name} -> {result}")
+                        yield {"type": "tool_result", "tool_call_id": tc_id, "name": name, "result": result}
 
-                    nuke_summary = _extract_nuke_summary(result)
-                    if nuke_summary is not None:
-                        await _apply_finished_summaries(pending_summaries)
-                        yield {"type": "text_chunk", "text": nuke_summary}
-                        yield {
-                            "type": "done",
-                            "provider": provider_used,
-                            "turn_messages": [{"role": "assistant", "content": nuke_summary, "_nuke": True}],
-                            "pending_summaries": pending_summaries,
-                        }
-                        return
+                        nuke_summary = _extract_nuke_summary(result)
+                        if nuke_summary is not None:
+                            continue
 
-                    msg_dict = {
-                        "role":         "tool",
-                        "name":         name,
-                        "tool_call_id": tc_id,
-                        "content":      result,
+                        results_by_index[i] = result
+
+                if nuke_summary is not None:
+                    await _apply_finished_summaries(pending_summaries)
+                    yield {"type": "text_chunk", "text": nuke_summary}
+                    yield {
+                        "type": "done",
+                        "provider": provider_used,
+                        "turn_messages": [{"role": "assistant", "content": nuke_summary, "_nuke": True}],
+                        "pending_summaries": pending_summaries,
                     }
-                    result_messages.append(msg_dict)
+                    return
+
+                for i, (tc_id, name, args) in enumerate(specs):
+                    result = results_by_index[i]
+                    msg_dict = {"role": "tool", "name": name, "tool_call_id": tc_id, "content": result}
+                    messages.append(msg_dict)
                     if len(result) > _HISTORY_SUMMARIZE_THRESHOLD:
                         task = asyncio.create_task(_summarize_for_history(name, args, _user_text, result))
                         pending_summaries.append((msg_dict, task))
-
-                messages.extend(result_messages)
                 preferred_provider = provider
                 iteration += 1
 

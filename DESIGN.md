@@ -146,6 +146,8 @@ A streamed tool batch executes only after the provider sends a terminal `tool_ca
 
 Both chat paths reuse a successful `web_search` or `fetch_url` result when the same tool and arguments recur within the current user turn, including after a provider handoff. Parallel duplicates share one request. Each tool call still receives the verbatim result under its own call ID. A different query, prompt, pagination offset, or mode runs independently. Failed, empty, or degraded reads can be retried in later tool steps. Writes, shell commands, and other potentially mutating tools clear the cache, and new user turns start fresh.
 
+Streaming publishes each tool result as it becomes available, including when a later read finishes first in a parallel batch. The model and stored transcript receive the completed batch in the original call order. A batch with a write or other stateful tool still runs sequentially.
+
 **Critical invariant (precise):** For each tool-result message, **every** LLM call in the **same user turn** that runs **after** that message was appended sees the **full, unsummarized** text. In-place summary swaps run **only** when the turn is finishing (no more tool rounds in step 3, or step 4) — **not** between tool iterations. Therefore:
 
 - **Same assistant `tool_calls` batch:** Unchanged — all results from that batch are full on the next `_call`.
@@ -531,8 +533,8 @@ until the response is complete.
 | `memory_prefetch_started` | *(none)* | Ambient memory retrieval has started |
 | `thinking_chars` | `count: int` | Number of thinking chars buffered so far (drives indicator) |
 | `thinking_done` | *(none)* | An inline thinking block closed |
-| `tool_call` | `name: str`, `args: dict` | A tool is about to be called |
-| `tool_result` | `name: str`, `result: str` | Tool execution completed |
+| `tool_call` | `tool_call_id: str`, `name: str`, `args: dict` | A tool is about to be called |
+| `tool_result` | `tool_call_id: str`, `name: str`, `result: str` | Tool execution completed. Parallel results can arrive out of call order. |
 | `cancelled` | *(none)* | Stream was cancelled server-side (via `/chat/stream/cancel`) |
 | `done` | `provider: str`, `turn_messages: list` | Turn complete; `turn_messages` is the full history slice |
 | `error` | `detail: str` | Unrecoverable error |
@@ -582,7 +584,7 @@ The composer can send the current draft and attachments with the stronger model 
 
 **Agent messages**: markdown rendered via Marked.js with `breaks: true, gfm: true`. Before `marked.parse`, `escapeBracketMathDelimitersForMarked()` in `static/index.html` (1) doubles backslashes on `\(` `\)` `\[` `\]` outside fenced code so CommonMark does not strip them to plain brackets, and (2) inside those math segments normalizes broken row breaks: a lone `\` before optional spaces and a newline (Markdown hard break) becomes `\\`, and `\` + spaces before a digit, `(`, or `&` (common mistaken matrix row separator) becomes `\\`. During streaming, KaTeX runs on each repaint so previously-closed math stays rendered while later text is still arriving. LaTeX is rendered via KaTeX `auto-render` with bracket delimiters as the primary style (`\(...\)` inline, `\[...\]` display), with `$...$` tolerated as a compatibility fallback for occasional model slip-ups. Each text segment between tool calls gets its own bubble. Fenced code blocks are syntax-highlighted via **highlight.js** (GitHub theme) and include a per-block **Copy** button (hover-to-reveal on desktop; always visible on mobile) that writes the raw code text to the clipboard.
 
-**Tool steps**: collapsible rows between bubbles. Collapsed: shows direction tag (`>`/`<`), tool name, and a short meta hint (first arg value or result character count). Expanded: shows full args/result (capped at 600 chars display).
+**Tool steps**: collapsible rows between bubbles. Collapsed: shows direction tag (`>`/`<`), tool name, and a short meta hint (first arg value or result character count). Expanded: shows full args/result (capped at 600 chars display). Live tool results appear beneath their matching call using `tool_call_id`.
 
 **Thinking indicator**: animated dots above the bottom bar. Displays waiting time, thinking progress, and provider switches. Shows "received N chars" while buffering an inline thinking block, then "preparing answer" until visible text or a tool call arrives.
 

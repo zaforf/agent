@@ -146,6 +146,29 @@ class ReasoningProgressTest(unittest.TestCase):
         self.expect_progress(page, events, status("answering", elapsed_ms=4000), "preparing answer · 4s")
         self.expect_first_text(page, events)
 
+    def test_tool_results_follow_their_calls_during_streaming(self):
+        page, events = self.start_chat()
+        steps = page.locator("#messages .tool-call .step-meta, #messages .tool-result .step-body")
+        for call_id, city in [("call-a", "Chicago"), ("call-b", "Boston")]:
+            events.put({
+                "type": "tool_call", "name": "forecast", "args": {"city": city},
+                "tool_call_id": call_id,
+            })
+        events.put({
+            "type": "tool_result", "name": "forecast", "result": "Rainy", "tool_call_id": "call-b",
+        })
+        expect(steps).to_have_text(["Chicago", "Boston", "Rainy"])
+
+        events.put({
+            "type": "tool_result", "name": "forecast", "result": "Sunny", "tool_call_id": "call-a",
+        })
+        expect(steps).to_have_text(["Chicago", "Sunny", "Boston", "Rainy"])
+
+        events.put({"type": "tool_call", "name": "forecast", "args": {"city": "Seattle"}})
+        events.put({"type": "tool_result", "name": "forecast", "result": "Cloudy"})
+        expect(steps).to_have_text(["Chicago", "Sunny", "Boston", "Rainy", "Seattle", "Cloudy"])
+        self.expect_first_text(page, events)
+
     def test_rejoin_after_early_eof(self):
         self.check_rejoin(truncate_body=False)
 

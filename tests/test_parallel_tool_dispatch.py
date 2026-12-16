@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import aclosing
 
 import pytest
 
@@ -195,6 +196,164 @@ async def _collect_stream(user_msg, history=None):
     async for ev in agent.run_stream(user_msg, history or []):
         events.append(ev)
     return events
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["finish", "stop-after-fast-result"])
+def test_streaming_publishes_parallel_results_in_completion_order(
+    monkeypatch, tmp_system_prompt, providers, stop,
+):
+    monkeypatch.setattr(config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    monkeypatch.setattr(config, "MEMORY_PREFETCH_ENABLED", False)
+    batch = [
+        tool_chunk(0, "slow", "workspace_read", '{"path":"DESIGN.md"}'),
+        tool_chunk(1, "fast", "workspace_grep", '{"path":"DESIGN.md","pattern":"parallel"}'),
+    ]
+    comp = providers([[batch, [text_chunk("done")]]])
+
+    async def run():
+        slow_started = asyncio.Event()
+        release_slow = asyncio.Event()
+        slow_cancelled = asyncio.Event()
+
+        async def execute(name, args):
+            if name == "workspace_read":
+                slow_started.set()
+                try:
+                    await release_slow.wait()
+                except asyncio.CancelledError:
+                    slow_cancelled.set()
+                    raise
+                return "slow output"
+            assert name == "workspace_grep"
+            await slow_started.wait()
+            return "fast output"
+
+        monkeypatch.setattr(agent, "_run_tool_async", execute)
+        calls, results = [], []
+        done = None
+
+        async def consume():
+            nonlocal done
+            async with aclosing(agent.run_stream("inspect the design", [])) as stream, asyncio.timeout(2):
+                async for event in stream:
+                    if event["type"] == "tool_call":
+                        calls.append(event)
+                    elif event["type"] == "tool_result":
+                        results.append(event)
+                        if len(results) == 1:
+                            assert event["name"] == "workspace_grep"
+                            assert len(comp.calls) == 1
+                            if stop:
+                                # Cancel the producer as it waits for the next event.
+                                asyncio.get_running_loop().call_soon(producer.cancel)
+                            else:
+                                release_slow.set()
+                    elif event["type"] == "done":
+                        done = event
+                    elif event["type"] == "error":
+                        pytest.fail(event["detail"])
+
+        producer = asyncio.create_task(consume())
+        try:
+            if stop:
+                with pytest.raises(asyncio.CancelledError):
+                    await producer
+            else:
+                await producer
+        except TimeoutError:
+            if not results:
+                pytest.fail(
+                    "run_stream did not publish the fast result while the slow read was gated",
+                    pytrace=False,
+                )
+            raise
+
+        assert [(event["tool_call_id"], event["name"]) for event in calls] == [
+            ("slow", "workspace_read"),
+            ("fast", "workspace_grep"),
+        ]
+        published = [(event["tool_call_id"], event["name"], event["result"]) for event in results]
+        if stop:
+            assert published == [("fast", "workspace_grep", "fast output")]
+            assert slow_cancelled.is_set()
+            assert len(comp.calls) == 1
+            assert done is None
+            return
+
+        assert published == [
+            ("fast", "workspace_grep", "fast output"),
+            ("slow", "workspace_read", "slow output"),
+        ]
+
+        assert done is not None
+        assert len(comp.calls) == 2
+        for messages in (comp.calls[1]["messages"], done["turn_messages"]):
+            assert [
+                (m["tool_call_id"], m["name"], m["content"])
+                for m in messages if m["role"] == "tool"
+            ] == [
+                ("slow", "workspace_read", "slow output"),
+                ("fast", "workspace_grep", "fast output"),
+            ]
+
+    asyncio.run(run())
+
+
+def test_streaming_publishes_serial_result_while_second_tool_is_pending(
+    monkeypatch, tmp_system_prompt, providers,
+):
+    monkeypatch.setattr(config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    monkeypatch.setattr(config, "MEMORY_PREFETCH_ENABLED", False)
+    batch = [
+        tool_chunk(0, "read", "workspace_read", '{"path":"DESIGN.md"}'),
+        tool_chunk(1, "write", "remember", '{"content":"test note"}'),
+    ]
+    providers([[batch, [text_chunk("done")]]])
+
+    async def run():
+        release_read = asyncio.Event()
+        release_write = asyncio.Event()
+        read_finished = False
+
+        async def execute(name, args):
+            nonlocal read_finished
+            if name == "workspace_read":
+                # Give any concurrently dispatched write a chance to start.
+                asyncio.get_running_loop().call_soon(release_read.set)
+                await release_read.wait()
+                read_finished = True
+                return "read output"
+            assert name == "remember"
+            assert read_finished, "The write started before the read finished"
+            await release_write.wait()
+            return "write output"
+
+        monkeypatch.setattr(agent, "_run_tool_async", execute)
+        results = []
+        try:
+            async with aclosing(agent.run_stream("read and remember", [])) as stream, asyncio.timeout(2):
+                async for event in stream:
+                    if event["type"] == "error":
+                        pytest.fail(event["detail"])
+                    if event["type"] == "tool_result":
+                        results.append(event)
+                        if len(results) == 1:
+                            assert event["name"] == "workspace_read"
+                            release_write.set()
+        except TimeoutError:
+            if not results:
+                pytest.fail(
+                    "run_stream did not publish the read result while the write was gated",
+                    pytrace=False,
+                )
+            raise
+
+        assert [(event["tool_call_id"], event["name"], event["result"]) for event in results] == [
+            ("read", "workspace_read", "read output"),
+            ("write", "remember", "write output"),
+        ]
+
+    asyncio.run(run())
 
 
 def test_streaming_emits_two_tool_pairs(monkeypatch, tmp_system_prompt, providers):
