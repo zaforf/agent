@@ -548,25 +548,19 @@ Guardrails:
 
 ## 10. System Prompt
 
-The system prompt is stored in `data/system_prompt.md` and read on every LLM call via `_build_system_prompt()` (so edits take effect immediately). The build step assembles three pieces:
+The system prompt is stored in `data/system_prompt.md` and read at the start of each turn via `_build_system_prompt()`. Edits take effect on the next turn. The build step assembles three pieces:
 
-1. `Today's date: {weekday} YYYY-MM-DD` — prepended at request time so the model has a concrete present to reason against its January 2025 training cutoff. This is the structural anchor that makes the Trust & calibration section actually bind: without a known "today", post-cutoff stays abstract and the model's RLHF-trained reflex to disclaim recent info as possible hallucination tends to fire even on tool-grounded data.
+1. `Today's date: {weekday} YYYY-MM-DD` anchors current claims across providers.
 2. The contents of `data/system_prompt.md` — the editable behavioral spec.
 3. A compact **Tool usage** block from `agent._tool_docs()` (native `tool_calls`, **parallel read-only batches** when every call is discovery, one-at-a-time for writes/shell/memory mutations, narrow `workspace_search_replace`, empty-args discipline). Tool **schemas** are still passed separately via `TOOL_SCHEMAS` on the API; the markdown file does not duplicate full schema text.
 
 ### 10.1 Current behavioral directives
 
-The prompt is organized into compact sections so the file stays scannable. Headings (in order):
+Every model step resends the instructions and tool schemas. The shipped prompt concentrates on judgment, evidence, memory and tutoring, workspace workflow, and reply format. Detailed tool parameters belong in their schemas and runtime behavior belongs in this design document.
 
-- **Identity** — personal assistant for Zafir; correct + useful per minute; direct over performed politeness; concise.
-- **Today** — pointer to the injected date line; January 2025 cutoff; post-cutoff facts from tools or chat, not weights.
-- **Trust & calibration** — hallucination vs post-cutoff vs source error; override disclaim reflex on tool/chat data; tools primary not infallible; **`fetch_url` long-page pitfall** (summarizer window vs 8k raw chunks — chunk 0 gaps imply depth/pagination); don't retroactively disclaim past tool-grounded answers.
-- **Quality bar** — calibration, no filler, honesty, no fabrication, verify, finish, reasoning depth, format, self-consistency (one line each).
-- **Response style** — visible outside thinking blocks; Markdown + KaTeX (**`\(...\)` / `\[...\]` only for math**; **`$` in prose OK**; no `$`/`$$` math); native `tool_calls` only; matrix row breaks `\\`.
-- **System context** — multi-turn loop (30 tool iterations), streaming UI, repair if no visible text.
-- **Context, turns, and tool results** — turn boundary; raw tool I/O for all model calls in the same turn; `[history summary of …]` only after the turn; summaries faithful/sparse; pagination hints.
-- **Tool strategy** — subsections: **`fetch_url`** (128k vs 8k, prompt vs raw), **`web_search`**, **`youtube_transcript`** (same prompt/raw pattern as fetch), **memory** (bias toward `recall`; query craft; `remember` atomicity + teaching cluster summaries + ask-when-thin; cleanup), **`nuke_chat`**, **Pyright LSP** (`lsp_go_to_definition`, `lsp_find_references`, `lsp_outline`, `lsp_workspace_symbols` — Python-first; §5.6), **`workspace_grep` / `workspace_read` / `workspace_search_replace`** + **`shell_exec`**, then **sequencing** (multiple **read-only** tool_calls per assistant message allowed; writes/shell one at a time) and **payloads** (intent–action gap, mirror/fill/buffer, failure discipline). Generated `agent._tool_docs()` appends a short **Tool usage** block (native calls, parallel read-only batches, workspace_search_replace narrow edits, empty-args discipline).
-- **Failure handling** — tool errors as data; don't loop blindly.
+The assistant asks for clarification when the answer would change, verifies claims and actions, uses relevant ambient memories before making a targeted recall, and teaches at the user's level. The workspace workflow remains locate, read, edit narrowly, and verify. Math uses bracket delimiters, and the Telegram format addendum remains channel-specific.
+
+The default tests enforce a size budget for the shipped instructions and schemas as a proxy for repeated provider input. The budget does not truncate any prompt, tool definition, history, attachment, or tool result at runtime.
 
 ---
 

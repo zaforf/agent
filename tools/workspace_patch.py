@@ -249,20 +249,13 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "workspace_read",
-            "description": (
-                "Read a workspace file with line numbers. "
-                "Call this immediately before workspace_search_replace to get the exact text — "
-                "never construct old_string from memory. "
-                "Use start_line/end_line to narrow to the region you intend to edit; "
-                "omit both to read the whole file. "
-                "Paths are relative to the shell's current working directory."
-            ),
+            "description": "Read numbered lines. Read a tight range just before editing.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to shell's current working directory"},
-                    "start_line": {"type": "integer", "description": "First line to return (1-indexed, default 1)"},
-                    "end_line": {"type": "integer", "description": "Last line to return inclusive (default: end of file)"},
+                    "path": {"type": "string", "description": "From shell cwd"},
+                    "start_line": {"type": "integer", "description": "1-based (default 1)"},
+                    "end_line": {"type": "integer", "description": "Inclusive (default EOF)"},
                 },
                 "required": ["path"],
             },
@@ -272,19 +265,13 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "workspace_grep",
-            "description": (
-                "Search a workspace file for a pattern and return matching lines with context. "
-                "Use this to locate the exact line numbers and surrounding text before calling "
-                "workspace_read (with start_line/end_line) or workspace_search_replace. "
-                "pattern is a Python regex; literal strings are also accepted. "
-                "Returns line-numbered context blocks — use the line numbers to narrow workspace_read."
-            ),
+            "description": "Find lines in one file for a narrow workspace_read.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to shell's current working directory"},
-                    "pattern": {"type": "string", "description": "Python regex (or plain string) to search for"},
-                    "context_lines": {"type": "integer", "description": "Lines of context before/after each match (default 3)"},
+                    "path": {"type": "string", "description": "From shell cwd"},
+                    "pattern": {"type": "string", "description": "Python regex; literal if invalid"},
+                    "context_lines": {"type": "integer", "description": "Lines on each side (default 3)"},
                 },
                 "required": ["path", "pattern"],
             },
@@ -295,25 +282,18 @@ SCHEMAS = [
         "function": {
             "name": "workspace_search_replace",
             "description": (
-                "Edit an existing workspace file by exact string replacement. "
-                "ALWAYS call workspace_read immediately before this tool to get the verbatim text — "
-                "never construct old_string from memory or prior context. "
-                "On failure: call workspace_read again, find the exact mismatch, and retry. "
-                "Never fall back to shell_exec+heredoc for existing files, even after repeated failures. "
-                "shell_exec+heredoc is only for creating a file that does not yet exist. "
-                "Paths are relative to the shell's current working directory; "
-                "absolute paths within the workspace are also accepted. "
-                "Prefer multiple targeted calls over bulk whole-file rewrites."
+                "Targeted exact edit. Call workspace_read first. On failure, reread near the hint and use workspace_edit. "
+                "Use shell writes only for new files. Check appended Ruff/pytest results."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to shell's current working directory"},
-                    "old_string": {"type": "string", "description": "Exact substring to replace"},
-                    "new_string": {"type": "string", "description": "Replacement text"},
+                    "path": {"type": "string", "description": "From shell cwd or absolute within workspace"},
+                    "old_string": {"type": "string", "description": "Nonempty text with exact whitespace"},
+                    "new_string": {"type": "string", "description": "Empty to delete"},
                     "replace_all": {
                         "type": "boolean",
-                        "description": "Replace every occurrence (default false)",
+                        "description": "Default false (unique match required)",
                     },
                 },
                 "required": ["path", "old_string", "new_string"],
@@ -325,22 +305,16 @@ SCHEMAS = [
         "function": {
             "name": "workspace_edit",
             "description": (
-                "Replace a line range in a workspace file with new text. "
-                "Prefer this over workspace_search_replace whenever workspace_search_replace "
-                "has failed even once on the same file — line numbers never mismatch. "
-                "Workflow: call workspace_read (with start_line/end_line) to confirm the region, "
-                "then call workspace_edit with those exact line numbers. "
-                "new_text replaces lines start_line..end_line inclusive (1-indexed, matching "
-                "workspace_read output). Pass new_text='' to delete lines. "
-                "new_text should end with a newline; one is appended automatically if missing."
+                "Replace 1-based inclusive lines from a fresh workspace_read. Use if workspace_search_replace fails. "
+                "Check appended Ruff/pytest results."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to shell's current working directory"},
-                    "start_line": {"type": "integer", "description": "First line to replace (1-indexed)"},
-                    "end_line": {"type": "integer", "description": "Last line to replace inclusive (1-indexed)"},
-                    "new_text": {"type": "string", "description": "Replacement text ('' to delete the lines)"},
+                    "path": {"type": "string", "description": "From shell cwd"},
+                    "start_line": {"type": "integer", "description": "First line"},
+                    "end_line": {"type": "integer", "description": "Last line"},
+                    "new_text": {"type": "string", "description": "Empty deletes. Appends missing newline."},
                 },
                 "required": ["path", "start_line", "end_line", "new_text"],
             },
