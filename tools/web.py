@@ -2,8 +2,8 @@
 (Brave Search API for ranked links + snippets when the model has no URL yet).
 
 `fetch_url` passes extracted page text and a caller-supplied prompt to the
-Gemma 4 26B summarizer. Pass raw=True for offset-based pagination. Both modes
-use the same extracted text, including a bounded set of HTML link annotations.
+Gemma 4 26B summarizer. Pass raw=True or a positive offset for raw text.
+Both modes use the same extracted text, including a bounded set of HTML link annotations.
 
 `web_search` is additive — it produces URLs + short snippets the model can
 then `fetch_url` for depth. Free tier of the Brave Search API; key optional.
@@ -161,11 +161,11 @@ def _fetch_with_retries(url: str, headers: dict) -> httpx.Response:
 def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) -> str:
     """Fetch a URL and return its content.
 
-    With a prompt (default): passes the full page to a summarizer that extracts
-    exactly what was asked. Preferred — avoids context flooding from raw text.
+    With a prompt at offset=0 and raw=False, summarizes the extracted page text
+    according to the prompt.
 
-    With raw=True or no prompt: returns up to _RAW_CHAR_LIMIT chars starting
-    from offset. Use offset pagination when you need the raw text in chunks.
+    With raw=True, no prompt, or a positive offset, returns up to
+    _RAW_CHAR_LIMIT chars starting from offset.
     """
     try:
         headers = {
@@ -190,9 +190,9 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
         if not text:
             return "(no readable content)"
 
-        # ── Summarizer mode (default when prompt given) ──────────────────────
+        # ── Summarizer mode ─────────────────────────────────────────────────
         degraded_note = ""
-        if prompt and not raw:
+        if prompt and not raw and offset <= 0:
             try:
                 return _summarize_content(text, prompt)
             except Exception as e:
@@ -211,7 +211,7 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
             next_offset = offset + _RAW_CHAR_LIMIT
             chunk = (
                 chunk[:_RAW_CHAR_LIMIT]
-                + f"\n\n[… {remaining:,} more chars — call fetch_url with offset={next_offset} to continue]"
+                + f"\n\n[… {remaining:,} more chars — call fetch_url with offset={next_offset} to continue in raw mode]"
             )
         return degraded_note + chunk
 
@@ -312,14 +312,15 @@ SCHEMAS = [
             "name": "fetch_url",
             "description": (
                 "Fetch a URL and extract specific information from it. "
-                "Always provide a prompt describing what to extract. "
+                "Provide a prompt for structured extraction at offset=0. "
                 "Note: the summarizer may prioritize conciseness; use explicit constraints "
                 "(e.g. 'exhaustive', 'do not omit') when full detail is required. "
                 "HTML extraction includes HTTP(S) destinations beside their link text within a "
                 "size budget. Relative links resolve against the final page URL. "
                 "Ask for exact destination URLs to follow up. "
                 "The tool reads linked pages only when called with their URLs. "
-                "Use raw=true to inspect extracted text and links or paginate by offset."
+                "Use raw=true to inspect extracted text and links. "
+                "A positive offset continues raw pagination even with a prompt."
             ),
             "parameters": {
                 "type": "object",
@@ -331,23 +332,23 @@ SCHEMAS = [
                     "prompt": {
                         "type": "string",
                         "description": (
-                            "What to extract or summarize from the page. "
-                            "E.g. 'List all albums in chronological order with type (EP/Studio/etc)'. "
-                            "Provide this whenever you want structured information from a page."
+                            "What to extract or summarize when offset=0 and raw is false. "
+                            "E.g. 'List all albums in chronological order with type (EP/Studio/etc)'."
                         ),
                     },
                     "raw": {
                         "type": "boolean",
                         "description": (
                             f"Return extracted text (up to {_RAW_CHAR_LIMIT:,} chars) with any retained links. "
-                            "Use with offset for pagination. Default: false."
+                            "Set to true to skip structured extraction at offset=0. Default: false."
                         ),
                     },
                     "offset": {
                         "type": "integer",
                         "description": (
-                            "Character offset for raw-mode pagination (default 0). "
-                            "Use the next_offset value from a truncated raw result."
+                            "Character offset in the extracted text (default 0). "
+                            "A positive offset returns raw text even with a prompt or raw=false. "
+                            "Use the offset shown in the pagination note to continue."
                         ),
                     },
                 },

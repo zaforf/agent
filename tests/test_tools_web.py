@@ -125,7 +125,7 @@ def test_prompt_mode_sends_resolved_link_with_its_label(monkeypatch):
 
     monkeypatch.setattr(fetch, "extract_with_gemma", summarize)
 
-    assert fetch.fetch_url(url, prompt="Find the release notes URL.") == "mock summary"
+    assert fetch.fetch_url(url, prompt="Find the release notes URL.", offset=0) == "mock summary"
     assert sent == [
         "Find the release notes URL.\n\n---\n\n"
         "See Release notes <https://example.com/docs/release-notes>."
@@ -189,6 +189,31 @@ def test_summarizer_failure_falls_back_to_raw(monkeypatch):
     assert out.split("\n\n", 1)[1] == first_page
     assert "offset=8000" in first_page
     assert fetch.fetch_url(url, raw=True, offset=8_000).endswith("End of page.")
+
+
+def test_positive_offset_continues_raw_after_failed_extraction(monkeypatch):
+    url = "https://example.com"
+    prompt = "Find the fact at the end."
+    offset = fetch._RAW_CHAR_LIMIT
+    first_chunk = "A" * offset
+    second_chunk = "The requested fact is on page two."
+    _mock_fetch(monkeypatch, first_chunk + second_chunk, content_type="text/plain")
+    extraction_prompts = []
+
+    def fail_extraction(system, prompt):
+        extraction_prompts.append(prompt)
+        raise RuntimeError("summarizer unavailable")
+
+    monkeypatch.setattr(fetch, "extract_with_gemma", fail_extraction)
+
+    first_page = fetch.fetch_url(url, prompt=prompt)
+    assert "structured page summarization was unavailable" in first_page
+    assert f"\n\n{first_chunk}\n\n" in first_page
+    assert first_page.endswith(f"call fetch_url with offset={offset} to continue in raw mode]")
+
+    second_page = fetch.fetch_url(url, prompt=prompt, offset=offset)
+    assert len(extraction_prompts) == 1
+    assert second_page == second_chunk
 
 
 def test_empty_page_returns_no_content_marker(monkeypatch):
