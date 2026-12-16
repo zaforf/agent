@@ -496,16 +496,15 @@ def test_max_tool_iterations_terminates(monkeypatch, tmp_system_prompt, provider
 # ── 6. Provider fallback ─────────────────────────────────────────────────────
 
 def test_provider_fallback_on_retryable_error(monkeypatch, tmp_system_prompt, providers):
-    """Provider A raises a retryable error 3× → loop moves to provider B."""
-    monkeypatch.setattr(agent.asyncio, "sleep", _noop_sleep)
+    """A connection error advances immediately to the next provider."""
     from openai import APIConnectionError
     import httpx
 
     err = APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
 
     providers([
-        [err, err, err],                       # provider A exhausts all 3 retries
-        [make_response("ok from B")],          # provider B succeeds
+        [err],
+        [make_response("ok from B")],
     ], names=["a", "b"])
 
     response, provider, _, _ = asyncio.run(agent.run("hi", []))
@@ -722,15 +721,17 @@ def test_streaming_emits_text_chunks_and_done(monkeypatch, tmp_system_prompt, pr
 
 
 def test_streaming_reports_provider_wait(monkeypatch, tmp_system_prompt, providers):
-    async def delayed_call(_messages, **_kwargs):
+    providers([[]])
+
+    async def delayed_open(entry, _kwargs):
         await asyncio.sleep(0.02)
 
         async def stream():
             yield text_chunk("ready")
 
-        return stream(), "delayed-provider", None
+        return stream(), entry["name"], None
 
-    monkeypatch.setattr(agent, "_call_stream", delayed_call)
+    monkeypatch.setattr(agent, "_open_provider_stream", delayed_open)
     monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.005, raising=False)
 
     events = asyncio.run(_collect_stream("hi"))
