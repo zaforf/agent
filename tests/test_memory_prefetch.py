@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
+import httpx
 import pytest
 
 import agent
+import db
+import main
 from tests.conftest import make_response, text_chunk, tool_chunk
 from tools import memory_pins
 
@@ -319,6 +323,135 @@ def test_turn_prefetch_reads_fresh_pins_and_keeps_context_ephemeral(
             agent.config.MEMORY_PREFETCH_THRESHOLD,
         ),
     ]
+
+
+async def _post_chat_turn(session_id, message, *, streaming=False):
+    path = "/chat/stream" if streaming else "/chat"
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.post(path, json={"session_id": session_id, "message": message})
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
+def test_chat_skips_known_and_repeated_memory_writes(monkeypatch, providers, tmp_db, streaming):
+    known = "I prefer concise explanations for probability."
+    new_note = "I can use counts to update probabilities after a positive test."
+    changed = "I prefer detailed explanations for probability."
+    different_case = {"content": known.lower(), "category": "preference"}
+    different_spacing = {
+        "content": known.replace("concise explanations", "concise  explanations"),
+        "category": "preference",
+    }
+    new_args = {"content": new_note, "category": "fact"}
+    changed_args = {"content": changed, "category": "preference"}
+    calls = [
+        ("known", {"content": f"  {known}\n", "category": "preference"}),
+        ("new", new_args),
+        ("repeat", new_args),
+        ("changed", changed_args),
+        ("different-case", different_case),
+        ("different-spacing", different_spacing),
+    ]
+    answer = "I saved the new learning note and your updated preference."
+    writes = []
+
+    def remember(content, category):
+        writes.append({"content": content, "category": category})
+        return f"Stored: {content}"
+
+    monkeypatch.setattr("tools.memory.recall_prefetch", lambda *args, **kwargs: [known])
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "remember", remember)
+    batches = (calls[:2], calls[2:])
+    if streaming:
+        script = [
+            [tool_chunk(i, call_id, "remember", json.dumps(args)) for i, (call_id, args) in enumerate(batch)]
+            for batch in batches
+        ] + [[text_chunk(answer)]]
+    else:
+        script = [
+            make_response(tool_calls=[{"id": call_id, "name": "remember", "args": args} for call_id, args in batch])
+            for batch in batches
+        ] + [make_response(answer)]
+    provider = providers([script])
+    session_id = f"memory-writes-{streaming}"
+    message = "Save my new learning note and update my preference for probability explanations."
+
+    response = asyncio.run(_post_chat_turn(session_id, message, streaming=streaming))
+    assert response.status_code == 200, response.text
+    if streaming:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "done", events[-1]
+        assert "".join(event["text"] for event in events if event["type"] == "text_chunk") == answer
+    else:
+        assert response.json()["response"] == answer
+    duplicate_ids = {"known", "repeat"}
+    expected_writes = [args for call_id, args in calls if call_id not in duplicate_ids]
+    assert writes == expected_writes
+
+    trace = db.get_history(session_id)[1:-1]
+    assert provider.calls[-1]["messages"][-len(trace):] == trace
+    tool_calls = [call for row in trace for call in row.get("tool_calls", [])]
+    assert [
+        (call["id"], call["function"]["name"], json.loads(call["function"]["arguments"])) for call in tool_calls
+    ] == [(call_id, "remember", args) for call_id, args in calls]
+    tool_results = [row for row in trace if row["role"] == "tool"]
+    assert [row["tool_call_id"] for row in tool_results] == [call_id for call_id, _ in calls]
+    for (call_id, args), row in zip(calls, tool_results, strict=True):
+        if call_id in duplicate_ids:
+            assert "already saved" in row["content"].lower()
+        else:
+            assert row["content"] == f"Stored: {args['content']}"
+
+    if streaming:
+        assert [(event["tool_call_id"], event["args"]) for event in events if event["type"] == "tool_call"] == calls
+        assert [(event["tool_call_id"], event["result"]) for event in events if event["type"] == "tool_result"] == [
+            (row["tool_call_id"], row["content"]) for row in tool_results
+        ]
+
+
+@pytest.mark.parametrize("prior", ["delete", "failed-write", "unconfirmed-write"])
+def test_chat_allows_remember_after_delete_or_unconfirmed_write(monkeypatch, providers, tmp_db, prior):
+    known = "I prefer examples with counts."
+    args = {"content": known, "category": "preference"}
+    saved = f"Stored: {known}"
+    writes = []
+
+    def remember(content, category):
+        writes.append({"content": content, "category": category})
+        if len(writes) == 1:
+            if prior == "failed-write":
+                raise RuntimeError("Memory store unavailable.")
+            if prior == "unconfirmed-write":
+                return "Memory write could not be confirmed."
+        return f"Stored: {content}"
+
+    if prior == "delete":
+        first_call = {"id": "first", "name": "delete_memory", "args": {"memory_id": "old-record"}}
+        first_result = "Deleted memory old-record"
+        monkeypatch.setitem(agent.TOOL_FUNCTIONS, "delete_memory", lambda memory_id: f"Deleted memory {memory_id}")
+    else:
+        first_call = {"id": "first", "name": "remember", "args": args}
+        first_result = (
+            "Error in remember: Memory store unavailable." if prior == "failed-write"
+            else "Memory write could not be confirmed."
+        )
+    monkeypatch.setattr("tools.memory.recall_prefetch", lambda *a, **kw: [known] if prior == "delete" else [])
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "remember", remember)
+    provider = providers([[
+        make_response(tool_calls=[first_call]),
+        make_response(tool_calls=[{"id": "save", "name": "remember", "args": args}]),
+        make_response("Saved your preference."),
+    ]])
+
+    response = asyncio.run(_post_chat_turn(f"memory-after-{prior}", "Save my preference for examples."))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["response"] == "Saved your preference."
+    assert writes == ([args] if prior == "delete" else [args, args])
+    assert [
+        (row["tool_call_id"], row["content"])
+        for row in provider.calls[-1]["messages"] if row["role"] == "tool"
+    ] == [("first", first_result), ("save", saved)]
 
 
 def test_memory_reads_overlap(monkeypatch):

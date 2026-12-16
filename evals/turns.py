@@ -67,6 +67,7 @@ FIXTURE_TOOLS = {
         f"Larkspur API Docs · Current retry policy\n{RETRY_POLICY}"
         if url == SOURCE else "No fixture for that URL."
     ),
+    "remember": lambda content, category="fact": f"Stored: {content}",
     "recall": lambda query: PREFERENCE,
     "workspace_read": lambda path, **kwargs: (
         HANDLER if path == "handler.py" else "No fixture for that path."

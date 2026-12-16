@@ -567,6 +567,16 @@ _BLOCKING_SYNC_TOOLS = frozenset({
     "lsp_definition_for_symbol",
 })
 _MEMORY_TOOLS = frozenset({"remember", "recall", "list_memories", "delete_memory"})
+_Remembered = set[tuple[str, str | None]]
+
+
+def _remember_key(args: dict) -> tuple[str, str] | None:
+    content = args.get("content")
+    category = args.get("category", "fact")
+    if set(args) <= {"content", "category"} and isinstance(content, str) and isinstance(category, str):
+        if text := content.strip():
+            return text, category
+    return None
 
 # Tools that never mutate workspace files, shell session, or destructive memory
 # state — safe to execute concurrently within one assistant tool-call batch when
@@ -631,9 +641,10 @@ async def _run_tool_specs_to_results(
     specs: list[tuple[str, str, dict]],
     *,
     web_reads: _WebReadCache | None = None,
+    remembered: _Remembered | None = None,
 ) -> list[tuple[str, str, dict, str]]:
     """Collect a non-streaming batch in the model's call order."""
-    results = {i: result async for i, result in _iter_tool_results(specs, web_reads=web_reads)}
+    results = {i: result async for i, result in _iter_tool_results(specs, web_reads=web_reads, remembered=remembered)}
     return [(*spec, results[i]) for i, spec in enumerate(specs)]
 
 
@@ -641,10 +652,13 @@ async def _iter_tool_results(
     specs: list[tuple[str, str, dict]],
     *,
     web_reads: _WebReadCache | None = None,
+    remembered: _Remembered | None = None,
 ) -> AsyncIterator[tuple[int, str]]:
     """Yield each completed tool result with its index in the model's batch."""
     if web_reads is None:
         web_reads = {}
+    if remembered is None:
+        remembered = set()
 
     async def execute(name: str, args: dict, key: _WebReadKey | None) -> str:
         if key is not None and key in web_reads:
@@ -691,7 +705,17 @@ async def _iter_tool_results(
         if name not in _PARALLEL_SAFE_TOOLS:
             # A write or shell command may change a source read earlier in the turn.
             web_reads.clear()
-        yield i, await execute(name, args, _web_read_key(name, args))
+        memory_key = _remember_key(args) if name == "remember" else None
+        if memory_key and (memory_key in remembered or (memory_key[0], None) in remembered):
+            yield i, "Already saved. Use the existing memory and continue with the user's request."
+            continue
+        result = await execute(name, args, _web_read_key(name, args))
+        if memory_key and result == f"Stored: {args['content']}":
+            remembered.add(memory_key)
+        if name == "delete_memory":
+            # The call names a record ID while remembered entries only contain text.
+            remembered.clear()
+        yield i, result
 
 
 _REGISTERED_TOOL_NAMES: frozenset[str] = frozenset(TOOL_FUNCTIONS)
@@ -1677,6 +1701,9 @@ def _tool_docs() -> str:
         "Run writes, shell commands, and memory mutations one at a time.\n"
         "Supply required fields in the tool JSON. Use {} only for tools with no required fields. "
         "For workspace_search_replace use a short, unique snippet read from the file. "
+        "Use prefetched or recalled facts directly when they answer the question. "
+        "Save only new durable information or corrections. Rewording a saved fact does not make it new. "
+        "After a memory save or an already-saved result, continue the request without repeating the save. "
         "Use web evidence already collected in this turn. Do not repeat identical failing calls.\n"
     )
 
@@ -2001,6 +2028,7 @@ async def run(
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
     web_reads: _WebReadCache = {}
+    remembered: _Remembered = {(text.strip(), None) for text in prefetched}
     compacted_providers: set[str] = set()
     preferred_provider = None
 
@@ -2072,7 +2100,7 @@ async def run(
             return final, provider_used, messages[turn_start:], pending_summaries
 
         specs = _tool_specs_from_message(msg)
-        rows = await _run_tool_specs_to_results(specs, web_reads=web_reads)
+        rows = await _run_tool_specs_to_results(specs, web_reads=web_reads, remembered=remembered)
         result_blocks: list[dict] = []
         for tc_id, name, args, result in rows:
             log.info("tool-call  %s  %s", name, str(args)[:120])
@@ -2160,6 +2188,7 @@ async def run_stream(
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
     web_reads: _WebReadCache = {}
+    remembered: _Remembered = {(text.strip(), None) for text in prefetched}
     compacted_providers: set[str] = set()
     preferred_provider = None
 
@@ -2414,7 +2443,7 @@ async def run_stream(
 
                 results_by_index: dict[int, str] = {}
                 nuke_summary = None
-                async with aclosing(_iter_tool_results(specs, web_reads=web_reads)) as results:
+                async with aclosing(_iter_tool_results(specs, web_reads=web_reads, remembered=remembered)) as results:
                     async for i, result in results:
                         if nuke_summary is not None:
                             # Finish the submitted batch before committing a chat reset.

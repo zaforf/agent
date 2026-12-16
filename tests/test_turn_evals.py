@@ -201,6 +201,33 @@ def test_turn_suite_replays_fixture_evidence_and_tutoring_memory(providers, monk
     assert all(call["tools"] == agent.TOOL_SCHEMAS for call in selected.calls)
 
 
+@pytest.mark.parametrize("category", [{"category": "preference"}, {}], ids=["preference", "default"])
+def test_tutor_eval_acknowledges_remember_without_accessing_memory(providers, category):
+    content = "I prefer a short explanation after the timeline."
+    remember_args = {"content": content, **category}
+    recall_args = {"query": "tutoring preferences"}
+    selected = providers([[
+        [_call("remember", **remember_args)],
+        [_call("recall", **recall_args)],
+        [text_chunk("At 0 ms the request fails. Retry at 7,000 ms or later.")],
+    ]], names=["selected"])
+
+    with patch("tools.memory._get_memory", side_effect=AssertionError("Eval accessed real memory")) as memory:
+        [row] = asyncio.run(turns.run_suite("selected", case="tutor"))["turns"]
+    memory.assert_not_called()
+
+    remembered = selected.calls[1]["messages"][-1]
+    assert remembered["content"] == f"Stored: {content}"
+    assert remembered["role"] == "tool"
+    assert remembered["tool_call_id"] == "call_remember"
+    assert selected.calls[2]["messages"][-1]["content"] == turns.PREFERENCE
+    assert row["terminal"] == {"type": "done"}
+    assert row["tool_calls"] == [
+        {"name": "remember", "args": remember_args, "allowed": True},
+        {"name": "recall", "args": recall_args, "allowed": True},
+    ]
+
+
 def test_teaching_case_replays_the_streamed_hint(providers, monkeypatch, capsys):
     hints = (
         ("two columns", "Start with two columns, one for defective items and one for good items."),

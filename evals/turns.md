@@ -111,11 +111,15 @@ time to finish each reply. Record incomplete attempts and wrong answers
 separately. This exercise measures one synthetic tutoring scenario. The
 research and repair cases exercise tool use.
 
-The only external calls are to the selected inference provider. Search, fetch, recall,
-ambient memory, and workspace reads use synthetic in-process fixtures. A model can
-still see the full schema list, but any other tool call receives an unknown-tool result.
-A fetch or file read outside the fixture set also returns a fixture error. History
-stays in memory and provider error bodies are omitted from the report.
+The only external calls are to the selected inference provider. Search, fetch,
+`remember`, recall, ambient memory, and workspace reads use synthetic in-process
+fixtures. `remember` returns `Stored: <content>` and each attempt appears in
+`tool_calls` with its arguments and `allowed: true`. Recall and ambient memory
+read the scripted preferences, so this fixture measures the model's response to
+an acknowledgement. Inference providers that see the full schema list receive an
+unknown-tool result for tools outside the fixture set. A fetch or file read
+outside that set also returns a fixture error. History stays in memory and
+provider error bodies are omitted from the report.
 
 ### Verify an actual code repair
 

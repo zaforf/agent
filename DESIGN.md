@@ -228,6 +228,8 @@ Prefetched memories appear as a labeled user-role context block immediately befo
 
 The assistant uses `remember` for durable information grounded in what Zafir says, demonstrates, or asks to save. Each call stores one independently useful fact, preference, project decision, or learning-level note. Related tutoring progress can form one coherent note. The assistant can save demonstrated learning progress proactively and skips transient Q&A and trivia. When familiarity matters and the available evidence is thin, the assistant asks one focused question.
 
+During a turn, `remember` acknowledges text already in prefetched memory, or an identical successful save in the same category, without contacting the store again. Leading and trailing whitespace are ignored for this comparison. The tool call and its acknowledgment still appear in the turn history. An unconfirmed save can be retried. A `delete_memory` call clears the turn's duplicate check because the tool identifies records by ID and the prefetched block contains only text.
+
 If Qdrant is unreachable, memory tool calls fail with an exception caught by the tool executor, which returns the error string to the model.
 
 **Dependency:** `mem0ai` is pinned to **2.x** (`requirements.txt`: `mem0ai[nlp]>=2.0.0,<3`). Version 2 uses `Memory.search(..., filters={"user_id": "..."}, top_k=...)` and `get_all(filters={...})`; version 1 used `user_id=` / `limit=` instead — mixing code written for one major with the other produces runtime errors. The `[nlp]` extra installs spaCy so mem0’s optional lemmatization path does not warn on every import.
