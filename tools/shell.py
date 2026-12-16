@@ -211,31 +211,19 @@ SCHEMAS = [
         "function": {
             "name": "shell_exec",
             "description": (
-                "Execute a shell command in a persistent bash session and return combined stdout+stderr. "
-                "The session persists across calls — environment variables, working directory changes, "
-                "and installed packages carry over between commands. "
-                "The shell starts in the workspace directory (AGENT_WORKSPACE env var); "
-                "files written there survive server restarts. "
-                "Network is available (curl, pip, git, etc.). "
-                "Use for running scripts, installing packages, file I/O, compiling code, and automation. "
-                "Interactive commands (editors, pagers, prompts) will time out — "
-                "use non-interactive flags instead (e.g. pip install -q, apt-get install -y, "
-                "python -c '...', git -C /path ...)."
+                "Persistent bash with network access and combined stdout+stderr. "
+                "Cwd/env persist until restart in AGENT_WORKSPACE. Use noninteractive flags."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to run. Multi-line commands are supported.",
+                        "description": "Multiline allowed",
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": (
-                            f"Seconds to wait before killing the command "
-                            f"(default {_DEFAULT_TIMEOUT}). "
-                            "Increase for long-running tasks like package installs or builds."
-                        ),
+                        "description": f"Seconds (default {_DEFAULT_TIMEOUT}). Timeout restarts bash.",
                     },
                 },
                 "required": ["command"],

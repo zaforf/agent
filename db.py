@@ -12,6 +12,7 @@ with tool steps synthesized from tool_calls/tool messages for the UI.
 import json
 import logging
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "data" / "history.db"
@@ -53,11 +54,15 @@ def init() -> None:
 def create_pending_turn(session_id: str, user_message: str) -> int:
     """Insert a user message immediately to ensure durability before the turn begins."""
     with _conn() as c:
-        cur = c.execute(
-            "INSERT INTO messages (session_id, role, content, turn_messages) VALUES (?, ?, ?, ?)",
-            (session_id, "user", user_message, None),
-        )
-        return cur.lastrowid
+        return _insert_pending_turn(c, session_id, user_message)
+
+
+def _insert_pending_turn(c: sqlite3.Connection, session_id: str, user_message: str) -> int:
+    cur = c.execute(
+        "INSERT INTO messages (session_id, role, content, turn_messages) VALUES (?, ?, ?, ?)",
+        (session_id, "user", user_message, None),
+    )
+    return cur.lastrowid
 
 
 def delete_pending_turn(row_id: int) -> None:
@@ -87,8 +92,10 @@ def append_turn(session_id: str, user_message: str, turn_messages: list[dict]) -
         return cur.lastrowid
 
 
-def update_turn_messages(row_id: int, turn_messages: list[dict]) -> None:
+def update_turn_messages(row_id: int, turn_messages: list[dict]) -> bool:
     """Overwrite the stored `turn_messages` blob for a single row.
+
+    Return whether the row was updated.
 
     Used by the post-turn summary finalizer in main.py: after a turn completes
     with unfinished summary tasks, the finalizer awaits them, patches the
@@ -96,20 +103,145 @@ def update_turn_messages(row_id: int, turn_messages: list[dict]) -> None:
     durable.
     """
     with _conn() as c:
-        c.execute(
+        cur = c.execute(
             "UPDATE messages SET turn_messages = ? WHERE id = ?",
             (json.dumps(turn_messages), row_id),
         )
+        return cur.rowcount == 1
+
+
+def get_recoverable_turn_id(session_id: str) -> int | None:
+    """Return the latest turn's ID if it has a marked failure and saved tool replies."""
+    with _conn() as c:
+        return _latest_recoverable_turn_id(c, session_id)
+
+
+def _latest_saved_turn(c: sqlite3.Connection, session_id: str) -> tuple[int, list] | None:
+    row = c.execute(
+        "SELECT id, turn_messages FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if row is None or not isinstance(row["turn_messages"], str):
+        return None
+    try:
+        turn = json.loads(row["turn_messages"])
+    except (ValueError, RecursionError):
+        return None
+    return (row["id"], turn) if isinstance(turn, list) else None
+
+
+def _can_recover_turn(turn: list) -> bool:
+    match turn:
+        case [
+            {"role": "user", "content": str() | list()},
+            *steps,
+            {"role": "assistant", "content": str() as content, "_failed": True} as final,
+        ]:
+            return (
+                final["_failed"] is True and bool(content.strip()) and final.get("tool_calls") in (None, [])
+                and bool(steps) and _complete_tool_exchanges(steps)
+            )
+        case _:
+            return False
+
+
+def can_review_turn(turn: list) -> bool:
+    match turn:
+        case [
+            {"role": "user", "content": str() | list()} as user,
+            *steps,
+            {"role": "assistant", "content": str() as content} as final,
+        ]:
+            content = content.strip()
+            return (
+                bool(content) and not content.startswith("**Error:**")
+                and not content.endswith("**Stopped by user.**")
+                and not final.get("_failed") and final.get("tool_calls") in (None, [])
+                and not user.get("_saved_work_action")
+                and user["content"] != "Finish from saved tool results"
+                and _complete_tool_exchanges(steps)
+            )
+        case _:
+            return False
+
+
+def _complete_tool_exchanges(steps: list) -> bool:
+    pending_call_ids: set[str] = set()
+    for step in steps:
+        match step:
+            case {"role": "assistant", "tool_calls": [_, *_] as calls} if not pending_call_ids:
+                for call in calls:
+                    match call:
+                        case {
+                            "id": str() as call_id,
+                            "type": "function",
+                            "function": {"name": str() as name, "arguments": str()},
+                        } if call_id and name and call_id not in pending_call_ids:
+                            pending_call_ids.add(call_id)
+                        case _:
+                            return False
+            case {
+                "role": "tool", "content": str(), "tool_call_id": str() as call_id,
+            } if call_id in pending_call_ids:
+                pending_call_ids.remove(call_id)
+            case _:
+                return False
+    return not pending_call_ids
+
+
+def _latest_recoverable_turn_id(c: sqlite3.Connection, session_id: str) -> int | None:
+    latest = _latest_saved_turn(c, session_id)
+    return latest[0] if latest is not None and _can_recover_turn(latest[1]) else None
+
+
+def get_saved_turn_actions(session_id: str) -> dict[str, int]:
+    with _conn() as c:
+        latest = _latest_saved_turn(c, session_id)
+    if latest is not None:
+        row_id, turn = latest
+        if _can_recover_turn(turn):
+            return {"recoverable_turn_id": row_id}
+        if can_review_turn(turn):
+            return {"reviewable_turn_id": row_id}
+    return {}
+
+
+def reserve_recovery_turn(
+    session_id: str, failed_turn_id: int, user_message: str,
+) -> tuple[int, list[dict]] | None:
+    return _reserve_saved_turn(session_id, failed_turn_id, user_message, _can_recover_turn)
+
+
+def reserve_review_turn(session_id: str, turn_id: int, user_message: str) -> tuple[int, list[dict]] | None:
+    return _reserve_saved_turn(session_id, turn_id, user_message, can_review_turn)
+
+
+def _reserve_saved_turn(
+    session_id: str, turn_id: int, user_message: str, eligible: Callable[[list], bool],
+) -> tuple[int, list[dict]] | None:
+    """Reserve against the latest saved turn and return the pre-insert history."""
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        latest = _latest_saved_turn(c, session_id)
+        if latest is None or latest[0] != turn_id or not eligible(latest[1]):
+            return None
+
+        history = _read_history(c, session_id)
+        pending_id = _insert_pending_turn(c, session_id, user_message)
+        return pending_id, history
 
 
 def get_history(session_id: str) -> list[dict]:
     """Flat message list for LLM context, concatenated across all turns."""
     with _conn() as c:
-        # Added id to SELECT to support the corruption warning log
-        rows = c.execute(
-            "SELECT id, role, content, turn_messages FROM messages WHERE session_id = ? ORDER BY id",
-            (session_id,),
-        ).fetchall()
+        return _read_history(c, session_id)
+
+
+def _read_history(c: sqlite3.Connection, session_id: str) -> list[dict]:
+    rows = c.execute(
+        "SELECT id, role, content, turn_messages FROM messages WHERE session_id = ? ORDER BY id",
+        (session_id,),
+    ).fetchall()
     result: list[dict] = []
     for r in rows:
         tm_raw = r["turn_messages"]

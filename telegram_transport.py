@@ -383,6 +383,7 @@ async def _handle_command(
             "/sessions — list sessions\n"
             "/switch &lt;name&gt;\n"
             "/nuke — summarize &amp; reset current session\n"
+            "/stronger &lt;message&gt; (one turn)\n"
             "/help — this text\n\n"
             f"Active: <b>{a_label}</b>"
         )
@@ -412,7 +413,16 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
         return
 
     cmd, arg = _parse_command(text)
-    if cmd is not None:
+    stronger = cmd == "stronger"
+    if stronger:
+        if not arg:
+            await _send_text(
+                client, api, chat_id, "Send /stronger &lt;message&gt; for one stronger turn.",
+                thread_key=thread_key,
+            )
+            return
+        text = arg
+    elif cmd is not None:
         await _handle_command(client, api, chat_id, thread_key, cmd, arg)
         return
 
@@ -425,13 +435,14 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
     history = main._get_history(sid)
     # Immediate persistence to ensure durability.
     pending_row_id = main.db.create_pending_turn(sid, text)
-    state = main._StreamTurnState(sid, text, [], pending_row_id)
+    state = main._StreamTurnState(sid, text, [], pending_row_id, stronger=stronger)
     producer = asyncio.create_task(
         main._run_stream_turn(state, text, history, output_channel="telegram")
     )
     typing = asyncio.create_task(_typing_loop(client, api, chat_id, thread_key=thread_key))
 
     partial = ""
+    stream_error: str | None = None
     last_sent = ""
     last_edit_ts = 0.0
     try:
@@ -458,20 +469,7 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
                         last_sent = preview
                         last_edit_ts = now
             elif ev.get("type") == "error":
-                detail = _html_escape(ev.get("detail") or "stream error")
-                if message_id is not None:
-                    await _edit_text(
-                        client,
-                        api,
-                        chat_id,
-                        message_id,
-                        f"Error: {detail}",
-                        thread_key=thread_key,
-                    )
-                else:
-                    await _send_text(
-                        client, api, chat_id, f"Error: {detail}", thread_key=thread_key
-                    )
+                stream_error = str(ev.get("detail") or "stream error")
                 typing.cancel()
         await producer
     except Exception as e:
@@ -487,7 +485,10 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
 
     typing.cancel()
     final = _agent_reply_for_tg(state.full_response)
-    if not final:
+    if stream_error is not None:
+        error = f"Error: {_html_escape(stream_error)}"
+        final = f"{final}\n\n{error}" if final else error
+    elif not final:
         final = "(No visible response from the model.)"
 
     # Finalize preview message; if too long, keep preview and send full as follow-up chunks.

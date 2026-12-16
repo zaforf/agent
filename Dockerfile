@@ -34,7 +34,11 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
 RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install Mem0's English NLP model at build time so first recall does not
+# trigger a spaCy download or package installation inside the running server.
+RUN pip install --no-cache-dir -r requirements.txt "spacy>=3.8,<3.9" \
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl#sha256=1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85" \
+    && python -c "import spacy; spacy.load('en_core_web_sm')"
 
 COPY . .
 

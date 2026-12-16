@@ -113,8 +113,9 @@ class _Delta:
 
 
 class _StreamChoice:
-    def __init__(self, delta):
+    def __init__(self, delta, finish_reason=None):
         self.delta = delta
+        self.finish_reason = finish_reason
 
 
 class _Chunk:
@@ -132,6 +133,10 @@ def tool_chunk(index, id, name, arguments):
     ]))])
 
 
+def finish_chunk(reason="tool_calls"):
+    return _Chunk([_StreamChoice(_Delta(), finish_reason=reason)])
+
+
 # ── Scripted provider fixtures ────────────────────────────────────────────────
 
 class _FakeCompletions:
@@ -141,6 +146,9 @@ class _FakeCompletions:
       - a `_Response` (non-streaming)
       - a list of `_Chunk` (streaming, consumed as `stream=True`)
       - an Exception (raised on that call)
+
+    Lists represent complete fake streams, so fake tool batches get a finish
+    chunk unless one is scripted explicitly. SDK chunks carry their own finish.
     """
 
     def __init__(self, responses, name):
@@ -168,8 +176,17 @@ class _FakeCompletions:
             if not isinstance(nxt, list):
                 raise TypeError(f"Streaming call expected a list of chunks; got {type(nxt)}")
             async def _gen():
+                has_tool_calls = False
+                has_finish = False
                 for c in nxt:
+                    if c.choices:
+                        choice = c.choices[0]
+                        has_finish |= choice.finish_reason is not None
+                        if isinstance(choice, _StreamChoice) and choice.delta.tool_calls:
+                            has_tool_calls = True
                     yield c
+                if has_tool_calls and not has_finish:
+                    yield finish_chunk()
             return _gen()
         return nxt
 
@@ -212,6 +229,25 @@ def providers(monkeypatch):
     def _install(chains, names=None):
         return install_providers(monkeypatch, chains, names=names)
     return _install
+
+
+@pytest.fixture(autouse=True)
+def _reset_provider_overload_state(monkeypatch):
+    import agent
+
+    monkeypatch.setattr(agent, "_provider_overloaded_until", {})
+
+
+@pytest.fixture(autouse=True)
+def _stub_memory_pin_lookup(request, monkeypatch):
+    """Default chat tests do not connect to Qdrant."""
+    if request.node.get_closest_marker("live") or request.node.get_closest_marker("net"):
+        return
+    from tools import memory_pins
+
+    if request.module.__name__.endswith("test_memory_pins"):
+        return
+    monkeypatch.setattr(memory_pins, "load_pinned_memories", lambda: [])
 
 
 @pytest.fixture(autouse=True)

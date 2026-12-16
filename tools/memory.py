@@ -37,9 +37,47 @@ def mem0_config_dict() -> dict:
     }
 
 
-USER_ID = "user"
+USER_ID = config.MEM0_USER_ID
 _memory = None
 _memory_lock = threading.Lock()
+
+
+def _create_memory():
+    from mem0 import Memory
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    class QdrantMemory(Memory):
+        def _compute_entity_boosts(self, query_entities, filters):
+            if not query_entities:
+                return {}
+            # Match Mem0's scope for entity searches. Stored memories enter
+            # through infer=False, which may leave this auxiliary index empty.
+            scope = {
+                key: value
+                for key, value in filters.items() if key in ("user_id", "agent_id", "run_id") and value
+            }
+            store = self.vector_store
+            try:
+                points, _ = store.client.scroll(
+                    collection_name=f"{self.collection_name}_entities",
+                    scroll_filter=store._create_filter(scope),
+                    limit=1,
+                    with_payload=False,
+                    with_vectors=False,
+                    timeout=1,
+                )
+            except UnexpectedResponse as error:
+                if error.status_code == 404:
+                    return {}
+            except Exception:
+                # If the probe is unavailable, let Mem0 handle the lookup.
+                pass
+            else:
+                if not points:
+                    return {}
+            return super()._compute_entity_boosts(query_entities, filters)
+
+    return QdrantMemory.from_config(mem0_config_dict())
 
 
 def _get_memory():
@@ -50,9 +88,7 @@ def _get_memory():
                 # Mem0 is a large optional dependency and can initialize/migrate
                 # Qdrant collections on first use. Keep one-time initialization
                 # serialized so concurrent requests cannot initialize it twice.
-                from mem0 import Memory
-
-                _memory = Memory.from_config(mem0_config_dict())
+                _memory = _create_memory()
     return _memory
 
 
@@ -112,29 +148,19 @@ def recall_prefetch(query: str, *, top_k: int, threshold: float) -> list[str]:
     return [r["memory"] for r in entries if r.get("score", 0) >= threshold]
 
 
-# Exposed for API endpoints (not a tool)
-def get_all() -> list[dict]:
-    results = _get_memory().get_all(filters={"user_id": USER_ID})
-    return results.get("results", [])
-
-
 SCHEMAS = [
     {
         "type": "function",
         "function": {
             "name": "remember",
             "description": (
-                "Store a durable fact to long-term memory. "
-                "Prefer atomic memories: one distinct fact/preference per call unless multiple points are inseparable. "
-                "ONLY call for facts worth recalling in a completely different future conversation: "
-                "user's name, skills, ongoing projects, strong preferences, important context. "
-                "Do NOT store: what was asked in this conversation, temporary context, "
-                "things already in memory, or trivial facts."
+                "Store durable, grounded facts. Prefer atomic memories (one distinct fact/preference per call "
+                "unless inseparable). Skip Q&A, transient context and duplicates."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "content": {"type": "string", "description": "The durable fact to store"},
+                    "content": {"type": "string", "description": "Stored verbatim"},
                     "category": {
                         "type": "string",
                         "enum": ["user", "preference", "fact", "project"],
@@ -148,11 +174,14 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "Search long-term memory for relevant context before answering.",
+            "description": (
+                "Find up to 5 relevant memories when needed context is missing or unclear in chat history "
+                "and prefetched memory, or when the user asks for a memory lookup."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "What to search for"}
+                    "query": {"type": "string", "description": "Entities and intent"}
                 },
                 "required": ["query"],
             },
@@ -162,7 +191,7 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "list_memories",
-            "description": "List all stored memories. Use to check what you know before adding duplicates.",
+            "description": "List memories with IDs and categories.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -170,11 +199,11 @@ SCHEMAS = [
         "type": "function",
         "function": {
             "name": "delete_memory",
-            "description": "Delete a specific memory by its ID (first 8 chars from list_memories).",
+            "description": "Delete one memory.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "memory_id": {"type": "string", "description": "Full memory ID to delete"}
+                    "memory_id": {"type": "string", "description": "Full ID from list_memories"}
                 },
                 "required": ["memory_id"],
             },

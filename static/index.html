@@ -171,29 +171,51 @@
     .sess-del:hover { color: var(--danger); }
 
     /* Memories */
+    .mem-help, .mem-error {
+      margin: 8px 14px 0;
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .mem-error { margin-top: 0; color: var(--danger); overflow-wrap: anywhere; }
+    .mem-error:not(:empty) { margin-top: 6px; }
     .mem-entry {
-      padding: 7px 10px;
+      padding: 6px 6px 6px 10px;
       display: flex;
       align-items: flex-start;
-      gap: 8px;
+      flex-shrink: 0;
+      gap: 4px;
       border-radius: 5px;
     }
     .mem-entry:hover { background: var(--panel); }
-    .mem-text { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text); line-height: 1.5; }
-    .mem-del {
-      background: none;
-      border: none;
-      color: transparent;
-      cursor: pointer;
-      font-size: 14px;
-      padding: 0;
-      line-height: 1;
-      flex-shrink: 0;
-      margin-top: 1px;
-      transition: color 0.1s;
+    .mem-text {
+      flex: 1;
+      min-width: 0;
+      padding: 3px 4px 3px 0;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
     }
-    .mem-entry:hover .mem-del { color: var(--text-3); }
-    .mem-del:hover { color: var(--danger) !important; }
+    .mem-pin, .mem-del {
+      background: none;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: var(--text-2);
+      cursor: pointer;
+      font: inherit;
+      flex-shrink: 0;
+      height: 26px;
+    }
+    .mem-pin { width: 52px; font-size: 11px; }
+    .mem-pin[aria-pressed="true"], .mem-pin:hover:not([aria-disabled="true"]) {
+      background: var(--panel);
+      border-color: var(--border-2);
+      color: var(--text);
+    }
+    .mem-del { width: 26px; font-size: 15px; }
+    .mem-del:hover:not([aria-disabled="true"]) { color: var(--danger); }
+    .mem-entry button:focus-visible { outline: 2px solid var(--accent); }
+    .mem-entry button[aria-disabled="true"] { opacity: 0.65; cursor: wait; }
 
     /* ── Chat column ─────────────────────────────────────── */
 
@@ -316,8 +338,7 @@
     }
     .bubble.expanded .step-body { display: block; }
 
-    /* Fallback tag */
-    .fallback-tag {
+    .generation-note {
       font-size: 10.5px;
       color: var(--text-3);
       margin-bottom: 6px;
@@ -429,6 +450,41 @@
       display: flex;
       gap: 8px;
       align-items: center;
+    }
+    #send-status {
+      max-width: 720px;
+      margin: 0 auto;
+      color: var(--text-2);
+      font-size: 13px;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+    }
+    #send-status:not(:empty) { margin-bottom: 6px; }
+
+    #workspace-file-dialog {
+      margin: auto;
+      width: min(420px, calc(100% - 32px));
+      padding: 16px;
+      border: 1px solid var(--border-2);
+      border-radius: var(--radius);
+      background: var(--surface);
+      color: var(--text);
+    }
+    #workspace-file-dialog::backdrop { background: rgba(0,0,0,0.2); }
+    #workspace-file-title { font-size: 16px; margin-bottom: 8px; }
+    #workspace-file-path {
+      width: 100%;
+      margin-top: 4px;
+      padding: 6px 8px;
+      border: 1px solid var(--border-2);
+      border-radius: var(--radius);
+      font: inherit;
+    }
+    .workspace-file-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 12px;
     }
 
     #input {
@@ -560,7 +616,7 @@
     .btn-send:hover:not(:disabled) { background: #2d2d2c; }
     .btn-send.stop-state { background: var(--call-accent); color: #fff; }
     .btn-send.stop-state:hover:not(:disabled) { background: #446b57; }
-    .btn-send:disabled { opacity: 0.35; cursor: default; }
+    .btn-send:disabled, #btn-stronger:disabled { opacity: 0.35; cursor: default; }
     #btn-loop { display: none; }
     #btn-loop.loop-active { display: inline-flex; color: var(--text-2); border-color: var(--border-2); }
     .needs-input-banner {
@@ -575,8 +631,9 @@
       width: 36px;
       font-size: 15px;
     }
-    .btn-icon:hover { background: var(--panel); color: var(--text); }
+    .btn-icon:hover:not(:disabled) { background: var(--panel); color: var(--text); }
     .btn-icon.active { background: var(--panel); border-color: var(--border-2); color: var(--text); }
+    #btn-stronger { width: auto; padding: 0 10px; font-size: 13px; }
     .btn-sm {
       background: none;
       border: 1px solid var(--border);
@@ -659,6 +716,18 @@
       .agent .bubble { max-width: 94%; }
       .user .bubble { max-width: 86%; }
     }
+    @media (max-width: 480px) {
+      #bar { flex-wrap: wrap; }
+      #input { flex-basis: 100%; order: -1; }
+      #btn-stronger { margin-left: auto; }
+      .token-counter { position: static; display: block; text-align: right; transform: none; }
+    }
+    @media (max-width: 390px) {
+      #bar { column-gap: 3px; }
+      #bar .btn-icon:not(#btn-stronger) { width: 26px; }
+      #btn-stronger, #send-btn { padding-inline: 6px; }
+      #btn-stronger { font-size: 12px; }
+    }
   </style>
 </head>
 <body>
@@ -685,29 +754,52 @@
   </div>
   <div id="bar-wrap">
     <div id="thinking-ind"><span id="thinking-lbl"></span><span id="thinking-dots-txt"></span></div>
+    <div id="send-status" role="status"></div>
     <div id="bar">
       <button class="btn btn-icon" id="btn-sessions" onclick="togglePanel('sessions-panel','btn-sessions')" title="Sessions">☰</button>
       <button class="btn btn-icon" id="btn-attach" onclick="document.getElementById('file-input').click()" title="Attach file">+</button>
       <input type="file" id="file-input" style="display:none" multiple
              accept="image/*,.pdf,.txt,.md,.py,.js,.ts,.jsx,.tsx,.json,.csv,.html,.css,.yaml,.yml,.toml,.sh,.c,.cpp,.h,.java,.rs,.go">
+      <button class="btn btn-icon" id="btn-workspace-file" type="button" aria-haspopup="dialog"
+              aria-label="Attach workspace file" title="Attach workspace file"
+              onclick="document.getElementById('workspace-file-dialog').showModal()">📁</button>
       <div id="input" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="Message…"></div>
       <button class="btn btn-icon" id="btn-loop" onclick="_toggleLoop()" title="Loop mode">↻</button>
+      <button class="btn btn-icon" id="btn-stronger" type="button" disabled
+              onclick="send({ stronger: true })" aria-label="Send with stronger model"
+              title="Send this message with the stronger model first">Stronger model</button>
       <button class="btn btn-send" id="send-btn" onclick="sendOrStop()">Send</button>
-      <button class="btn btn-icon" id="btn-mem" onclick="togglePanel('mem-panel','btn-mem')" title="Memories">◉</button>
+      <button class="btn btn-icon" id="btn-mem" onclick="togglePanel('mem-panel','btn-mem')"
+              title="Memories" aria-label="Memories" aria-controls="mem-panel" aria-expanded="false">◉</button>
     </div>
     <span class="token-counter" id="token-text">—</span>
   </div>
 </div>
 
+<dialog id="workspace-file-dialog" aria-labelledby="workspace-file-title">
+  <form method="dialog">
+    <h2 id="workspace-file-title">Attach workspace file</h2>
+    <label for="workspace-file-path">Text file path relative to the workspace root</label>
+    <input id="workspace-file-path" type="text" placeholder="src/main.py"
+           required pattern=".*\S.*" autofocus autocomplete="off" spellcheck="false">
+    <div class="workspace-file-actions">
+      <button class="btn" type="button" onclick="this.closest('dialog').close()">Cancel</button>
+      <button class="btn btn-send" type="submit">Attach</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Memories panel -->
-<div id="mem-panel" class="side-panel">
+<div id="mem-panel" class="side-panel" role="region" aria-labelledby="mem-title" inert>
   <div class="panel-header">
-    <span class="panel-header-title">Memories</span>
+    <span id="mem-title" class="panel-header-title">Memories</span>
     <div style="display:flex;gap:6px;align-items:center">
-      <button class="btn btn-sm" onclick="loadMemories()">↺ Refresh</button>
-      <button class="btn btn-sm" onclick="closePanels()">✕</button>
+      <button id="mem-refresh" class="btn btn-sm" onclick="loadMemories(true)">↺ Refresh</button>
+      <button class="btn btn-sm" onclick="closePanels()" aria-label="Close memories">✕</button>
     </div>
   </div>
+  <p class="mem-help">Pin a memory to include it in every chat.</p>
+  <div id="mem-error" class="mem-error" role="alert"></div>
   <div id="mem-list" class="panel-body"></div>
 </div>
 
@@ -911,6 +1003,8 @@
   const messagesEl = document.getElementById('messages');
   const input   = document.getElementById('input');
   const sendBtn = document.getElementById('send-btn');
+  const strongerBtn = document.getElementById('btn-stronger');
+  const sendStatus = document.getElementById('send-status');
   const tokenText = document.getElementById('token-text');
   let stickToBottom = true;
   let mathRenderTimer = null;
@@ -949,10 +1043,15 @@
   }
 
   function closePanels() {
+    const memPanel = document.getElementById('mem-panel');
+    const memButton = document.getElementById('btn-mem');
+    if (memPanel.contains(document.activeElement)) memButton.focus();
+    memPanel.inert = true;
+    memPanel.classList.remove('open');
+    memButton.setAttribute('aria-expanded', 'false');
+    memButton.classList.remove('active');
     document.getElementById('sessions-panel').classList.remove('open');
-    document.getElementById('mem-panel').classList.remove('open');
     document.getElementById('btn-sessions').classList.remove('active');
-    document.getElementById('btn-mem').classList.remove('active');
     document.getElementById('panel-backdrop').classList.remove('open');
   }
 
@@ -965,7 +1064,12 @@
     if (btnId) document.getElementById(btnId).classList.add('active');
     document.getElementById('panel-backdrop').classList.add('open');
     if (id === 'sessions-panel') loadSessions();
-    if (id === 'mem-panel')      loadMemories();
+    if (id === 'mem-panel') {
+      panel.inert = false;
+      document.getElementById('btn-mem').setAttribute('aria-expanded', 'true');
+      document.getElementById('mem-refresh').focus();
+      loadMemories(true);
+    }
   }
 
   function isNearBottom(el) {
@@ -992,10 +1096,11 @@
   });
 
   /** Run after history DOM + KaTeX so heights match rendered math (Bugbot: defer scroll past setTimeout math). */
-  function scrollToLastAssistantAfterLayout() {
+  function scrollToLastAssistantAfterLayout(isCurrentLoad) {
     return new Promise(resolve => {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
+          if (!isCurrentLoad()) { resolve(); return; }
           const assistants = feed.querySelectorAll('.row.agent');
           if (!assistants.length) {
             scrollFeed(true);
@@ -1024,8 +1129,7 @@
       for (const att of displayAttachments) {
         const chip = document.createElement('span');
         chip.className = 'msg-file-chip';
-        const name = att.filename || 'file';
-        chip.textContent = name.length > 24 ? name.slice(0, 21) + '…' : name;
+        labelFileChip(chip, att.filename || 'file', att.type);
         filesDiv.appendChild(chip);
       }
       bub.appendChild(filesDiv);
@@ -1041,17 +1145,11 @@
   }
 
   /** Create an agent bubble and return its md-content div for streaming into. */
-  function createAgentBubble(fallbackProvider, shouldScroll = true) {
+  function createAgentBubble(shouldScroll = true) {
     const row = document.createElement('div');
     row.className = 'row agent';
     const bub = document.createElement('div');
     bub.className = 'bubble';
-    if (fallbackProvider) {
-      const tag = document.createElement('div');
-      tag.className = 'fallback-tag';
-      tag.textContent = `via ${fallbackProvider}`;
-      bub.appendChild(tag);
-    }
     const md = document.createElement('div');
     md.className = 'md-content';
     bub.appendChild(md);
@@ -1063,14 +1161,14 @@
 
   /** Render a complete agent message. `syncMath`: history load renders KaTeX before scroll anchor runs. */
   function addAgentMsg(text, shouldScroll = true, syncMath = false) {
-    const md = createAgentBubble(null, shouldScroll);
+    const md = createAgentBubble(shouldScroll);
     md.innerHTML = renderMarkdown(text);
     if (syncMath) renderMath(md);
     else setTimeout(() => renderMath(md), 0);
   }
 
   /** Add a collapsible tool step row. */
-  function addStep(type, name, payload, shouldScroll = true) {
+  function addStep(type, name, payload, shouldScroll = true, afterRow = null) {
     const row = document.createElement('div');
     row.className = `row step ${type}`;
 
@@ -1122,7 +1220,8 @@
     bub.addEventListener('click', () => bub.classList.toggle('expanded'));
 
     row.appendChild(bub);
-    feed.appendChild(row);
+    if (afterRow?.parentElement === feed) afterRow.after(row);
+    else feed.appendChild(row);
     if (shouldScroll) scrollFeed();
     return row;
   }
@@ -1135,10 +1234,15 @@
 
   // ── History ───────────────────────────────────────────────
 
-  async function updateTokenCount() {
+  let historyLoadId = 0;
+  const REVIEW_LABEL = 'Recheck with stronger model';
+
+  async function updateTokenCount(isCurrentLoad = () => true) {
+    const tokenSid = sid;
     try {
-      const res = await fetch(`/tokens/${sid}`);
+      const res = await fetch(`/tokens/${tokenSid}`);
       const data = await res.json();
+      if (sid !== tokenSid || !isCurrentLoad()) return;
       const tokens = data.tokens || 0;
       const pct = Math.min(100, (tokens / 256000) * 100);
       tokenText.textContent = tokens.toLocaleString() + ' (' + pct.toFixed(1) + '%)';
@@ -1147,12 +1251,43 @@
     }
   }
 
-  async function loadHistory() {
-    messagesEl.style.visibility = 'hidden';
+  function addSavedTurnAction(historySid, kind, turnId) {
+    const row = document.createElement('div');
+    row.className = 'saved-turn-action';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm';
+    button.textContent = kind === 'review' ? REVIEW_LABEL : 'Finish from tool results';
+    button.addEventListener('click', () => {
+      if (sid !== historySid || row.parentElement !== feed || row.hidden || isStreaming) return;
+      _stopLoop();
+      _stopRejoinPoll();
+      void streamChat(historySid, { savedTurnAction: { row, kind, turnId } });
+    });
+    row.appendChild(button);
+    feed.appendChild(row);
+  }
+
+  async function loadHistory({ inBackground = false, snapshot } = {}) {
+    const historySid = sid;
+    const loadId = ++historyLoadId;
+    const streamId = streamStartId;
+    const ownsLoad = () => loadId === historyLoadId && historySid === sid;
+    const isCurrentLoad = () => ownsLoad() && streamId === streamStartId;
+    if (!inBackground) {
+      messagesEl.style.visibility = 'hidden';
+      sendBtn.disabled = !isStreaming;
+      strongerBtn.disabled = true;
+    }
     try {
+      let data = snapshot;
+      if (!data) {
+        const res = await fetch(`/sessions/${historySid}/history`);
+        if (!res.ok) throw new Error(`History request failed (${res.status})`);
+        data = await res.json();
+      }
+      if (!isCurrentLoad()) return;
       feed.innerHTML = '';
-      const res  = await fetch(`/sessions/${sid}/history`);
-      const data = await res.json();
       for (const msg of data.messages) {
         if (msg.role === 'user') {
           addUserMsg(msg.content, msg.attachments || [], false);
@@ -1169,19 +1304,24 @@
       }
       if (!data.messages.length) {
         feed.innerHTML = '<div class="empty-hint">New session — say something.</div>';
-      } else {
-        // Show thinking indicator if last message is user AND server is actively producing.
-        const lastMsg = data.messages[data.messages.length - 1];
-        if (lastMsg.role === 'user' && data.active) {
-          _showThinking('waiting for full response');
-          _startRejoinPoll();
-        }
       }
-      await scrollToLastAssistantAfterLayout();
-      highlightSession();
+      if (data.active) {
+        _showThinking('waiting for full response');
+        _startRejoinPoll();
+      } else if (Number.isFinite(data.recoverable_turn_id)) {
+        addSavedTurnAction(historySid, 'recover', data.recoverable_turn_id);
+      } else if (Number.isInteger(data.reviewable_turn_id)) {
+        addSavedTurnAction(historySid, 'review', data.reviewable_turn_id);
+      }
+      await scrollToLastAssistantAfterLayout(isCurrentLoad);
+      if (isCurrentLoad()) highlightSession();
     } finally {
-      messagesEl.style.visibility = '';
-      await updateTokenCount();
+      if (ownsLoad()) {
+        messagesEl.style.visibility = '';
+        sendBtn.disabled = false;
+        strongerBtn.disabled = isStreaming;
+        if (isCurrentLoad()) await updateTokenCount(isCurrentLoad);
+      }
     }
   }
 
@@ -1222,16 +1362,16 @@
 
   async function switchSession(newSid) {
     _stopRejoinPoll();
-    if (currentStreamController) {
-      currentStreamController.abort();
-      currentStreamController = null;
-    }
+    currentStream?.controller.abort();
+    currentStream = null;
     isStreaming = false;
+    sendStatus.textContent = '';
     sendBtn.textContent = 'Send';
     sendBtn.classList.remove('stop-state');
     _hideThinking();
     sid = newSid;
     localStorage.setItem('sid', sid);
+    feed.innerHTML = '';
     await loadHistory();
     highlightSession();
     input.focus();
@@ -1243,11 +1383,8 @@
   }
 
   async function newSession() {
-    sid = newSid();
-    localStorage.setItem('sid', sid);
-    await loadHistory();
+    await switchSession(newSid());
     if (document.getElementById('sessions-panel').classList.contains('open')) loadSessions();
-    input.focus();
   }
 
   async function deleteSession(id, e) {
@@ -1260,32 +1397,102 @@
 
   // ── Memories ──────────────────────────────────────────────
 
-  async function loadMemories() {
+  const memoryChanges = new Set();
+  let memoryLoadVersion = 0;
+
+  function showMemoryPin(button, pinned) {
+    button.setAttribute('aria-pressed', String(pinned));
+    button.textContent = pinned ? 'Pinned' : 'Pin';
+    button.title = pinned ? 'Unpin from future chats' : 'Pin for future chats';
+  }
+
+  async function loadMemories(clearError = false) {
+    const version = ++memoryLoadVersion;
+    if (clearError) document.getElementById('mem-error').textContent = '';
+    // Let writes settle before reading a new snapshot, including on automatic refresh.
+    while (memoryChanges.size) await Promise.allSettled(memoryChanges);
+    if (version !== memoryLoadVersion) return;
+
     const list = document.getElementById('mem-list');
     list.innerHTML = '<div class="empty-hint">Loading…</div>';
-    const res  = await fetch('/memories');
-    const data = await res.json();
-    list.innerHTML = '';
-    if (!data.memories.length) {
-      list.innerHTML = '<div class="empty-hint">No memories yet.</div>';
-      return;
-    }
-    for (const m of data.memories) {
-      const el = document.createElement('div');
-      el.className = 'mem-entry';
-      el.innerHTML = `
-        <div class="mem-text">${esc(m.memory)}</div>
-        <button class="mem-del" onclick="deleteMem('${m.id}',this)">×</button>`;
-      list.appendChild(el);
+    try {
+      const res = await fetch('/memories');
+      if (!res.ok) throw new Error('Memory list request failed');
+      const { memories } = await res.json();
+      if (version !== memoryLoadVersion) return;
+      list.innerHTML = '';
+      if (!memories.length) {
+        list.innerHTML = '<div class="empty-hint">No memories yet.</div>';
+        return;
+      }
+      for (const [index, memory] of memories.entries()) {
+        const entry = document.createElement('div');
+        entry.className = 'mem-entry';
+        entry.innerHTML = `
+          <div class="mem-text"></div>
+          <button type="button" class="mem-pin" aria-label="Pin memory"></button>
+          <button type="button" class="mem-del" aria-label="Delete memory">×</button>`;
+        const [label, pin, remove] = entry.children;
+        label.textContent = memory.memory;
+        label.id = `mem-text-${index}`;
+        pin.setAttribute('aria-describedby', label.id);
+        remove.setAttribute('aria-describedby', label.id);
+        showMemoryPin(pin, memory.metadata?.ambient_pinned === true);
+        pin.onclick = () => changeMemory(memory.id, pin, remove, pin.getAttribute('aria-pressed') !== 'true');
+        remove.onclick = () => changeMemory(memory.id, pin, remove);
+        list.appendChild(entry);
+      }
+    } catch {
+      if (version !== memoryLoadVersion) return;
+      list.innerHTML = '';
+      document.getElementById('mem-error').textContent = 'Couldn’t load memories. Select Refresh to try again.';
     }
   }
 
-  async function deleteMem(id, btn) {
-    btn.disabled = true;
-    await fetch(`/memories/${id}`, { method: 'DELETE' });
-    btn.closest('.mem-entry').remove();
-    if (!document.getElementById('mem-list').querySelector('.mem-entry'))
-      document.getElementById('mem-list').innerHTML = '<div class="empty-hint">No memories yet.</div>';
+  async function changeMemory(id, pin, remove, pinned) {
+    if (pin.getAttribute('aria-disabled') === 'true') return;
+    const deleting = pinned === undefined;
+    const error = document.getElementById('mem-error');
+    const retry = deleting ? 'Couldn’t delete this memory. Try again.' : 'Couldn’t update this pin. Try again.';
+    error.textContent = '';
+    pin.setAttribute('aria-disabled', 'true');
+    remove.setAttribute('aria-disabled', 'true');
+
+    const change = fetch(`/memories/${encodeURIComponent(id)}`, deleting ? { method: 'DELETE' } : {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned }),
+    }).then(async res => ({ res, data: deleting ? null : await res.json().catch(() => null) }));
+    memoryChanges.add(change);
+    try {
+      const { res, data } = await change;
+      if (!res.ok) {
+        const detail = typeof data?.detail === 'string' ? data.detail.trim() : '';
+        const limit = pinned === true && res.status === 409;
+        error.textContent = limit
+          ? `${detail || 'Pin limit reached.'} Unpin another memory and try again.`
+          : detail || retry;
+      } else if (deleting) {
+        const list = document.getElementById('mem-list');
+        const entry = remove.closest('.mem-entry');
+        if (entry.contains(document.activeElement)) {
+          const neighbor = entry.nextElementSibling || entry.previousElementSibling;
+          (neighbor?.querySelector('.mem-del') || document.getElementById('mem-refresh')).focus();
+        }
+        entry.remove();
+        if (!list.querySelector('.mem-entry')) list.innerHTML = '<div class="empty-hint">No memories yet.</div>';
+      } else if (typeof data?.pinned === 'boolean') {
+        showMemoryPin(pin, data.pinned);
+      } else {
+        error.textContent = retry;
+      }
+    } catch {
+      error.textContent = retry;
+    } finally {
+      pin.removeAttribute('aria-disabled');
+      remove.removeAttribute('aria-disabled');
+      memoryChanges.delete(change);
+    }
   }
 
   // ── Thinking indicator ────────────────────────────────────
@@ -1297,7 +1504,7 @@
   let _dotIdx = 0, _dotTimer = null;
   // Throttle thinking_chars DOM updates to ≤10/s so rapid events don't starve
   // the renderer. performance.now() timestamp of last DOM write (issue #46 bug 1).
-  let _thinkLastUpdate = 0;
+  let _thinkLastUpdate = -Infinity;
 
   function _showThinking(label) {
     thinkLbl.textContent = label || '';
@@ -1322,11 +1529,14 @@
 
   // ── Send (streaming) ──────────────────────────────────────
 
-  let currentStreamController = null;
+  let currentStream = null;
+  let streamStartId = 0;
   let isStreaming = false;
   let _rejoinPollTimer = null;
   let _loopMode = false;
   let _loopNeedsInput = false;
+  let _loopTimer = null;
+  const STOP_ACK_TIMEOUT_MS = 2000;
   const _LOOP_STOP_STRING = '[NEEDS_INPUT]';
   const loopBtn = document.getElementById('btn-loop');
 
@@ -1338,6 +1548,8 @@
 
   function _stopLoop() {
     _loopMode = false;
+    clearTimeout(_loopTimer);
+    _loopTimer = null;
     loopBtn.classList.remove('loop-active');
   }
 
@@ -1353,42 +1565,62 @@
   function _startRejoinPoll() {
     _stopRejoinPoll();
     const pollSid = sid;
-    _rejoinPollTimer = setInterval(async () => {
-      if (sid !== pollSid) { _stopRejoinPoll(); return; }
+    let inFlight = false;
+    const isCurrentPoll = () => _rejoinPollTimer === timer && sid === pollSid && !isStreaming;
+    const timer = _rejoinPollTimer = setInterval(async () => {
+      if (inFlight || !isCurrentPoll()) return;
+      inFlight = true;
       try {
         const r = await fetch(`/sessions/${pollSid}/history`);
-        if (!r.ok) return;
+        if (!isCurrentPoll() || !r.ok) return;
         const data = await r.json();
-        if (!data.active) {
-          _stopRejoinPoll();
-          _hideThinking();
-          await loadHistory();
-        }
-      } catch { /* ignore network errors during poll */ }
+        if (!isCurrentPoll() || data.active) return;
+        _stopRejoinPoll();
+        _hideThinking();
+        await loadHistory({ snapshot: data });
+      } catch {
+        // Try again on the next poll.
+      } finally {
+        inFlight = false;
+      }
     }, 2000);
   }
 
   function sendOrStop() {
     if (isStreaming) {
-      _stopLoop();
-      cancelStream();
+      void cancelStream();
       return;
     }
     send();
   }
 
   async function cancelStream() {
-    if (!currentStreamController) return;
+    _stopLoop();
+    const stream = currentStream;
+    if (!stream || stream.cancelRequest) return;
+    if (stream.receivedTerminalEvent) {
+      stream.controller.abort();
+      return;
+    }
+    stream.cancelRequest = new AbortController();
+    sendBtn.textContent = 'Stopping…';
+    sendBtn.disabled = true;
+    // Bound the entire wait, including the cancel request itself.
+    stream.stopTimer = setTimeout(() => stream.controller.abort(), STOP_ACK_TIMEOUT_MS);
     try {
-      await fetch('/chat/stream/cancel', {
+      const response = await fetch('/chat/stream/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sid }),
+        body: JSON.stringify({ session_id: stream.sid }),
+        signal: stream.cancelRequest.signal,
       });
+      const body = response.ok ? await response.json() : null;
+      // A false response can race with a done or error event already in flight.
+      if (typeof body?.cancelled === 'boolean') return;
     } catch {
-      // Best effort cancel; abort client stream regardless.
+      // Fall back to closing the local stream if the request fails.
     }
-    currentStreamController.abort();
+    if (currentStream === stream && !stream.receivedTerminalEvent) stream.controller.abort();
   }
 
   async function _sendText(text) {
@@ -1397,10 +1629,11 @@
     send();
   }
 
-  async function send() {
+  async function send({ stronger = false } = {}) {
+    if (isStreaming || sendBtn.disabled) return;
     const streamSid = sid;
     const { text, attachments } = getInputContent();
-    if ((!text && !attachments.length) || isStreaming) return;
+    if (!text && !attachments.length) return;
 
     // Handle /loop command.
     if (text.trim().toLowerCase().startsWith('/loop')) {
@@ -1409,28 +1642,45 @@
       _startLoop();
       if (rest) { input.textContent = rest; }
       else { input.textContent = 'continue'; }
-      send();
+      send({ stronger });
       return;
     }
 
-    clearInput();
+    return streamChat(streamSid, { text, attachments, submittedDraft: input.innerHTML, stronger });
+  }
+
+  async function streamChat(streamSid, { text, attachments, submittedDraft, stronger, savedTurnAction }) {
+    const streamId = ++streamStartId;
+    const fromSavedTurn = savedTurnAction != null;
+    const reviewing = savedTurnAction?.kind === 'review';
+    const action = savedTurnAction?.row || feed.querySelector('.saved-turn-action');
+    const actionName = reviewing ? 'Recheck' : 'Recovery';
+    const actionError = reviewing ? 'Could not recheck the latest reply' : 'Could not finish from saved tool results';
+    if (action) action.hidden = true;
+    sendStatus.textContent = '';
     _loopNeedsInput = false;
     isStreaming = true;
     sendBtn.textContent = 'Stop';
     sendBtn.classList.add('stop-state');
+    strongerBtn.disabled = true;
     _showThinking('');
 
-    const hint = feed.querySelector('.empty-hint');
-    if (hint) hint.remove();
-
-    addUserMsg(text, attachments.map(a => ({ type: a.type, filename: a.filename })));
-    stickToBottom = true;
+    const streamController = new AbortController();
+    const stream = currentStream = {
+      controller: streamController,
+      sid: streamSid,
+      cancelRequest: null,
+      stopTimer: null,
+      receivedTerminalEvent: false,
+    };
+    _thinkLastUpdate = -Infinity;
+    const ownsStream = () => currentStream === stream && sid === streamSid;
 
     let agentMd       = null;   // md-content div for the current text segment
     let textBuffer    = '';     // full response text (all segments)
     let bubbleBuffer  = '';     // text for the current bubble only
     let remembered    = false;
-    let providerUsed  = null;
+    const toolCallRows = new Map();
 
     // Char-by-char animation state
     let _charQueue   = '';
@@ -1443,37 +1693,41 @@
       if (_charQueue) { bubbleBuffer += _charQueue; _charQueue = ''; }
     }
 
+    function _paintPartialReply() {
+      if (!agentMd) return;
+      const savedTop = stickToBottom ? null : messagesEl.scrollTop;
+      agentMd.innerHTML = renderStreamingMarkdown(bubbleBuffer);
+      if (_hasMath(bubbleBuffer)) renderMath(agentMd);
+      if (stickToBottom) scrollFeed(true);
+      else messagesEl.scrollTop = savedTop;
+    }
+
     function _drainCharQueue() {
       if (!_charQueue) { _charDrainId = null; return; }
       const take = Math.max(1, Math.ceil(_charQueue.length / 8));
       bubbleBuffer += _charQueue.slice(0, take);
       _charQueue    = _charQueue.slice(take);
-      if (agentMd) {
-        const savedTop = stickToBottom ? null : messagesEl.scrollTop;
-        agentMd.innerHTML = renderStreamingMarkdown(bubbleBuffer);
-        if (_hasMath(bubbleBuffer))
-          renderMath(agentMd);
-        if (stickToBottom) scrollFeed(true);
-        else messagesEl.scrollTop = savedTop;
-      }
+      _paintPartialReply();
       _charDrainId = requestAnimationFrame(_drainCharQueue);
     }
 
-    let streamHadError = false;
+    let refreshHistory = false;
+    let disconnected = false;
+    let savedTurnSucceeded = false;
+    let savedTurnStatus = '';
+    let reviewableTurnId = null;
     try {
-      // Yield so the browser can paint the user bubble before we open the
-      // network stream (otherwise some engines batch layout until after fetch
-      // work starts, which feels like the message appears with the first SSE).
-      await new Promise(requestAnimationFrame);
-      const streamController = new AbortController();
-      currentStreamController = streamController;
-      const res = await fetch('/chat/stream', {
+      const res = await fetch(fromSavedTurn ? `/chat/stream/${savedTurnAction.kind}` : '/chat/stream', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: streamController.signal,
-        body:    JSON.stringify({
+        body:    JSON.stringify(fromSavedTurn ? {
+          session_id: streamSid,
+          [reviewing ? 'turn_id' : 'failed_turn_id']: savedTurnAction.turnId,
+        } : {
           message:     text,
-          session_id:  sid,
+          session_id:  streamSid,
+          ...(stronger ? { stronger: true } : {}),
           attachments: attachments.map(a => ({
             type:     a.type,
             filename: a.filename,
@@ -1482,29 +1736,70 @@
         }),
       });
 
-      if (!res.ok) {
+      if (!ownsStream()) return;
+      if (fromSavedTurn && !res.ok) {
         const err = await res.json().catch(() => ({}));
-        addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
+        refreshHistory = [404, 409, 410].includes(res.status);
+        const unavailable = reviewing ? 'This reply is no longer available to recheck.' :
+          'This chat changed. Check the latest messages for saved tool results.';
+        savedTurnStatus = typeof err?.detail === 'string' && err.detail.trim() ? err.detail :
+          (reviewing ? refreshHistory : res.status === 409) ? unavailable : `${actionError} (${res.status}).`;
         return;
       }
+      if (res.status === 409) {
+        _stopLoop();
+        sendStatus.textContent = 'A reply is already running in this session. Wait for it to finish, then send your draft again.';
+        return;
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (!ownsStream()) return;
+        if (res.status === 422) {
+          _stopLoop();
+          const detail = err?.detail;
+          const message = Array.isArray(detail)
+            ? detail.map(issue => issue?.msg).filter(Boolean).join('\n')
+            : detail;
+          sendStatus.textContent = typeof message === 'string' && message.trim()
+            ? message : 'The server rejected this draft. Check the message and attachments.';
+        } else {
+          addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
+        }
+        return;
+      }
+
+      if (fromSavedTurn) {
+        addUserMsg(reviewing ? REVIEW_LABEL : 'Finish from saved tool results');
+      } else {
+        if (input.innerHTML === submittedDraft) clearInput();
+        action?.remove();
+        feed.querySelector('.empty-hint')?.remove();
+        addUserMsg(text, attachments.map(a => ({ type: a.type, filename: a.filename })));
+      }
+      stickToBottom = true;
 
       const reader  = res.body.getReader();
       const decoder = new TextDecoder();
       let sseBuf    = '';
 
-      let _sessionChanged = false;
       while (true) {
-        const { done, value } = await reader.read();
-        if (done || _sessionChanged) break;
+        const { done, value } = await reader.read().catch(error => {
+          if (!stream.receivedTerminalEvent && (fromSavedTurn || error?.name === 'AbortError')) throw error;
+          return { done: true };
+        });
+        if (!ownsStream()) break;
+        if (done) {
+          disconnected = !fromSavedTurn && !stream.receivedTerminalEvent;
+          break;
+        }
 
         sseBuf += decoder.decode(value, { stream: true });
         const lines = sseBuf.split('\n');
         sseBuf = lines.pop();   // keep incomplete line
 
         for (const line of lines) {
-          if (sid !== streamSid) break;
+          if (!ownsStream()) break;
           if (!line.startsWith('data: ')) continue;
-          if (sid !== streamSid) { _sessionChanged = true; break; }
           let event;
           try { event = JSON.parse(line.slice(6)); }
           catch { continue; }
@@ -1517,14 +1812,19 @@
             }
 
           } else if (event.type === 'thinking_done') {
-            _thinkLastUpdate = 0;  // reset throttle for next block; label stays until text_chunk
+            _thinkLastUpdate = -Infinity;
+            _showThinking('preparing answer');
 
           } else if (event.type === 'status') {
-            const waitSeconds = Math.max(1, Math.round((event.elapsed_ms || 0) / 1000));
+            const waitSeconds = Math.floor((event.elapsed_ms || 0) / 1000);
+            const elapsed = waitSeconds > 0 ? ` · ${waitSeconds}s` : '';
             _showThinking(
               event.stage === 'started' ? 'starting' :
               event.stage === 'fallback' ? 'switching provider' :
-              event.stage === 'waiting' ? `waiting · ${waitSeconds}s` : 'working'
+              event.stage === 'quota_wait' ? 'waiting to retry the model' :
+              event.stage === 'reasoning' ? `thinking${elapsed}` :
+              event.stage === 'answering' ? `preparing answer${elapsed}` :
+              event.stage === 'waiting' ? `waiting${elapsed}` : 'working'
             );
 
           } else if (event.type === 'memory_prefetch_started') {
@@ -1546,50 +1846,50 @@
               agentMd = null;
               bubbleBuffer = '';
             }
-            addStep('tool-call', event.name, event.args);
+            const callRow = addStep('tool-call', event.name, event.args);
+            if (event.tool_call_id) toolCallRows.set(event.tool_call_id, callRow);
             if (event.name === 'remember') remembered = true;
             _showThinking('');
 
           } else if (event.type === 'tool_result') {
             console.debug('[agent] tool_result:', event.name,
               String(event.result ?? '').slice(0, 120));
-            addStep('tool-result', event.name, event.result);
+            const callRow = toolCallRows.get(event.tool_call_id);
+            toolCallRows.delete(event.tool_call_id);
+            addStep('tool-result', event.name, event.result, true, callRow);
             _showThinking('');
 
           } else if (event.type === 'text_chunk') {
             _hideThinking();
-            if (!agentMd) agentMd = createAgentBubble(null);
+            if (!agentMd) agentMd = createAgentBubble();
             textBuffer  += event.text;
             _charQueue  += event.text;
             if (_charDrainId === null) _charDrainId = requestAnimationFrame(_drainCharQueue);
-            if (_loopMode && textBuffer.includes(_LOOP_STOP_STRING)) {
+            if (!fromSavedTurn && _loopMode && textBuffer.includes(_LOOP_STOP_STRING)) {
               _loopNeedsInput = true;
             }
 
           } else if (event.type === 'done') {
-            providerUsed = event.provider;
+            stream.receivedTerminalEvent = true;
+            if (fromSavedTurn) savedTurnSucceeded = true;
             _flushQueue();
-            console.debug('[agent] done, provider:', providerUsed,
+            console.debug('[agent] done, provider:', event.provider,
               'response chars:', textBuffer.length);
-            if (event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
+            if (!fromSavedTurn && event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
               // nuke_chat resets history server-side; refresh UI from canonical display history
               await loadHistory();
+              if (!ownsStream()) break;
               if (document.getElementById('sessions-panel').classList.contains('open')) loadSessions();
               _hideThinking();
               continue;
+            }
+            if (!fromSavedTurn && Number.isInteger(event.reviewable_turn_id)) {
+              reviewableTurnId = event.reviewable_turn_id;
             }
             if (agentMd) {
               agentMd.innerHTML = renderMarkdown(bubbleBuffer);
               renderMath(agentMd);
               if (stickToBottom) requestAnimationFrame(() => scrollFeed(true));
-
-              const primary = 'gemini-gemma4-31b';
-              if (providerUsed && providerUsed !== primary) {
-                const tag = document.createElement('div');
-                tag.className = 'fallback-tag';
-                tag.textContent = `via ${providerUsed}`;
-                agentMd.parentElement.insertBefore(tag, agentMd);
-              }
             }
             if (remembered && document.getElementById('mem-panel').classList.contains('open'))
               loadMemories();
@@ -1597,37 +1897,106 @@
               loadSessions();
 
           } else if (event.type === 'cancelled') {
+            stream.receivedTerminalEvent = true;
+            _stopLoop();
             _flushQueue();
-            if (agentMd) {
+            if (fromSavedTurn) {
+              savedTurnStatus = `${actionName} stopped.`;
+            } else {
+              _paintPartialReply();
               const note = document.createElement('div');
-              note.className = 'fallback-tag';
-              note.textContent = 'generation stopped';
-              agentMd.parentElement.insertBefore(note, agentMd);
+              note.className = 'generation-note';
+              note.textContent = event.retained === true ? 'generation stopped · work saved' : 'generation stopped';
+              feed.appendChild(note);
+              scrollFeed();
             }
+            void reader.cancel().catch(() => {});
+            return;
           } else if (event.type === 'error') {
+            stream.receivedTerminalEvent = true;
             console.error('[agent] error:', event.detail);
-            streamHadError = true;
+            if (fromSavedTurn) {
+              savedTurnStatus = event.detail || `${actionError}.`;
+            } else {
+              refreshHistory = true;
+            }
           }
         }
+        if (stream.cancelRequest && stream.receivedTerminalEvent) {
+          void reader.cancel().catch(() => {});
+          break;
+        }
+      }
+      if (fromSavedTurn && !savedTurnSucceeded && !savedTurnStatus) {
+        savedTurnStatus = `The ${actionName.toLowerCase()} stream ended before an answer was ready.`;
+        refreshHistory = true;
       }
 
     } catch (e) {
-      if (!(e && e.name === 'AbortError')) {
+      if (fromSavedTurn) {
+        if (!savedTurnSucceeded && !savedTurnStatus) {
+          const cancelled = e?.name === 'AbortError';
+          savedTurnStatus = cancelled ? `${actionName} stopped.` : `${actionError}. ${e}`;
+          refreshHistory = !cancelled;
+        }
+      } else if (ownsStream() && !stream.cancelRequest && e?.name !== 'AbortError') {
         addAgentMsg('**Error:** ' + String(e));
       }
     } finally {
+      clearTimeout(stream.stopTimer);
+      stream.cancelRequest?.abort();
       _flushQueue();
-      currentStreamController = null;
+      if (!ownsStream()) return;
+      currentStream = null;
       isStreaming = false;
       sendBtn.textContent = 'Send';
       sendBtn.classList.remove('stop-state');
+      if (stream.cancelRequest) sendBtn.disabled = false;
+      strongerBtn.disabled = sendBtn.disabled;
       _hideThinking();
-      if (streamHadError && sid === streamSid)
+      if (disconnected && !stream.cancelRequest && !streamController.signal.aborted) {
+        _stopLoop();
+        _paintPartialReply();
+        sendBtn.disabled = true;
+        strongerBtn.disabled = true;
+        _showThinking('reconnecting to reply');
+        _startRejoinPoll();
+        return;
+      }
+      if (stream.cancelRequest && !stream.receivedTerminalEvent) {
+        refreshHistory = false;
+        if (fromSavedTurn) {
+          savedTurnStatus = `Could not confirm that ${actionName.toLowerCase()} stopped.`;
+        } else {
+          _paintPartialReply();
+          sendStatus.textContent = 'Could not confirm that generation stopped.';
+        }
+      }
+      if (fromSavedTurn) {
+        if (savedTurnSucceeded && !savedTurnStatus) {
+          action.remove();
+        } else {
+          // Rows after the action belong to this attempt.
+          while (action.nextElementSibling) action.nextElementSibling.remove();
+          sendStatus.textContent = savedTurnStatus;
+        }
+        if (refreshHistory) {
+          await loadHistory({ inBackground: true })
+            .catch(e => console.error(`${actionName} history refresh failed:`, e));
+        }
+      } else if (refreshHistory) {
         await loadHistory();
+      } else if (reviewableTurnId !== null) {
+        addSavedTurnAction(streamSid, 'review', reviewableTurnId);
+      } else if (stream.receivedTerminalEvent) {
+        action?.remove();
+      }
+      if (sid !== streamSid || streamId !== streamStartId) return;
+      if (action?.parentElement === feed) action.hidden = false;
       input.focus();
       updateTokenCount();
 
-      if (_loopMode) {
+      if (!fromSavedTurn && _loopMode) {
         if (_loopNeedsInput) {
           _stopLoop();
           const banner = document.createElement('div');
@@ -1635,8 +2004,11 @@
           banner.textContent = 'Loop paused — model needs your input';
           feed.appendChild(banner);
           messagesEl.scrollTop = messagesEl.scrollHeight;
-        } else if (sid === streamSid) {
-          setTimeout(() => _sendText('continue'), 800);
+        } else {
+          _loopTimer = setTimeout(() => {
+            _loopTimer = null;
+            if (sid === streamSid && _loopMode && !isStreaming) _sendText('continue');
+          }, 800);
         }
       }
     }
@@ -1687,27 +2059,38 @@
     return { text: textParts.join('').trim(), attachments };
   }
 
+  function labelFileChip(chip, filename, type) {
+    chip.textContent = filename.length > 24 ? filename.slice(0, 21) + '…' : filename;
+    if (type === 'workspace') {
+      chip.title = filename;
+      chip.setAttribute('role', 'img');
+      chip.setAttribute('aria-label', 'Workspace file: ' + filename);
+    }
+  }
+
   /** Insert a chip span at the current cursor position (or append). */
   function insertChip(fileId, filename) {
     const chip = document.createElement('span');
     chip.className       = 'file-chip';
     chip.contentEditable = 'false';
     chip.dataset.fileId  = fileId;
-    chip.textContent     = filename.length > 24 ? filename.slice(0, 21) + '…' : filename;
+    labelFileChip(chip, filename, attachedFiles.get(fileId)?.type);
 
     const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0 && input.contains(sel.anchorNode)) {
-      const range = sel.getRangeAt(0);
+    const range = sel?.rangeCount ? sel.getRangeAt(0) : document.createRange();
+    if (input.contains(range.commonAncestorContainer)) {
       range.deleteContents();
       range.insertNode(chip);
-      range.setStartAfter(chip);
-      range.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(range);
     } else {
       input.appendChild(chip);
     }
     input.focus();
+    if (sel) {
+      range.setStartAfter(chip);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
   }
 
   /** Collapse a large paste into a compact inline chip; store full text for serialization. */
@@ -1807,6 +2190,18 @@
     [...e.target.files].forEach(handleFileAttach);
     e.target.value = '';
   }
+
+  const workspaceFileDialog = document.getElementById('workspace-file-dialog');
+  const workspaceFileForm = workspaceFileDialog.querySelector('form');
+  workspaceFileDialog.addEventListener('close', () => workspaceFileForm.reset());
+  workspaceFileForm.addEventListener('submit', e => {
+    e.preventDefault();
+    const path = document.getElementById('workspace-file-path').value;
+    const fileId = Math.random().toString(36).slice(2);
+    attachedFiles.set(fileId, { type: 'workspace', filename: path, content: '' });
+    workspaceFileDialog.close();
+    insertChip(fileId, path);
+  });
 
   // ── Drag-and-drop ─────────────────────────────────────────
 
@@ -1945,7 +2340,7 @@
   }
 
   document.addEventListener('keydown', e => {
-    if (e.defaultPrevented || !_isAltOnlyShortcutEvent(e)) return;
+    if (e.defaultPrevented || workspaceFileDialog.open || !_isAltOnlyShortcutEvent(e)) return;
     _kbRepeat = e.repeat;
     const keyId = _shortcutKeyId(e);
     const handled = _runAltShortcutByKeyId(keyId);
@@ -1955,9 +2350,10 @@
     if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
   }, true);
 
-  // Tab focuses the input from anywhere on the page.
+  // Leave Tab navigation inside the workspace file dialog to the browser.
   document.addEventListener('keydown', e => {
-    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && document.activeElement !== input) {
+    if (workspaceFileDialog.open) return;
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest('#bar, #mem-panel')) {
       e.preventDefault();
       input.focus();
     }

@@ -10,6 +10,8 @@ log = logging.getLogger(__name__)
 CEREBRAS_API_KEY      = os.environ.get("CEREBRAS_API_KEY", "")
 GROQ_API_KEY          = os.environ.get("GROQ_API_KEY", "")
 GEMINI_API_KEY        = os.environ.get("GEMINI_API_KEY", "")
+CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+CLOUDFLARE_API_TOKEN  = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
 BRAVE_SEARCH_API_KEY  = os.environ.get("BRAVE_SEARCH_API_KEY", "")
 SUPADATA_API_KEY      = os.environ.get("SUPADATA_API_KEY", "")
 BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOWN_S", "300"))
@@ -18,6 +20,34 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 # editing several modules independently.
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL", "").strip()
+GROQ_REASONING_EFFORT = os.environ.get("GROQ_REASONING_EFFORT", "").strip().lower()
+if GROQ_REASONING_EFFORT not in ("", "low", "medium", "high"):
+    log.warning("Invalid GROQ_REASONING_EFFORT; using the model default")
+    GROQ_REASONING_EFFORT = ""
+CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "").strip() or "@cf/openai/gpt-oss-120b"
+KILO_FREE_MODEL = os.environ.get("KILO_FREE_MODEL", "").strip()
+KILO_FREE_BASE_URL = "https://ai-gateway.kilo.ai/api/v1"
+GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
+GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
+GEMINI_STRONGER_MODEL = os.environ.get("GEMINI_STRONGER_MODEL", "").strip()
+GEMINI_STRONGER_API_KEY = os.environ.get("GEMINI_STRONGER_API_KEY", "").strip() or GEMINI_API_KEY
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+OPENAI_STRONGER_MODEL = os.environ.get("OPENAI_STRONGER_MODEL", "").strip()
+OPENAI_STRONGER_EFFORT = os.environ.get("OPENAI_STRONGER_EFFORT", "low").strip().lower()
+if OPENAI_STRONGER_EFFORT not in {"low", "medium", "high", "xhigh", "max"}:
+    log.warning("Invalid OPENAI_STRONGER_EFFORT; using low")
+    OPENAI_STRONGER_EFFORT = "low"
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_STRONGER_MODEL = os.environ.get("OPENROUTER_STRONGER_MODEL", "").strip()
+OPENROUTER_STRONGER_UPSTREAM = os.environ.get("OPENROUTER_STRONGER_UPSTREAM", "").strip()
+OPENROUTER_STRONGER_EFFORT = os.environ.get("OPENROUTER_STRONGER_EFFORT", "").strip().lower()
+if OPENROUTER_STRONGER_EFFORT not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
+    log.warning("Invalid OPENROUTER_STRONGER_EFFORT; using the model default")
+    OPENROUTER_STRONGER_EFFORT = ""
+AGENT_LOCAL_BASE_URL = os.environ.get("AGENT_LOCAL_BASE_URL", "").strip()
+AGENT_LOCAL_MODEL = os.environ.get("AGENT_LOCAL_MODEL", "").strip()
+AGENT_LOCAL_API_KEY = os.environ.get("AGENT_LOCAL_API_KEY", "").strip()
 
 # Optional: Telegram bot long-polling transport (issue #60). Empty = disabled.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -57,6 +87,7 @@ else:
 #
 # All Gemini calls go through the OpenAI-compat endpoint via AsyncOpenAI.
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 DEBUG_LOGGING = os.environ.get("DEBUG_LOGGING", "false").lower() == "true"
 
@@ -77,6 +108,17 @@ if _provider_mode_raw not in {"responsive", "quality"}:
     _provider_mode_raw = "responsive"
 AGENT_PROVIDER_MODE = _provider_mode_raw
 
+# A stronger turn tries the dedicated route when configured, unless overridden.
+_default_stronger_provider = "gemini-gemma4-31b"
+if OPENAI_STRONGER_MODEL and OPENAI_API_KEY:
+    _default_stronger_provider = "openai-stronger"
+elif GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
+    _default_stronger_provider = "gemini-stronger"
+elif OPENROUTER_STRONGER_MODEL and OPENROUTER_API_KEY:
+    _default_stronger_provider = "openrouter-stronger"
+AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or _default_stronger_provider
+AGENT_STRONGER_FALLBACK_PROVIDER = os.environ.get("AGENT_STRONGER_FALLBACK_PROVIDER", "").strip()
+
 # In quality mode, deep/ambiguous requests retain the quality-first chain;
 # obvious quick/current/inspection requests can use a faster provider without
 # changing the fallback set.
@@ -87,10 +129,24 @@ AGENT_PROVIDER_ROUTING_ENABLED = os.environ.get("AGENT_PROVIDER_ROUTING_ENABLED"
 # Avoid rediscovering a provider-wide quota/payment failure on every turn.
 # This is a temporary circuit breaker, not a permanent provider disablement.
 PROVIDER_RATE_LIMIT_COOLDOWN_S = float(os.environ.get("PROVIDER_RATE_LIMIT_COOLDOWN_S", "60"))
+# Recover a turn with completed tool work when a provider advertises a short reset.
+PROVIDER_TOOL_RETRY_MAX_WAIT_S = float(os.environ.get("PROVIDER_TOOL_RETRY_MAX_WAIT_S", "10"))
 PROVIDER_API_ERROR_COOLDOWN_S = float(os.environ.get("PROVIDER_API_ERROR_COOLDOWN_S", "300"))
+PROVIDER_OVERLOAD_DEFER_S = float(os.environ.get("PROVIDER_OVERLOAD_DEFER_S", "10"))
 PROVIDER_STREAM_INTERRUPT_COOLDOWN_S = float(
     os.environ.get("PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", "10")
 )
+# Limit idle reads while waiting for response headers or the next stream bytes.
+PROVIDER_IDLE_READ_TIMEOUT_S = float(os.environ.get("PROVIDER_IDLE_READ_TIMEOUT_S", "20"))
+# Wall-clock bound for a streaming request to show model progress.
+PROVIDER_FIRST_OUTPUT_TIMEOUT_S = float(os.environ.get("PROVIDER_FIRST_OUTPUT_TIMEOUT_S", "12"))
+# Maximum wait after first model activity for visible text or a tool fragment.
+PROVIDER_FIRST_VISIBLE_TIMEOUT_S = float(os.environ.get("PROVIDER_FIRST_VISIBLE_TIMEOUT_S", "15"))
+PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S = float(
+    os.environ.get("PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S", "60")
+)
+# Optionally start one independent fallback during a slow first response.
+PROVIDER_STARTUP_HEDGE_DELAY_S = float(os.environ.get("PROVIDER_STARTUP_HEDGE_DELAY_S", "0"))
 # Emit honest SSE progress while a provider is still preparing its stream.
 # This is especially useful for reasoning models whose first chunk contains
 # hidden thinking and may arrive several seconds after the request begins.
@@ -120,10 +176,86 @@ PROVIDERS: list[dict] = [
     {
         "name":     "groq",
         "api_key":  GROQ_API_KEY,
-        "base_url": "https://api.groq.com/openai/v1",
+        "base_url": GROQ_BASE_URL,
         "model":    GROQ_MODEL,
     },
 ]
+if GROQ_API_KEY and GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL.strip():
+    PROVIDERS.append({
+        "name": "groq-fallback",
+        "api_key": GROQ_API_KEY,
+        "base_url": GROQ_BASE_URL,
+        "model": GROQ_FALLBACK_MODEL,
+    })
+
+if GEMINI_CHAT_MODEL:
+    PROVIDERS.insert(0, {
+        "name": "gemini-chat",
+        "api_key": GEMINI_API_KEY,
+        "base_url": GEMINI_BASE_URL,
+        "model": GEMINI_CHAT_MODEL,
+    })
+
+if GEMINI_API_KEY and GEMINI_CHAT_FALLBACK_MODEL and not any(
+    provider["base_url"] == GEMINI_BASE_URL and provider["model"] == GEMINI_CHAT_FALLBACK_MODEL
+    for provider in PROVIDERS
+):
+    PROVIDERS.append({
+        "name": "gemini-chat-fallback",
+        "api_key": GEMINI_API_KEY,
+        "base_url": GEMINI_BASE_URL,
+        "model": GEMINI_CHAT_FALLBACK_MODEL,
+    })
+
+if GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
+    PROVIDERS.append({
+        "name": "gemini-stronger",
+        "api_key": GEMINI_STRONGER_API_KEY,
+        "base_url": GEMINI_BASE_URL,
+        "model": GEMINI_STRONGER_MODEL,
+    })
+
+if OPENAI_STRONGER_MODEL and OPENAI_API_KEY:
+    PROVIDERS.append({
+        "name": "openai-stronger",
+        "api_key": OPENAI_API_KEY,
+        "base_url": "https://api.openai.com/v1",
+        "model": OPENAI_STRONGER_MODEL,
+    })
+
+if OPENROUTER_STRONGER_MODEL and OPENROUTER_API_KEY:
+    PROVIDERS.append({
+        "name": "openrouter-stronger",
+        "api_key": OPENROUTER_API_KEY,
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": OPENROUTER_STRONGER_MODEL,
+    })
+
+if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
+    PROVIDERS.append({
+        "name": "cloudflare",
+        "api_key": CLOUDFLARE_API_TOKEN,
+        "base_url": f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+        "model": CLOUDFLARE_MODEL,
+    })
+
+if KILO_FREE_MODEL == "kilo-auto/free" or KILO_FREE_MODEL.endswith(":free"):
+    PROVIDERS.append({
+        "name": "kilo-free",
+        "api_key": "unused",
+        "base_url": KILO_FREE_BASE_URL,
+        "model": KILO_FREE_MODEL,
+    })
+elif KILO_FREE_MODEL:
+    log.warning("Skipping Kilo Gateway. KILO_FREE_MODEL must be kilo-auto/free or end in :free.")
+
+if AGENT_LOCAL_BASE_URL and AGENT_LOCAL_MODEL:
+    PROVIDERS.append({
+        "name": "local",
+        "api_key": AGENT_LOCAL_API_KEY or "local",
+        "base_url": AGENT_LOCAL_BASE_URL,
+        "model": AGENT_LOCAL_MODEL,
+    })
 
 DATA_DIR           = Path(__file__).parent / "data"
 SYSTEM_PROMPT_PATH = DATA_DIR / "system_prompt.md"

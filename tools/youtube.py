@@ -16,7 +16,7 @@ from supadata.errors import SupadataError
 from supadata.types import BatchJob
 
 import config
-from summarizer import summarize_gemma
+from summarizer import extract_with_gemma
 
 log = logging.getLogger(__name__)
 
@@ -102,9 +102,9 @@ def youtube_transcript(
         try:
             log.info("youtube-transcript-summarize  %.80s", prompt)
             # Include metadata in the summarization prompt for better grounding
-            return summarize_gemma(_SUMMARIZER_SYSTEM, f"{meta_header}\n\n{prompt}\n\n---\n\n{text}")
+            return extract_with_gemma(_SUMMARIZER_SYSTEM, f"{meta_header}\n\n{prompt}\n\n---\n\n{text}")
         except Exception as e:
-            log.warning("youtube_transcript: summarizer failed (%s), falling back to raw", e)
+            log.warning("youtube_transcript: summarizer %s, falling back to raw", type(e).__name__)
             degraded_note = (
                 "[youtube_transcript note: structured transcript summarization was unavailable; "
                 "this is raw paginated transcript text and may be incomplete.]\n\n"
@@ -130,43 +130,30 @@ SCHEMAS = [
         "function": {
             "name": "youtube_transcript",
             "description": (
-                "Fetch metadata (title, channel, description) and the plain-text transcript of a YouTube video. "
-                "Always provide a prompt describing what to extract or summarize. "
-                "Accepts a bare video ID (e.g. dQw4w9WgXcQ) or any YouTube URL. "
-                "Use raw=true only when you need unprocessed transcript text "
-                "(e.g. offset-based pagination)."
+                f"YouTube transcript (no timestamps). Prefer prompt mode with metadata and up to "
+                f"{_SUMMARIZER_CHAR_LIMIT:,} transcript chars."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "video_id": {
                         "type": "string",
-                        "description": (
-                            "YouTube video ID (e.g. dQw4w9WgXcQ) or full YouTube URL "
-                            "(youtube.com/watch?v=…, youtu.be/…, or shorts URL)."
-                        ),
+                        "description": "11-char ID or YouTube URL",
                     },
                     "prompt": {
                         "type": "string",
-                        "description": (
-                            "What to extract or summarize from the transcript. "
-                            "E.g. 'Summarize the key arguments' or 'List every topic discussed'. "
-                            "Provide this whenever you want structured information."
-                        ),
+                        "description": "Extraction request",
                     },
                     "raw": {
                         "type": "boolean",
                         "description": (
-                            f"Return raw transcript text (up to {_RAW_CHAR_LIMIT:,} chars) "
-                            "instead of summarizing. Use with offset for pagination. Default: false."
+                            f"Metadata plus up to {_RAW_CHAR_LIMIT:,} plain-text chars. Default false. "
+                            "Raw if prompt missing or summary fails."
                         ),
                     },
                     "offset": {
                         "type": "integer",
-                        "description": (
-                            "Character offset for raw-mode pagination (default 0). "
-                            "Use the next_offset value from a truncated raw result."
-                        ),
+                        "description": "Raw char offset (default 0). Follow pagination hint.",
                     },
                 },
                 "required": ["video_id"],

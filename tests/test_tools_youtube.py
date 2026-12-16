@@ -123,7 +123,7 @@ def test_summarizer_called_with_prompt(monkeypatch):
         calls.append((system, user))
         return "summarized result"
 
-    monkeypatch.setattr(yt, "summarize_gemma", fake_summarize)
+    monkeypatch.setattr(yt, "extract_with_gemma", fake_summarize)
     out = yt.youtube_transcript("dQw4w9WgXcQ", prompt="summarize key points")
     assert out == "summarized result"
     assert calls
@@ -136,7 +136,7 @@ def test_summarizer_failure_falls_back_to_raw(monkeypatch):
     def boom(system, user):
         raise RuntimeError("summarizer down")
 
-    monkeypatch.setattr(yt, "summarize_gemma", boom)
+    monkeypatch.setattr(yt, "extract_with_gemma", boom)
     out = yt.youtube_transcript("dQw4w9WgXcQ", prompt="summarize")
     assert "raw fallback text" in out
     assert "structured transcript summarization was unavailable" in out

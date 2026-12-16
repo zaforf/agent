@@ -16,11 +16,12 @@ can be exercised in <100ms each, with no network. They cover:
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 import pytest
 
 import agent
-from tests.conftest import make_response, text_chunk, tool_chunk
+from tests.conftest import finish_chunk, make_response, text_chunk, tool_chunk
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -33,6 +34,97 @@ async def _noop_sleep(_):
 def _install_fake_tool(monkeypatch, name, impl):
     """Register a fake callable as a tool — overrides the real registry."""
     monkeypatch.setattr(agent, "TOOL_FUNCTIONS", {name: impl})
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("continuation_fails", [False, True])
+def test_model_that_started_tool_work_gets_first_chance_to_finish(
+    monkeypatch, tmp_system_prompt, providers, streaming, continuation_fails,
+):
+    tool_runs = []
+    _install_fake_tool(monkeypatch, "fake_tool", lambda: tool_runs.append("ran") or "tool evidence")
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+
+    def answer(text):
+        return [text_chunk(text)] if streaming else make_response(content=text)
+
+    tool_reply = (
+        [tool_chunk(0, "lookup", "fake_tool", "{}")] if streaming
+        else make_response(tool_calls=[{"id": "lookup", "name": "fake_tool"}])
+    )
+    continuation = RuntimeError("tool model became unavailable") if continuation_fails else answer("Answer from tool evidence")
+    primary_script = [RuntimeError("first step failed")]
+    if continuation_fails:
+        primary_script.append(answer("Answer from tool evidence"))
+    primary_script.append(answer("Answer to the next turn"))
+    primary, fallback = providers([
+        primary_script,
+        [tool_reply, continuation],
+    ])
+
+    async def turns():
+        if streaming:
+            async def finish(question):
+                events = [event async for event in agent.run_stream(question, [])]
+                return events[-1]["turn_messages"][-1]["content"]
+
+            return await finish("Find it"), await finish("New request")
+        first, _, _, _ = await agent.run("Find it", [])
+        second, _, _, _ = await agent.run("New request", [])
+        return first, second
+
+    assert asyncio.run(turns()) == ("Answer from tool evidence", "Answer to the next turn")
+    assert tool_runs == ["ran"]
+    assert len(primary.calls) == (3 if continuation_fails else 2)
+    assert primary.calls[-1]["messages"][-1]["content"] == "New request"
+    assert fallback.calls[-1]["messages"][-1]["content"] == "tool evidence"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_gemini_replays_its_thought_signature_only_to_its_own_endpoint(
+    monkeypatch, tmp_system_prompt, providers, streaming,
+):
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    signature = {"google": {"thought_signature": "fixture-signature"}}
+    tool_call = {
+        "id": "signed", "type": "function", "function": {"name": "fake_tool", "arguments": "{}"},
+        "extra_content": signature,
+    }
+    if streaming:
+        tool_reply = [ChatCompletionChunk.model_validate({
+            "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "delta": {"tool_calls": [{"index": 0, **tool_call}]}}],
+        })]
+        final = [text_chunk("answer")]
+    else:
+        tool_reply = ChatCompletion.model_validate({
+            "id": "test", "object": "chat.completion", "created": 0, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "tool_calls": [tool_call]}}],
+        })
+        final = make_response(content="answer")
+
+    _install_fake_tool(monkeypatch, "fake_tool", lambda: "saved reply")
+    source = "gemini-gemma4-26b"
+    gemini, other = providers([[tool_reply, RuntimeError("provider failed")], [final]], names=[source, "groq"])
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setitem(agent._clients[0], "model", "gemini-4-hydrogen")
+
+    async def run_turn():
+        if streaming:
+            events = [event async for event in agent.run_stream("find it", [])]
+            return events[-1]["turn_messages"]
+        _, _, turn, _ = await agent.run("find it", [])
+        return turn
+
+    turn = asyncio.run(run_turn())
+    assert turn[-1]["content"] == "answer"
+    assert gemini.calls[-1]["messages"][-2]["tool_calls"][0]["extra_content"] == signature
+    assert "extra_content" not in other.calls[-1]["messages"][-2]["tool_calls"][0]
+    assert other.calls[-1]["messages"][-1]["content"] == "saved reply"
+    assert "extra_content" not in turn[1]["tool_calls"][0]
 
 
 # ── 1. Tool results flow back into next LLM call ─────────────────────────────
@@ -406,16 +498,15 @@ def test_max_tool_iterations_terminates(monkeypatch, tmp_system_prompt, provider
 # ── 6. Provider fallback ─────────────────────────────────────────────────────
 
 def test_provider_fallback_on_retryable_error(monkeypatch, tmp_system_prompt, providers):
-    """Provider A raises a retryable error 3× → loop moves to provider B."""
-    monkeypatch.setattr(agent.asyncio, "sleep", _noop_sleep)
+    """A connection error advances immediately to the next provider."""
     from openai import APIConnectionError
     import httpx
 
     err = APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
 
     providers([
-        [err, err, err],                       # provider A exhausts all 3 retries
-        [make_response("ok from B")],          # provider B succeeds
+        [err],
+        [make_response("ok from B")],
     ], names=["a", "b"])
 
     response, provider, _, _ = asyncio.run(agent.run("hi", []))
@@ -539,6 +630,48 @@ def test_stream_interrupt_before_output_falls_back(monkeypatch, tmp_system_promp
     assert good.calls == 1
 
 
+@pytest.mark.parametrize("close_reason", ["eof", "reasoning-disconnect"])
+def test_stream_without_answer_resumes_tool_results(monkeypatch, tmp_system_prompt, providers, close_reason):
+    from types import SimpleNamespace
+
+    import httpx
+
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    searched = []
+
+    def lookup(query):
+        searched.append(query)
+        return "source passage with the answer"
+
+    async def continue_primary(**kwargs):
+        if kwargs["messages"][-1]["role"] != "tool":
+            async def tool_stream():
+                yield tool_chunk(0, "lookup-1", "web_search", '{"query":"source"}')
+                yield finish_chunk()
+            return tool_stream()
+
+        async def interrupted_stream():
+            protocol_frame = text_chunk(None)
+            if close_reason == "reasoning-disconnect":
+                protocol_frame.choices[0].delta.reasoning_content = "Considering the source."
+            yield protocol_frame
+            if close_reason == "reasoning-disconnect":
+                raise httpx.ReadError("stream stopped before the answer")
+
+        return interrupted_stream()
+
+    primary, fallback = providers([[], [[text_chunk("verified answer")]]], names=["primary", "fallback"])
+    monkeypatch.setattr(primary, "create", continue_primary)
+    _install_fake_tool(monkeypatch, "web_search", lookup)
+
+    events = asyncio.run(_collect_stream("look it up"))
+
+    assert searched == ["source"]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "fallback"
+    assert fallback.calls[0]["messages"][-1]["content"] == "source passage with the answer"
+
+
 def test_all_providers_exhausted_raises_cleanly(monkeypatch, tmp_system_prompt, providers):
     """When every provider in the chain fails retryably, run() surfaces a
     RuntimeError. main.py converts this to HTTP 500 for the client.
@@ -622,6 +755,129 @@ async def _collect_stream(user_msg, history=None):
     return events
 
 
+def _native_reasoning_chunk(field, text):
+    chunk = text_chunk(None)
+    setattr(chunk.choices[0].delta, field, text)
+    return chunk
+
+
+@pytest.mark.parametrize("has_fallback", [False, True], ids=["exhausted", "remaining-fallback"])
+def test_startup_hedge_times_out_hidden_primary_after_backup_fails(
+    monkeypatch, tmp_system_prompt, providers, has_fallback,
+):
+    from unittest.mock import AsyncMock, Mock
+
+    import httpx
+
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 2)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 4)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_VISIBLE_TIMEOUT_S", 5, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S", 0, raising=False)
+
+    names = ["gemini-gemma4-26b", "groq"]
+    scripts = [[], []]
+    if has_fallback:
+        names.append("cerebras")
+        scripts.append([[text_chunk("Remaining fallback answer.")]])
+    primary, backup, *remaining = providers(scripts, names=names)
+    dispatch = Mock(side_effect=AssertionError("unexpected tool dispatch"))
+    monkeypatch.setattr(agent, "_iter_tool_results", dispatch)
+    hidden = "Private reasoning from stalled primary."
+    primary_requests = []
+
+    class TrackedStream:
+        def __init__(self, body):
+            self.body = body
+            self.closed = False
+
+        def __aiter__(self):
+            return self.body
+
+        async def close(self):
+            await self.body.aclose()
+            self.closed = True
+
+    async def collect():
+        now = 0.0
+        backup_failed = asyncio.Event()
+
+        async def primary_body():
+            nonlocal now
+            now = 1.0
+            yield _native_reasoning_chunk("reasoning_content", hidden)
+            now = 2.0
+            await asyncio.Future()
+
+        async def backup_body():
+            yield tool_chunk(0, "metadata-only", "", "")
+            backup_failed.set()
+            raise httpx.RemoteProtocolError("backup disconnected")
+
+        primary_stream = TrackedStream(primary_body())
+        backup_stream = TrackedStream(backup_body())
+
+        async def open_primary(**kwargs):
+            primary_requests.append(kwargs["messages"].copy())
+            return primary_stream
+
+        monkeypatch.setattr(primary, "create", AsyncMock(side_effect=open_primary))
+        monkeypatch.setattr(backup, "create", AsyncMock(return_value=backup_stream))
+
+        async def run_until(predicate, failure):
+            # All reads are simulated. Give ready callbacks a bounded number of turns.
+            for _ in range(100):
+                if predicate():
+                    return
+                await asyncio.sleep(0)
+            pytest.fail(failure)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(asyncio.get_running_loop(), "time", lambda: now)
+            turn = asyncio.create_task(_collect_stream("hi"))
+            try:
+                await run_until(backup_failed.is_set, "The hedge backup did not fail as scripted.")
+                # The limit is 5 seconds after reasoning at t=1, so t=5.5 is still eligible.
+                now = 5.5
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert not turn.done()
+                assert not primary_stream.closed
+
+                now = 6.5
+                await run_until(turn.done, "Primary stayed blocked after its first-visible deadline.")
+                events = turn.result()
+            finally:
+                if not turn.done():
+                    turn.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await turn
+
+        primary.create.assert_awaited_once()
+        backup.create.assert_awaited_once()
+        assert primary_stream.closed
+        assert backup_stream.closed
+        return events
+
+    events = asyncio.run(collect())
+    dispatch.assert_not_called()
+    assert hidden not in repr(events)
+    assert not any(event["type"] in {"tool_call", "tool_result"} for event in events)
+    text = [event["text"] for event in events if event["type"] == "text_chunk"]
+    if has_fallback:
+        assert events[-1]["type"] == "done"
+        assert events[-1]["provider"] == "cerebras"
+        assert text == ["Remaining fallback answer."]
+        (call,) = remaining[0].calls
+        assert call["messages"] == primary_requests[0]
+    else:
+        assert events[-1]["type"] == "error"
+        assert "Gemma 26B timed out" in events[-1]["detail"]
+        assert "Groq lost its connection" in events[-1]["detail"]
+        assert text == []
+
+
 def test_streaming_emits_text_chunks_and_done(monkeypatch, tmp_system_prompt, providers):
     providers([[[text_chunk("hello "), text_chunk("world")]]])
     events = asyncio.run(_collect_stream("hi"))
@@ -632,15 +888,17 @@ def test_streaming_emits_text_chunks_and_done(monkeypatch, tmp_system_prompt, pr
 
 
 def test_streaming_reports_provider_wait(monkeypatch, tmp_system_prompt, providers):
-    async def delayed_call(_messages):
+    providers([[]])
+
+    async def delayed_open(entry, _kwargs):
         await asyncio.sleep(0.02)
 
         async def stream():
             yield text_chunk("ready")
 
-        return stream(), "delayed-provider"
+        return agent._ProviderStream(stream(), entry["name"], None)
 
-    monkeypatch.setattr(agent, "_call_stream", delayed_call)
+    monkeypatch.setattr(agent, "_open_provider_stream", delayed_open)
     monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.005, raising=False)
 
     events = asyncio.run(_collect_stream("hi"))
@@ -648,6 +906,101 @@ def test_streaming_reports_provider_wait(monkeypatch, tmp_system_prompt, provide
     assert waiting
     assert waiting[0]["elapsed_ms"] >= 0
     assert events[-1]["type"] == "done"
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_streaming_native_reasoning_progress_repeats_until_visible_answer(
+    monkeypatch, tmp_system_prompt, providers, field,
+):
+    interval = 0.01
+    monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", interval)
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    provider = providers([[]])
+
+    async def collect():
+        release_answer = asyncio.Event()
+
+        async def stream():
+            yield _native_reasoning_chunk(field, "private reasoning before answer")
+            # Release on observed progress, with a deadline so missing updates fail below.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(release_answer.wait(), timeout=1)
+            yield text_chunk("Visible ")
+            yield _native_reasoning_chunk(field, "private reasoning after answer starts")
+            # Keep the stream open across several update intervals after visible text.
+            await asyncio.sleep(5 * interval)
+            yield text_chunk("answer.")
+
+        async def create(**kwargs):
+            return stream()
+
+        monkeypatch.setattr(provider, "create", create)
+        events = []
+        pulse_times = []
+        async for event in agent.run_stream("hi", []):
+            events.append(event)
+            if event["type"] == "status" and event.get("stage") == "reasoning":
+                pulse_times.append(asyncio.get_running_loop().time())
+                if len(pulse_times) == 3:
+                    release_answer.set()
+        return events, pulse_times
+
+    events, pulse_times = asyncio.run(collect())
+    visible = [i for i, event in enumerate(events) if event["type"] == "text_chunk"]
+    reasoning = [
+        i for i, event in enumerate(events)
+        if event["type"] == "status" and event.get("stage") == "reasoning"
+    ]
+    assert "".join(events[i]["text"] for i in visible) == "Visible answer."
+    assert events[-1]["type"] == "done"
+    assert "private reasoning" not in repr(events)
+    assert len(reasoning) >= 3, events
+    assert reasoning[-1] < visible[0], events
+    assert pulse_times[2] - pulse_times[0] >= interval
+    for i in reasoning:
+        if "elapsed_ms" in events[i]:
+            elapsed_ms = events[i]["elapsed_ms"]
+            assert type(elapsed_ms) is int and elapsed_ms >= 0
+
+
+def test_streaming_native_reasoning_read_timeout_still_falls_back(
+    monkeypatch, tmp_system_prompt, providers,
+):
+    import httpx
+
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0)
+    primary, fallback = providers(
+        [[], [[text_chunk("Fallback answer.")]]], names=["primary", "fallback"],
+    )
+    hidden = "private reasoning from timed-out provider"
+
+    async def interrupted_stream():
+        yield _native_reasoning_chunk("reasoning_content", hidden)
+        raise httpx.ReadTimeout("response body went idle before visible output")
+
+    async def create(**kwargs):
+        return interrupted_stream()
+
+    monkeypatch.setattr(primary, "create", create)
+    events = asyncio.run(_collect_stream("hi"))
+
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    assert events[-1]["type"] == "done"
+    assert events[-1]["provider"] == "fallback"
+    assert len(fallback.calls) == 1
+    assert hidden not in repr(fallback.calls[0]["messages"])
+    assert hidden not in repr(events)
+    fallback_index = next(
+        i for i, event in enumerate(events)
+        if event["type"] == "status" and event.get("stage") == "fallback"
+    )
+    visible_index = next(i for i, event in enumerate(events) if event["type"] == "text_chunk")
+    assert fallback_index < visible_index
+    assert any(
+        event["type"] == "status" and event.get("stage") == "reasoning"
+        for event in events[:fallback_index]
+    ), events
 
 
 def test_streaming_strips_thinking_tags_from_visible_text(monkeypatch, tmp_system_prompt, providers):
@@ -772,38 +1125,44 @@ def test_streaming_tool_call_name_not_duplicated_across_chunks(
 
 
 def test_streaming_thinking_done_event_emitted_on_block_close(monkeypatch, tmp_system_prompt, providers):
-    """thinking_done must fire when a thinking block closes, before visible output.
+    """Closing an inline block clears its count and reports finishing during the gap."""
+    monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.01)
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    provider = providers([[]])
 
-    Root cause of issue #46 bug 1: the model closes </thinking>, _drain()
-    transitions to scanning and returns "". Neither thinking_chars nor
-    text_chunk fires, so the counter freezes at its last value for the
-    entire model-generation gap before the first output token.
+    async def collect():
+        release_answer = asyncio.Event()
 
-    Fix: detect the buffering→scanning transition and emit thinking_done so
-    the UI can clear the stale count while keeping the dots animated.
-    """
-    chunks = [
-        text_chunk("<thinking>some thought"),  # enters buffering
-        text_chunk("</thinking>"),             # closes block — thinking_done must fire
-        text_chunk("visible answer"),          # visible text follows (gap simulated above)
-    ]
-    providers([[chunks]])
-    events = asyncio.run(_collect_stream("hi"))
-    types = [e["type"] for e in events]
+        async def stream():
+            yield text_chunk("<thinking>some thought")
+            yield text_chunk("</thinking>")
+            with suppress(TimeoutError):
+                await asyncio.wait_for(release_answer.wait(), timeout=1)
+            yield text_chunk("visible answer")
 
-    assert "thinking_done" in types, f"thinking_done not emitted: {types}"
+        async def create(**kwargs):
+            return stream()
 
-    # thinking_done must precede the first text_chunk (the gap scenario)
-    td_idx  = types.index("thinking_done")
-    tc_idx  = types.index("text_chunk")
-    assert td_idx < tc_idx, (
-        f"thinking_done ({td_idx}) must precede first text_chunk ({tc_idx})"
-    )
+        monkeypatch.setattr(provider, "create", create)
+        events = []
+        answering_updates = 0
+        async for event in agent.run_stream("hi", []):
+            events.append(event)
+            if event["type"] == "status" and event.get("stage") == "answering":
+                answering_updates += 1
+                if answering_updates == 2:
+                    release_answer.set()
+        return events
 
-    # Visible text must pass through intact
-    text = "".join(e["text"] for e in events if e["type"] == "text_chunk")
-    assert text == "visible answer"
-    assert "some thought" not in text
+    events = asyncio.run(collect())
+    types = [event["type"] for event in events]
+    assert types.index("thinking_done") < types.index("text_chunk"), events
+    assert "".join(event["text"] for event in events if event["type"] == "text_chunk") == "visible answer"
+    assert "some thought" not in repr(events)
+    assert sum(
+        event["type"] == "status" and event.get("stage") == "answering"
+        for event in events[types.index("thinking_done") + 1:types.index("text_chunk")]
+    ) >= 2, events
 
 
 def test_streaming_thinking_done_not_emitted_without_thinking_block(monkeypatch, tmp_system_prompt, providers):

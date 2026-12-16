@@ -9,6 +9,7 @@ import pytest
 
 import agent
 import summarizer
+from tests.conftest import make_response
 
 
 # ── _visible_after_think ─────────────────────────────────────────────────────
@@ -163,6 +164,50 @@ def test_compact_messages_keeps_memory_and_active_turn():
     assert compacted[-1]["content"] == "tool result"
 
 
+@pytest.mark.parametrize("output_channel", ["default", "telegram"])
+def test_repair_call_context_retry_keeps_original_request_and_evidence(providers, output_channel):
+    import httpx
+    from openai import APIStatusError
+
+    error = APIStatusError(
+        "context length exceeded",
+        response=httpx.Response(413, request=httpx.Request("POST", "https://example.invalid")),
+        body=None,
+    )
+    response = make_response("Repaired answer")
+    provider = providers([[error, response]])
+    active_turn = [
+        agent._memories_user_block(["Prefers metric units"]),
+        {"role": "user", "content": [
+            {"type": "text", "text": "Compare the attached image with the catalog entry."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "lookup", "type": "function",
+             "function": {"name": "fetch_url", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "name": "fetch_url", "tool_call_id": "lookup",
+         "content": "Raw catalog evidence\n" * 500},
+        {"role": "assistant", "content": "<thinking>Compare dimensions.</thinking>"},
+        {"role": "user", "content": agent._REPAIR_USER},
+    ]
+    messages = [
+        {"role": "system", "content": agent._build_system_prompt(output_channel=output_channel)},
+        {"role": "user", "content": "Old question"},
+        {"role": "assistant", "content": "Old answer"},
+        *active_turn,
+    ]
+
+    assert asyncio.run(agent._call(messages, use_tools=False)) == (response, provider.name)
+
+    assert len(provider.calls) == 2
+    retry = provider.calls[1]
+    assert retry["tools"] is None
+    assert retry["messages"][0]["role"] == "system"
+    assert ("## Output (Telegram)" in retry["messages"][0]["content"]) == (output_channel == "telegram")
+    assert retry["messages"][1:] == active_turn
+
+
 def test_request_profile_is_conservative(monkeypatch):
     monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "quality")
     monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
@@ -206,6 +251,59 @@ def test_responsive_mode_uses_fixed_26b_first_order(monkeypatch):
     assert [entry["name"] for entry in ordered] == [
         "gemini-gemma4-26b", "groq", "gemini-gemma4-31b", "cerebras"
     ]
+
+
+@pytest.mark.parametrize("mode", ["responsive", "quality"])
+def test_opt_in_gemini_model_starts_the_turn_with_existing_fallbacks(monkeypatch, mode):
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent, "_clients", [
+        {"name": "gemini-gemma4-31b"},
+        {"name": "gemini-gemma4-26b"},
+        {"name": "cerebras"},
+        {"name": "groq"},
+        {"name": "gemini-chat", "model": "gemini-4-hydrogen"},
+    ])
+
+    _, ordered = agent._ordered_clients([{"role": "user", "content": "Find the current docs"}])
+    names = [entry["name"] for entry in ordered]
+    assert names[0] == "gemini-chat"
+    assert set(names[1:]) == {"gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq"}
+
+
+@pytest.mark.parametrize(
+    "mode, message, expected_profile, expected_fallbacks",
+    [
+        (
+            "responsive", "Teach me why this works", "responsive",
+            ["gemini-gemma4-26b", "groq", "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras"],
+        ),
+        (
+            "quality", "current weather", "fast",
+            ["groq", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras", "gemini-gemma4-31b"],
+        ),
+        (
+            "quality", "Teach me why this works", "deep",
+            ["gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq", "gemini-chat-fallback"],
+        ),
+    ],
+    ids=["responsive", "quality-fast", "quality-conservative"],
+)
+def test_configured_gemini_chat_fallback_order(monkeypatch, mode, message, expected_profile, expected_fallbacks):
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
+    monkeypatch.setattr(agent, "_clients", [
+        {"name": "gemini-chat"},
+        {"name": "gemini-gemma4-31b"},
+        {"name": "gemini-gemma4-26b"},
+        {"name": "cerebras"},
+        {"name": "groq"},
+        {"name": "gemini-chat-fallback"},
+    ])
+
+    profile, ordered = agent._ordered_clients([{"role": "user", "content": message}])
+
+    assert profile == expected_profile
+    assert [entry["name"] for entry in ordered] == ["gemini-chat", *expected_fallbacks]
 
 
 def test_memory_tool_timeout_returns_model_visible_error(monkeypatch):
@@ -293,6 +391,17 @@ def test_summarize_for_history_preserves_fetch_url_pagination_note(monkeypatch):
     assert "offset=8000" in result, f"pagination note dropped: {result!r}"
 
 
+def test_history_summary_failure_preserves_fetch_url_pagination_note(monkeypatch):
+    note = "[… 5,000 more chars — call fetch_url with offset=8000 to continue]"
+    raw = "body " * 2_000 + "\n\n" + note
+    _patch_summarize_gemma(monkeypatch, RuntimeError("summarizer unavailable"))
+
+    result = asyncio.run(agent._summarize_for_history("fetch_url", {"evidence": True}, "find it", raw))
+
+    assert result.endswith("\n\n" + note)
+    assert len(result) <= agent._HISTORY_SUMMARIZE_THRESHOLD
+
+
 def test_summarize_for_history_does_not_add_pagination_to_other_tools(monkeypatch):
     """Pagination preservation is fetch_url-specific — the gate is the tool
     name, not the regex (other tools may legitimately mention offset numbers).
@@ -351,7 +460,7 @@ class _FakeSummarizerHttpResponse:
 
 
 class _FakeHttpxClient:
-    """Captures the `key` query param from POST (summarizer API key)."""
+    """Capture the URL and authentication placement without sending a request."""
 
     def __init__(self, captured: dict):
         self._captured = captured
@@ -362,8 +471,8 @@ class _FakeHttpxClient:
     def __exit__(self, *args):
         return None
 
-    def post(self, url, params=None, json=None):
-        self._captured["key"] = (params or {}).get("key")
+    def post(self, url, params=None, json=None, headers=None):
+        self._captured.update(url=url, params=params, headers=headers)
         return _FakeSummarizerHttpResponse()
 
 
@@ -375,4 +484,6 @@ def test_summarize_gemma_uses_gemini_api_key_free_resolved(monkeypatch):
 
     monkeypatch.setattr(httpx, "Client", lambda *a, **k: _FakeHttpxClient(captured))
     assert summarizer.summarize_gemma("s", "u") == "x"
-    assert captured["key"] == "kfree"
+    assert captured["headers"] == {"x-goog-api-key": "kfree"}
+    assert captured["params"] is None
+    assert "kfree" not in captured["url"]

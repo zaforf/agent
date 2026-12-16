@@ -5,19 +5,28 @@ import inspect
 import json
 import logging
 import os
+import stat
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 import agent
 import config
 import db
 import telemetry
 from summarizer import summarize_gemma
-from tools.memory import get_all as get_all_memories, delete_memory
+from tools import shell
+from tools.memory import delete_memory
+from tools.memory_pins import (
+    MemoryNotFound,
+    MemoryPinLimit,
+    MemoryStoreUnavailable,
+    list_saved_memories,
+    set_memory_pinned,
+)
 
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="asyncio.threads")
@@ -85,8 +94,46 @@ _background_tasks: set[asyncio.Task] = set()
 
 
 
+class _WebStreamEvents:
+    """Replayable SSE frames for one active web turn."""
+
+    def __init__(self):
+        self.frames: list[str] = []
+        self.changed = asyncio.Event()
+        self.closed = False
+
+    def publish(self, event: dict) -> None:
+        # Freeze the frame before any post-turn summary updates its messages.
+        self.frames.append(f"data: {json.dumps(event)}\n\n")
+        self.changed.set()
+
+    def close(self) -> None:
+        self.closed = True
+        self.changed.set()
+
+    async def subscribe(self):
+        cursor = 0
+        try:
+            yield "data: {\"type\":\"status\",\"stage\":\"started\"}\n\n"
+            while True:
+                if cursor < len(self.frames):
+                    frame = self.frames[cursor]
+                    cursor += 1
+                    yield frame
+                elif self.closed:
+                    return
+                else:
+                    # Producer and readers share an event loop. No suspension occurs
+                    # between checking the cursor, clearing the signal, and waiting.
+                    self.changed.clear()
+                    await self.changed.wait()
+        except asyncio.CancelledError:
+            # Disconnecting this reader leaves the producer and other readers running.
+            return
+
+
 class _StreamTurnState:
-    """Server-owned lifecycle for one streaming turn per session."""
+    """Server-owned lifecycle for a streaming turn."""
 
     def __init__(
         self,
@@ -96,13 +143,23 @@ class _StreamTurnState:
         pending_row_id: int,
         *,
         user_content: "str | list | None" = None,
+        web_events: _WebStreamEvents | None = None,
+        request_attachments: list["Attachment"] | None = None,
+        from_saved_tools: bool = False,
+        stronger: bool = False,
+        review_answer: bool = False,
     ):
         self.session_id = session_id
         self.req_message = req_message
         self.display_files = display_files
         self.pending_row_id = pending_row_id
         self.user_content = user_content if user_content is not None else req_message
+        self.request_attachments = request_attachments
         self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        self.web_events = web_events
+        self.from_saved_tools = from_saved_tools
+        self.stronger = stronger
+        self.review_answer = review_answer
         self.turn_messages: list[dict] = []
         self.pending: list[tuple[dict, asyncio.Task]] = []
         self.full_response = ""
@@ -111,8 +168,37 @@ class _StreamTurnState:
         self.stream_error_detail: str | None = None
         self.error_turn_messages: list[dict] | None = None
         self.completed = False
+        self.terminal_published = False
         self.was_cancelled = False
+        self.stop_requested = False
+        self.retained_on_stop = False
+        self.tool_batches: list[dict[str, tuple[dict, dict | None]]] = []
+        self.tool_batch_returned = False
         self.task: asyncio.Task | None = None
+
+    def record_tool_event(self, event: dict) -> None:
+        call_id = event.get("tool_call_id")
+        if not call_id:
+            return
+        if event["type"] == "tool_call":
+            # The agent announces every call in a batch before yielding any results.
+            if not self.tool_batches or self.tool_batch_returned:
+                self.tool_batches.append({})
+                self.tool_batch_returned = False
+            self.tool_batches[-1][call_id] = (event, None)
+        elif self.tool_batches and call_id in self.tool_batches[-1]:
+            batch = self.tool_batches[-1]
+            call, _ = batch[call_id]
+            batch[call_id] = (call, event)
+            self.tool_batch_returned = True
+
+    def publish(self, event: dict) -> None:
+        if event["type"] in {"done", "error", "cancelled"}:
+            self.terminal_published = True
+        if self.web_events is None:
+            self.queue.put_nowait(event)
+        else:
+            self.web_events.publish(event)
 
 
 _active_stream_turns: dict[str, _StreamTurnState] = {}
@@ -140,18 +226,86 @@ def _synthetic_failed_turn_messages(
     return [user_msg, {"role": "assistant", "content": "\n\n".join(chunks)}]
 
 
-async def _persist_stream_turn(state: _StreamTurnState) -> None:
+def _stopped_turn_messages(state: _StreamTurnState) -> list[dict]:
+    user_msg: dict = {"role": "user", "content": state.user_content}
+    messages = [user_msg]
+    for batch in state.tool_batches:
+        calls = []
+        results = []
+        for call_id, (call, result) in batch.items():
+            if result is None or call["name"] == "nuke_chat":
+                continue
+            calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": call["name"], "arguments": json.dumps(call["args"])},
+            })
+            results.append({
+                "role": "tool", "tool_call_id": call_id,
+                "name": call["name"],
+                "content": agent.stopped_tool_result_for_history(call["name"], result["result"]),
+            })
+        if calls:
+            messages.append({"role": "assistant", "content": None, "tool_calls": calls})
+            messages.extend(results)
+
+    partial = state.full_response.strip()
+    if len(messages) == 1 and not partial:
+        return []
+    footer = f"{partial}\n\n**Stopped by user.**" if partial else "**Stopped by user.**"
+    messages.append({"role": "assistant", "content": footer})
+    _patch_display_files(messages, state.display_files)
+    return messages
+
+
+async def _persist_stream_turn(state: _StreamTurnState, recovery_done: dict | None = None) -> None:
     """Persist or reset history after producer completion (disconnect-safe)."""
+    if state.from_saved_tools:
+        action = "review" if state.review_answer else "recovery"
+        if state.was_cancelled or state.abort_detail is not None or state.stream_error_detail is not None:
+            recovery_done = None
+        if recovery_done is not None and state.turn_messages:
+            try:
+                saved = db.update_turn_messages(state.pending_row_id, state.turn_messages)
+            except Exception:
+                log.exception("Could not persist %s for session %s", action, state.session_id)
+            else:
+                if saved:
+                    _cache.pop(state.session_id, None)
+                    state.publish(recovery_done)
+                    return
+
+        # Release the reservation so the saved answer or failure remains available.
+        try:
+            db.delete_pending_turn(state.pending_row_id)
+        except Exception:
+            log.exception("Could not release %s reservation %s", action, state.pending_row_id)
+        if recovery_done is not None:
+            detail = "Could not save the rechecked reply." if state.review_answer else "Could not save the recovered reply."
+            state.publish({"type": "error", "detail": detail})
+        return
+
+    if state.was_cancelled and not state.terminal_published:
+        stopped = _stopped_turn_messages(state) if state.stop_requested else []
+        if not stopped:
+            db.delete_pending_turn(state.pending_row_id)
+            return
+
+        try:
+            state.retained_on_stop = db.update_turn_messages(state.pending_row_id, stopped)
+        except Exception:
+            log.exception("Could not persist stopped turn for session %s", state.session_id)
+            db.delete_pending_turn(state.pending_row_id)
+        if state.retained_on_stop and (history := _cache.get(state.session_id)) is not None:
+            history.extend(stopped)
+        return
+
     history = _get_history(state.session_id)
 
     if state.nuke_summary is not None:
         # Nuke explicitly clears session; we just need to make sure the pending row is gone.
         db.delete_pending_turn(state.pending_row_id)
         _apply_nuke(state.session_id, history, state.nuke_summary)
-        return
-
-    if state.was_cancelled:
-        db.delete_pending_turn(state.pending_row_id)
         return
 
     if state.turn_messages:
@@ -173,6 +327,11 @@ async def _persist_stream_turn(state: _StreamTurnState) -> None:
                 err,
             )
         _patch_display_files(synthetic, state.display_files)
+        footer = synthetic[-1]
+        if footer.get("role") == "assistant" and not footer.get("tool_calls"):
+            footer["_failed"] = True
+            if state.stronger:
+                footer["_stronger"] = True
         history.extend(synthetic)
         db.update_turn_messages(state.pending_row_id, synthetic)
         _spawn_title_update(state.session_id, state.req_message)
@@ -189,7 +348,7 @@ async def _run_stream_turn(
     *,
     output_channel: str = "default",
 ) -> None:
-    """Background producer: runs agent stream, queues SSE events, persists on completion."""
+    """Run the agent, publish events, and persist on completion."""
     started = asyncio.get_running_loop().time()
     timing: dict = {
         "session_id": state.session_id,
@@ -205,22 +364,33 @@ async def _run_stream_turn(
     def elapsed_ms() -> float:
         return round((asyncio.get_running_loop().time() - started) * 1000, 1)
 
+    recovery_done: dict | None = None
     try:
         run_stream_sig = inspect.signature(agent.run_stream)
         kwargs = {"output_channel": output_channel} if "output_channel" in run_stream_sig.parameters else {}
+        if state.from_saved_tools:
+            kwargs["from_saved_tools"] = True
+        if state.stronger:
+            kwargs["stronger"] = True
+        if state.review_answer:
+            kwargs["review_answer"] = True
         async for event in agent.run_stream(user_content, history, session_id=state.session_id, **kwargs):
             event_type = event.get("type")
             if timing["first_event_ms"] is None:
                 timing["first_event_ms"] = elapsed_ms()
             if event_type == "memory_prefetch" and timing["memory_ms"] is None:
                 timing["memory_ms"] = elapsed_ms()
-            if event_type in {"thinking_chars", "thinking_done", "text_chunk", "tool_call"}:
+            if event_type in {"thinking_chars", "thinking_done", "text_chunk", "tool_call"} or (
+                event_type == "status" and event.get("stage") == "reasoning"
+            ):
                 if timing["first_provider_event_ms"] is None:
                     timing["first_provider_event_ms"] = elapsed_ms()
             if event_type == "text_chunk" and timing["first_visible_ms"] is None:
                 timing["first_visible_ms"] = elapsed_ms()
             if event_type == "tool_call":
                 timing["tool_count"] += 1
+            if event_type in {"tool_call", "tool_result"} and state.web_events is not None and not state.from_saved_tools:
+                state.record_tool_event(event)
             if event_type == "done":
                 timing["provider"] = event.get("provider")
                 timing["done_ms"] = elapsed_ms()
@@ -232,28 +402,44 @@ async def _run_stream_turn(
                 state.nuke_summary = _extract_nuke_summary(state.turn_messages)
                 if state.nuke_summary is None:
                     _patch_display_files(state.turn_messages, state.display_files)
+                if state.from_saved_tools:
+                    if state.review_answer and state.turn_messages and state.turn_messages[0].get("role") == "user":
+                        state.turn_messages = [
+                            {**state.turn_messages[0], "_saved_work_action": True},
+                            *state.turn_messages[1:],
+                        ]
+                    # Publish completion only after SQLite accepts the new reply.
+                    recovery_done = event
+                    continue
+                if state.nuke_summary is None and db.can_review_turn(state.turn_messages):
+                    event["reviewable_turn_id"] = state.pending_row_id
             elif event.get("type") == "error":
                 state.stream_error_detail = str(event.get("detail") or "Unknown error")
                 tms = event.pop("turn_messages", None)
                 if isinstance(tms, list) and tms:
                     state.error_turn_messages = tms
-            await state.queue.put(event)
+            state.publish(event)
     except asyncio.CancelledError:
         state.was_cancelled = True
-        await state.queue.put({"type": "cancelled"})
         raise
     except Exception as e:
         state.abort_detail = str(e)
-        await state.queue.put({"type": "error", "detail": str(e)})
+        state.publish({"type": "error", "detail": str(e)})
     finally:
         with suppress(Exception):
-            await _persist_stream_turn(state)
+            await _persist_stream_turn(state, recovery_done)
         if timing["done_ms"] is None:
             timing["done_ms"] = elapsed_ms()
         timing["total_ms"] = timing["done_ms"]
         telemetry.record(timing)
         state.completed = True
-        await state.queue.put(None)
+        if state.was_cancelled and not state.terminal_published:
+            cancelled = {"type": "cancelled"}
+            if state.retained_on_stop:
+                cancelled["retained"] = True
+            state.publish(cancelled)
+        if state.web_events is None:
+            state.queue.put_nowait(None)
 
 def _get_history(session_id: str) -> list[dict]:
     if session_id not in _cache:
@@ -407,19 +593,34 @@ async def upload_file(file: UploadFile = File(...)):
 # ── Request / response models ─────────────────────────────────────────────────
 
 class Attachment(BaseModel):
-    type:     Literal["text", "image"]
+    type:     Literal["text", "image", "workspace"]
     filename: str
-    content:  str   # text string, or "data:<mime>;base64,..." for images
+    content:  str   # text, an image data URL, or empty for workspace files
 
 
 class ChatRequest(BaseModel):
     message:     str
     session_id:  str             = "default"
     attachments: list[Attachment] = []
+    stronger:    bool = False
 
 
 class StreamCancelRequest(BaseModel):
     session_id: str
+
+
+class RecoverChatRequest(BaseModel):
+    session_id: str
+    failed_turn_id: int
+
+
+class ReviewChatRequest(BaseModel):
+    session_id: str
+    turn_id: int
+
+
+class MemoryPinRequest(BaseModel):
+    pinned: StrictBool
 
 
 def _patch_display_files(turn_messages: list[dict], display_files: list[dict]) -> None:
@@ -463,6 +664,35 @@ def _apply_nuke(session_id: str, history: list[dict], summary: str) -> None:
     history.extend(clean_turn)
     db.append_turn(session_id, formatted, clean_turn)
 
+_WORKSPACE_FILE_MAX_BYTES = 64 * 1024
+_WORKSPACE_ATTACHMENTS_MAX_BYTES = 128 * 1024
+
+
+def _read_workspace_attachment(filename: str) -> bytes:
+    path = Path(filename)
+    if not path.parts or path.is_absolute() or ".." in path.parts or any(ord(char) < 32 for char in filename):
+        raise HTTPException(422, "Use a file path relative to the workspace root.")
+    try:
+        root = shell.WORKSPACE.resolve()
+        target = (root / path).resolve()
+        if not target.is_relative_to(root):
+            raise HTTPException(422, "The file must be inside the workspace.")
+        # Nonblocking open also avoids waiting on a pipe if a file is replaced
+        # between resolution and opening. Only read regular files.
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise HTTPException(422, f"Workspace path is not a regular file: {filename}")
+            data = file.read(_WORKSPACE_FILE_MAX_BYTES + 1)
+    except FileNotFoundError as error:
+        raise HTTPException(422, f"Workspace file not found: {filename}") from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise HTTPException(422, f"Could not read workspace file: {filename}") from error
+    if len(data) > _WORKSPACE_FILE_MAX_BYTES:
+        raise HTTPException(422, f"Workspace file exceeds 64 KiB: {filename}")
+    return data
+
+
 def _build_user_content(message: str, attachments: list[Attachment]) -> "str | list":
     """Return a plain string when there are no attachments (backward-compat).
 
@@ -472,14 +702,33 @@ def _build_user_content(message: str, attachments: list[Attachment]) -> "str | l
     if not attachments:
         return message
     parts: list[dict] = []
+    workspace_bytes = 0
     for att in attachments:
         if att.type == "text":
             parts.append({"type": "text", "text": f"[File: {att.filename}]\n{att.content}"})
         elif att.type == "image":
             parts.append({"type": "image_url", "image_url": {"url": att.content}})
+        elif att.type == "workspace":
+            data = _read_workspace_attachment(att.filename)
+            workspace_bytes += len(data)
+            if workspace_bytes > _WORKSPACE_ATTACHMENTS_MAX_BYTES:
+                raise HTTPException(422, "Workspace attachments exceed 128 KiB in total.")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise HTTPException(422, f"Workspace file must be UTF-8 text: {att.filename}") from error
+            if "\x00" in text:
+                raise HTTPException(422, f"Workspace file must be UTF-8 text: {att.filename}")
+            parts.append({"type": "text", "text": f"[File: {att.filename}]\n{text}"})
     if message:
         parts.append({"type": "text", "text": message})
     return parts
+
+
+async def _prepare_user_content(message: str, attachments: list[Attachment]) -> "str | list":
+    if any(attachment.type == "workspace" for attachment in attachments):
+        return await asyncio.to_thread(_build_user_content, message, attachments)
+    return _build_user_content(message, attachments)
 
 
 class ChatResponse(BaseModel):
@@ -494,6 +743,7 @@ async def complete_chat_turn(
     *,
     attachments: list[Attachment] | None = None,
     output_channel: str = "default",
+    stronger: bool = False,
 ) -> tuple[str, str]:
     """Run one non-streaming agent turn: same persistence rules as ``POST /chat``.
 
@@ -503,11 +753,12 @@ async def complete_chat_turn(
     the web UI uses the default.
     """
     attachments = attachments or []
+    user_content = await _prepare_user_content(message, attachments)
     history = _get_history(session_id)
-    user_content = _build_user_content(message, attachments)
     display_files = [{"type": a.type, "filename": a.filename} for a in attachments]
+    options = {"stronger": True} if stronger else {}
     response, provider, turn_messages, pending = await agent.run(
-        user_content, history, session_id=session_id, output_channel=output_channel
+        user_content, history, session_id=session_id, output_channel=output_channel, **options,
     )
 
     nuke_summary = _extract_nuke_summary(turn_messages)
@@ -530,8 +781,10 @@ async def complete_chat_turn(
 async def chat(req: ChatRequest):
     try:
         response, provider = await complete_chat_turn(
-            req.message, req.session_id, attachments=req.attachments
+            req.message, req.session_id, attachments=req.attachments, stronger=req.stronger,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -542,50 +795,72 @@ async def chat(req: ChatRequest):
 
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
-    history = _get_history(req.session_id)
-    user_content = _build_user_content(req.message, req.attachments)
-    display_files = [{"type": a.type, "filename": a.filename} for a in req.attachments]
-
-    # One active producer per session. A new request for same session while one
-    # is running attaches to existing stream events instead of starting duplicate generation.
     state = _active_stream_turns.get(req.session_id)
     if state is None or state.completed:
-        # Immediate persistence to ensure durability.
-        pending_row_id = db.create_pending_turn(req.session_id, req.message)
-        state = _StreamTurnState(
-            req.session_id,
-            req.message,
-            display_files,
-            pending_row_id,
-            user_content=user_content,
+        user_content = await _prepare_user_content(req.message, req.attachments)
+        # File I/O can allow another request to start a turn for this session.
+        state = _active_stream_turns.get(req.session_id)
+    if state is not None and not state.completed:
+        if state.from_saved_tools or (req.message, req.attachments, req.stronger) != (
+            state.req_message, state.request_attachments, state.stronger,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A turn is already running for this session. Wait for it to finish, then retry your message.",
+            )
+    else:
+        display_files = [{"type": a.type, "filename": a.filename} for a in req.attachments]
+        state = _start_web_stream(
+            req.session_id, req.message, user_content, display_files, _get_history(req.session_id),
+            request_attachments=req.attachments, stronger=req.stronger,
         )
-        state.task = asyncio.create_task(_run_stream_turn(state, user_content, history))
-        _active_stream_turns[req.session_id] = state
+    return _web_stream_response(state)
 
-    async def generate():
-        try:
-            # Let the UI confirm that the request is alive before waiting on
-            # memory retrieval or the provider's first token.
-            yield "data: {\"type\":\"status\",\"stage\":\"started\"}\n\n"
-            while True:
-                item = await state.queue.get()
-                if item is None:
-                    break
-                yield f"data: {json.dumps(item)}\n\n"
-        except asyncio.CancelledError:
-            # Client disconnected; generation continues server-side for durability.
-            return
-        finally:
-            # Cleanup finished states.
-            cur = _active_stream_turns.get(req.session_id)
-            if cur is state and state.completed:
-                _active_stream_turns.pop(req.session_id, None)
 
+def _start_web_stream(
+    session_id: str,
+    message: str,
+    user_content: str | list,
+    display_files: list[dict],
+    history: list[dict],
+    *,
+    recovery_row_id: int | None = None,
+    request_attachments: list[Attachment] | None = None,
+    stronger: bool = False,
+    review_answer: bool = False,
+) -> _StreamTurnState:
+    pending_row_id = recovery_row_id if recovery_row_id is not None else db.create_pending_turn(session_id, message)
+    web_events = _WebStreamEvents()
+    state = _StreamTurnState(
+        session_id, message, display_files, pending_row_id,
+        user_content=user_content, web_events=web_events, from_saved_tools=recovery_row_id is not None,
+        request_attachments=request_attachments, stronger=stronger, review_answer=review_answer,
+    )
+
+    def finish_stream(task: asyncio.Task) -> None:
+        if task.cancelled() and not state.completed:
+            # A task cancelled before its first step never runs its finally block.
+            with suppress(Exception):
+                db.delete_pending_turn(state.pending_row_id)
+            web_events.publish({"type": "cancelled"})
+        if _active_stream_turns.get(session_id) is state:
+            _active_stream_turns.pop(session_id)
+        state.web_events = None
+        web_events.close()
+
+    state.task = asyncio.create_task(_run_stream_turn(state, user_content, history))
+    _active_stream_turns[session_id] = state
+    state.task.add_done_callback(finish_stream)
+    return state
+
+
+def _web_stream_response(state: _StreamTurnState) -> StreamingResponse:
     # SSE must reach the browser incrementally.  These headers prevent reverse
     # proxies and response transformers from buffering or rewriting status and
     # token events into an apparently silent request.
+    assert state.web_events is not None
     return StreamingResponse(
-        generate(),
+        state.web_events.subscribe(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -594,12 +869,56 @@ async def chat_stream(req: ChatRequest):
     )
 
 
+@app.post("/chat/stream/recover")
+async def recover_chat_stream(req: RecoverChatRequest):
+    state = _active_stream_turns.get(req.session_id)
+    if state is not None and not state.completed:
+        raise HTTPException(status_code=409, detail="A reply is already running in this session.")
+    message = "Finish from saved tool results"
+    reservation = db.reserve_recovery_turn(req.session_id, req.failed_turn_id, message)
+    if reservation is None:
+        raise HTTPException(status_code=409, detail="This turn is no longer the latest recoverable reply.")
+
+    pending_row_id, history = reservation
+    # The last record is the synthetic error footer. Keep the original question,
+    # complete tool exchanges and earlier context for the model.
+    stronger = history[-1].get("_stronger") is True
+    state = _start_web_stream(
+        req.session_id, message, message, [], history[:-1], recovery_row_id=pending_row_id,
+        stronger=stronger,
+    )
+    return _web_stream_response(state)
+
+
+@app.post("/chat/stream/review")
+async def review_chat_stream(req: ReviewChatRequest):
+    state = _active_stream_turns.get(req.session_id)
+    if state is not None and not state.completed:
+        raise HTTPException(status_code=409, detail="A reply is already running in this session.")
+    message = "Recheck with stronger model"
+    reservation = db.reserve_review_turn(req.session_id, req.turn_id, message)
+    if reservation is None:
+        raise HTTPException(status_code=409, detail="This turn is no longer the latest reply available to recheck.")
+
+    pending_row_id, history = reservation
+    state = _start_web_stream(
+        req.session_id, message, message, [], history, recovery_row_id=pending_row_id,
+        stronger=True, review_answer=True,
+    )
+    return _web_stream_response(state)
+
+
 @app.post("/chat/stream/cancel")
 async def chat_stream_cancel(req: StreamCancelRequest):
     state = _active_stream_turns.get(req.session_id)
-    if state is None or state.task is None or state.task.done():
+    if (
+        state is None or state.task is None or state.task.done() or state.completed
+        or state.terminal_published
+    ):
         return {"cancelled": False}
-    state.task.cancel()
+    if not state.stop_requested:
+        state.stop_requested = True
+        state.task.cancel()
     return {"cancelled": True}
 
 
@@ -610,7 +929,10 @@ def session_history(session_id: str):
     # Return history and a signal if the session has an active producer.
     s = _active_stream_turns.get(session_id)
     is_active = s is not None and not s.completed
-    return {"messages": db.get_display_history(session_id), "active": is_active}
+    response = {"messages": db.get_display_history(session_id), "active": is_active}
+    if not is_active:
+        response.update(db.get_saved_turn_actions(session_id))
+    return response
 
 
 @app.delete("/sessions/{session_id}")
@@ -629,7 +951,25 @@ def list_sessions():
 
 @app.get("/memories")
 def list_memories_api():
-    return {"memories": get_all_memories()}
+    try:
+        return {"memories": list_saved_memories()}
+    except MemoryStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Could not load memories. Try again shortly.") from exc
+
+
+@app.patch("/memories/{memory_id}")
+def pin_memory_api(memory_id: str, req: MemoryPinRequest):
+    try:
+        set_memory_pinned(memory_id, req.pinned)
+    except MemoryNotFound as exc:
+        raise HTTPException(status_code=404, detail="Memory not found. Refresh memories and try again.") from exc
+    except MemoryPinLimit as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MemoryStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Could not update the pin. Try again shortly.") from exc
+    return {"pinned": req.pinned}
 
 
 @app.delete("/memories/{memory_id}")
@@ -715,13 +1055,12 @@ async def get_token_count(session_id: str):
                 }
             }
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.post(url, params={"key": api_key}, json=body)
-                if not resp.is_success:
-                    log.warning("countTokens failed (%s): %s", resp.status_code, resp.text)
-                    raise httpx.HTTPStatusError("countTokens error", request=resp.request, response=resp)
-                return {"tokens": resp.json()["totalTokens"]}
+                resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=body)
+                if resp.is_success:
+                    return {"tokens": resp.json()["totalTokens"]}
+                log.warning("countTokens returned HTTP %d; using heuristic", resp.status_code)
         except Exception as e:
-            log.warning("countTokens failed, using heuristic: %s", e)
+            log.warning("countTokens failed (%s); using heuristic", type(e).__name__)
     # Fallback: char heuristic
     total_chars = len(system_prompt)
     for msg in history:

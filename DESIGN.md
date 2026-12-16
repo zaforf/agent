@@ -23,7 +23,7 @@ This is a personal AI assistant for Zafir, exposed as a web application. It runs
 | Server | FastAPI (Python), served via uvicorn (gunicorn in prod) |
 | LLM providers | Google AI Studio (Gemma 4), Cerebras, Groq |
 | Gemini keys | **Tier-1** (`GEMINI_API_KEY`) — agent loop / `_clients`. **Free tier** (`GEMINI_API_KEY_FREE`) — Gemma 26B only; resolved at import to `config.GEMINI_API_KEY_FREE_RESOLVED` (fallback: `GEMINI_API_KEY`, one warning if free unset). |
-| API adapter (all providers) | OpenAI Python SDK (`AsyncOpenAI`); Gemini uses Google's OpenAI-compatibility endpoint (`/v1beta/openai/`) |
+| API adapter | OpenAI Python SDK (`AsyncOpenAI`), using Responses for the dedicated OpenAI route and Chat Completions for other providers |
 | Conversation storage | SQLite (`data/history.db`) |
 | Long-term memory | Mem0 + Qdrant (localhost:6333) |
 | Memory embeddings | Google **Gemini Embedding** (`models/gemini-embedding-001` via `google-genai`; same `GEMINI_API_KEY` as chat). Dimensions default **768** (`GEMINI_EMBEDDING_DIMS`). No local `sentence-transformers` — suitable for small VPS RAM. |
@@ -35,13 +35,51 @@ This is a personal AI assistant for Zafir, exposed as a web application. It runs
 
 ## 3. Provider Chain
 
-Providers are tried in order. Transient connection failures are retried up to 3 times with exponential backoff (1s, 2s). Rate-limit failures advance immediately to the next provider. Provider-wide payment/model errors are also skipped immediately. Those known-unavailable providers enter a temporary cooldown so later turns do not repeat the same failed request; they become eligible again automatically after the configured cooldown.
+Providers are tried in order. The agent owns retries for chat calls and disables SDK retries. A connection error, HTTP 408, HTTP 409, or HTTP 5xx from the SDK request advances immediately to the next provider. If no provider responds, the agent can retry the transient failures, up to three attempts per provider. The first and second retries become eligible 1s and 2s after the preceding failure, counting time already spent trying other providers. An SDK request timeout advances immediately to the next provider and uses the short cooldown configured by `PROVIDER_STREAM_INTERRUPT_COOLDOWN_S`. HTTP 429 also advances immediately. For later requests, a usable quota `Retry-After` sets when that route can next run. Gemini can also supply a structured `google.rpc.RetryInfo` delay when there is no usable header. Missing or invalid hints and insufficient-quota responses use `PROVIDER_RATE_LIMIT_COOLDOWN_S` (default 60s). Overlapping failures preserve the later active cooldown. Payment, permission, and missing-model responses (HTTP 402, 403, 404) advance immediately and use their configured cooldown.
 
-If a provider's stream connection fails before any visible text or tool call is emitted, the loop temporarily skips that provider and retries the current turn through the next provider. Once output has been emitted, the failure is surfaced rather than silently duplicating content.
+After an HTTP 503 while starting a chat request, new ordinary responsive turns try that model after other models for `PROVIDER_OVERLOAD_DEFER_S` seconds (default 10, 0 disables it). The deferred model stays available for sequential fallback and its normal retries. The preference returns to normal on expiry or when a later request to that model succeeds at opening. Stronger turns, quality mode, saved-tool recovery, and tool follow-ups keep their existing order. The signal applies to the specific configured model entry.
+
+`PROVIDER_IDLE_READ_TIMEOUT_S` (default 20s) limits how long a provider read may wait for network data, including response headers and streaming body reads. Incoming bytes allow the stream to continue, so a turn can run longer than this interval. The connection timeout is 5s.
+
+`PROVIDER_FIRST_OUTPUT_TIMEOUT_S` (default 12s, 0 disables it) gives each streaming attempt one deadline from starting the request to its first model text, reasoning, or tool-call fragment. HTTP headers, keepalives, role-only frames, and usage metadata do not extend it. The browser continues to receive waiting updates until model output starts. On timeout the agent closes that attempt and tries the next available provider using the same tool results.
+
+After first model activity, `PROVIDER_FIRST_VISIBLE_TIMEOUT_S` (default 15s) bounds the wait for nonblank visible text, a native function name or argument fragment, an explicit refusal, or a length limit. Stronger turns, quality mode, and saved-tool recovery use `PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S` (default 60s). Set either budget to 0 to disable that deadline. Hidden reasoning, whitespace, tool metadata, and progress updates do not reset the budget. Each attempt, including each side of a startup hedge, has its own deadline. On timeout the existing stream fallback can use another provider without rerunning completed tools. After useful output, the read-idle timeout governs the stream.
+
+`PROVIDER_STARTUP_HEDGE_DELAY_S` defaults to 0. To try overlapping startup, set it to a positive number below the first-output timeout, such as 8 with the default 12-second timeout. On the first model call of an ordinary responsive streaming turn, the agent can start one available hosted fallback in a different provider pool if the first provider is still waiting to produce visible text or a native tool-call fragment at that delay. If opening that backup returns a quota, payment, or access error while the first provider is still running, one other eligible backup can fill its slot. At most two requests run at once. Hidden reasoning still satisfies the first-output deadline for its attempt. It keeps the race open, as do blank text and tool metadata without a function name or arguments. Visible text, a function name or argument fragment, an explicit refusal, or an output-length limit can settle the race. A tie goes to the first provider. A clean inline thinking-only reply remains eligible for repair if no racing attempt reaches one of these outcomes. The agent closes the other attempt before forwarding model output or executing any tool, and sends waiting updates while it selects a provider. A discarded request can still use provider quota. Providers in the same pool as the first candidate, local models, stronger requests, quality mode, saved-tool recovery, and later calls in the turn use serial startup.
+
+If tools have returned in the current turn, all normal fallbacks fail, and a quota-limited provider gives an explicit retry hint within `PROVIDER_TOOL_RETRY_MAX_WAIT_S` (default 10s, 0 disables), the agent can retry that model request once. It waits only for the remaining delay and reuses the same model payload with the completed tool results. It spends one extra provider request per turn and does not dispatch those tools again. Initial model calls, oversized requests, and quota errors without a short retry hint fall through as usual. The browser shows a quota-wait status during longer recovery waits, and stopping the turn cancels the wait.
+
+After an explicit Groq token-per-minute throttle on a tool step, if the other providers are exhausted and no short quota retry is available, the same one-attempt allowance can be used to finish from the collected evidence. If Groq reports fewer remaining tokens than the rejected request needed, the agent can also send the smaller request immediately instead of waiting to resend the full payload. A full retry already due on another provider still takes priority. The smaller request omits tool definitions and older turns. It keeps the current request, attachments, prefetched memory, and verbatim tool outputs, and presents those outputs as data for synthesis. The model can answer from that evidence or identify what it still needs. A tool request during synthesis fails before dispatch. The stored conversation continues to use the original tool calls and results.
+
+If a stream closes without an answer, disconnects, or reports an API error before visible text or tool dispatch, the agent cools down that provider and continues the remaining attempts for that model step with the same messages. This includes error events in streams that opened with HTTP 200 and interruptions during an unfinished tool batch. Hidden reasoning can satisfy the startup deadline and still allow failover if the stream then fails. Failover uses no additional tool iteration. A provider that times out during the SDK request or interrupts the stream is excluded from attempts for that model step even when the cooldown is zero. After visible text arrives, an interruption ends the stream with an error and preserves the partial answer and completed tool exchanges.
 
 `AGENT_PROVIDER_MODE` defaults to **`responsive`**: every request tries Gemma 4 26B first, then Groq, Gemma 4 31B, and Cerebras. This is intentionally a simple, low-latency prototype policy with no prompt classification; provider fallback happens only on errors or cooldowns. Set it to **`quality`** to use the older conservative policy: deep/ambiguous requests retain the 31B-first chain, while only obvious fast/current/inspection requests use the explicit faster-first order. `AGENT_PROVIDER_ROUTING_ENABLED` controls that heuristic only in `quality` mode.
 
-If a provider rejects a request specifically because its input is too large, the adapter retries that provider once with a compact system prompt and only the active user turn (plus ambient memory and live tool results). This preserves the current task while dropping older replay history; ordinary requests retain the full prompt and history.
+A request with `stronger: true` promotes the provider named by `AGENT_STRONGER_PROVIDER`. Set `AGENT_STRONGER_FALLBACK_PROVIDER` to try one other configured route next, such as `openrouter-stronger` after `gemini-stronger`. The setting is empty by default. The chain then tries Gemma 31B and the ordinary responsive order, skipping duplicate route names and unavailable providers. Stronger turns can reach only the dedicated routes named in the primary and fallback settings. The same order applies to the saved-answer recheck action. Provider continuity and cooldowns still apply. Ordinary messages use the normal server policy.
+
+Set `GEMINI_STRONGER_MODEL` to reserve a Gemini model for explicit stronger turns. For example, set it to `gemini-4-hydrogen` to keep Hydrogen's quota available for those turns. The provider is named `gemini-stronger` and uses `GEMINI_STRONGER_API_KEY` when set, or `GEMINI_API_KEY` otherwise. Ordinary turns and their fallbacks exclude this entry.
+
+Set `OPENAI_STRONGER_MODEL` and `OPENAI_API_KEY` to try an OpenAI model such as `gpt-6.3-astra` on explicit stronger turns. The default stronger provider is the first configured entry in this order: `openai-stronger`, `gemini-stronger`, `openrouter-stronger`, then `gemini-gemma4-31b`. Set `AGENT_STRONGER_PROVIDER` to override it. This uses the [OpenAI Responses API](https://developers.openai.com/api/docs/guides/reasoning) with `OPENAI_STRONGER_EFFORT` set to `low` by default. It sends the existing conversation, memory, attachments, and function tools through the agent's normal dispatch and fallback path. Ordinary turns and their fallbacks skip this entry.
+
+OpenAI requests use `store: false`. Responses function-call exchanges can carry opaque encrypted reasoning between requests in the same turn as long as the request prefix matches. Stored chat history uses the existing message format. The adapter sends a tool batch to the agent only after the API confirms completion. Incomplete replies use the existing length-limit or stream-interruption behavior.
+
+Set `OPENROUTER_API_KEY` and `OPENROUTER_STRONGER_MODEL` to opt into a separate OpenRouter provider for explicit stronger turns. Start an evaluation with `z-ai/glm-5.3:free` and `OPENROUTER_STRONGER_EFFORT=low`. The effort is optional and must be supported by the selected model. To select an upstream endpoint, set `OPENROUTER_STRONGER_UPSTREAM` to its slug, such as `decart/fp4` for that free GLM route. A paid model ID such as `openai/gpt-6.3-astra` uses the account's OpenRouter credits. Ordinary turns never use this route.
+
+OpenRouter Chat Completions requests require eligible zero-data-retention endpoints with data collection denied and support for the request parameters. A configured upstream restricts OpenRouter to that selection. A rejected request falls through to the agent's other providers for that turn. OpenRouter reasoning details, or reasoning text when details are absent, stay in memory for the ongoing tool turn and travel back only to OpenRouter. The browser receives the usual thinking status and visible text. [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection) · [Reasoning replay](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+
+Set `GEMINI_CHAT_MODEL` to try a specific model, such as `gemini-4-hydrogen`, first in either mode. It uses `GEMINI_API_KEY` and falls through to the existing chain. The setting defaults to empty and affects chat only.
+
+Set `GEMINI_CHAT_FALLBACK_MODEL` to add a separate model, such as `gemini-3.8-flash`, as a fallback with the same Gemini chat key. It follows the Groq and Cloudflare entries when configured in responsive mode or the fast order under quality mode. In the conservative quality order it follows the four default providers. It can continue an in-progress tool turn using the current messages and completed results. The option is empty by default. It needs a Gemini chat key and a model ID distinct from the other Gemini chat entries. Each model has its own cooldown. Models that use the same key still share the Gemini project.
+
+Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to add a provider with a separate Workers AI quota. It uses the [Workers AI Chat Completions endpoint](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/) and defaults to the text model `@cf/openai/gpt-oss-120b`. Set `CLOUDFLARE_MODEL` to override it. Cloudflare follows Groq in responsive and fast quality order. In the conservative quality order it follows the default providers and any Gemini fallback. It receives the original context and native tool messages. For its request only, the agent joins text-only content parts and uses an empty string on tool calls that carry no assistant text. Content parts containing images are passed through for the selected model to accept or reject. Existing local tool execution handles the calls and passes the results back to the model.
+
+Set `KILO_FREE_MODEL` to a tool-capable model from the [Kilo Gateway catalog](https://ai-gateway.kilo.ai/api/v1/models) with a `:free` suffix, or use the rotating `kilo-auto/free` route. The setting is empty by default. It adds Kilo after the other hosted providers and before the optional local model in either mode. Set `AGENT_STRONGER_PROVIDER=kilo-free` to try it first on stronger turns. Kilo receives the same chat context and tool results as other hosted providers and every request is anonymous. Kilo documents a limit of 200 model requests per hour per IP. Each tool follow-up uses another request, and available free models can change. Use NVIDIA free and Auto Free routes only with synthetic or public data under [Kilo's free-model terms](https://kilo.ai/docs/gateway/models-and-providers#free-models). See [Kilo authentication](https://kilo.ai/docs/gateway/authentication) and [usage limits](https://kilo.ai/docs/gateway/usage-and-billing).
+
+Kilo can put raw Nemotron tool syntax in the answer text. The agent treats the observed `<|open|>argument key="` opener outside backtick code as an invalid tool response. Before visible text, the next configured provider can continue the turn. After visible text, the stream saves the clean partial reply and reports the failure. Examples in backtick code remain readable. Only native tool calls can execute.
+
+The configured order starts each new user turn. After a model produces a tool step, its client gets first chance to continue that turn. Cooldowns still apply, and the remaining clients keep their configured fallback order. A model also gets first chance to repair its own thinking-only response.
+
+If a provider rejects a request because its input is too large, the adapter can retry that provider once with a compact system prompt and only the active user turn, including attachments, ambient memory, and verbatim tool results. An explicit size rejection can also arrive as HTTP 429. It follows the size recovery path without placing the provider in quota cooldown. After the provider accepts the smaller context, later model calls to that provider in the same turn use the same context policy with all newly completed tool results. Other providers and future user turns start with full context again. The model request changes without editing the stored transcript.
 
 | Priority | Name | Model | Notes |
 |---|---|---|---|
@@ -50,17 +88,27 @@ If a provider rejects a request specifically because its input is too large, the
 | 3 | `gemini-gemma4-31b` | `gemma-4-31b-it` | Quality fallback — dense model, stronger reasoning and tool use |
 | 4 | `cerebras` | `gpt-oss-120b` | Fallback — account quota dependent; override with `CEREBRAS_MODEL` |
 
-A provider is only added to the active client list if its API key is present in the environment. Missing-key providers are silently skipped at startup.
+Hosted providers that require credentials are silently skipped at startup when their API key is missing.
+
+Set `GROQ_REASONING_EFFORT` to `low`, `medium`, or `high` to tune the configured Groq GPT-OSS 20B or 120B, Qwen 3.8 27B, or Muse Spark Open model. An unset or invalid value uses the provider default. When an effort is configured for Qwen, Groq returns reasoning separately from answer text so the model can continue using native tools and the browser can show thinking progress. The setting applies to every Groq completion call, including evaluation runs, retries, and tool follow-ups. Other providers and model IDs keep their existing request format. [Groq reasoning options](https://console.groq.com/docs/reasoning)
+
+Set `GROQ_FALLBACK_MODEL=openai/gpt-oss-20b` to try a second Groq model after the primary Groq route is unavailable. The option defaults to empty and uses the existing `GROQ_API_KEY`. An identical model ID is ignored. The second route has its own model cooldown and can finish a tool turn with the completed results. It honors the same reasoning effort and keeps both Groq routes in the same startup hedge pool. This can help with model-specific throttling. An account-wide limit or outage can affect both. [Groq rate limits](https://console.groq.com/docs/rate-limits)
+
+To use a local OpenAI-compatible Chat Completions server as a final fallback in either mode, set `AGENT_LOCAL_BASE_URL` (including `/v1` where the server requires it) and `AGENT_LOCAL_MODEL`. The server must be reachable from the agent process. Set `AGENT_LOCAL_API_KEY` if that server uses bearer authentication. The agent sends the normal messages and tool definitions. The runtime and model must support native tool calls and report `finish_reason="tool_calls"` before the agent dispatches that batch. The local model participates in the same turn affinity and request limits as the other providers. Memory embeddings and background summaries still use their existing services.
 
 The **Gemma 26B summarizer** (`summarizer.summarize_gemma`) is not part of that chain: HTTP calls use `config.GEMINI_API_KEY_FREE_RESOLVED` (from `GEMINI_API_KEY_FREE` or fallback — see table above). That keeps summarization on a separate key/quota when configured.
 
-If all providers are exhausted without success, the server raises `RuntimeError("All providers exhausted")`.
+If no provider can complete a model step, the report lists each provider's outcome and offers up to two suggestions. It distinguishes quota or rate limits, oversized input, billing issues, unavailable providers, and timeouts. It marks providers skipped during cooldown separately and says when the step sent no requests. With no configured providers, it explains how to set up an API key. The report uses short provider names and leaves raw API diagnostics in server logs.
 
-**Provider used** is returned in the API response and shown in the UI as a "via X" tag when the primary is not used.
+Exhaustion during provider selection raises `ProviderExhausted`, a `RuntimeError` subclass. `POST /chat` returns HTTP 500 with the report in `detail`. Streaming sends the report in the existing `error` event and retains completed tool exchanges in history.
+
+An explicit completion token limit is reported as an incomplete reply. Streaming retains any visible partial text and completed tool exchanges. A tool batch cut off by the limit stays unexecuted. The synchronous endpoint returns HTTP 500 with the length-limit detail.
+
+**Provider used** is available in the API response, stream completion event, and latency samples. Chat bubbles omit the provider label.
 
 ### 3.1 Gemini Authentication
 
-All Gemini calls use Google's OpenAI-compatibility endpoint (`/v1beta/openai/`) via `AsyncOpenAI` with the API key as a Bearer token — same pattern as Cerebras and Groq. AI Studio keys (`AIza…`) authenticate this way.
+Gemini chat calls use Google's OpenAI-compatibility endpoint (`/v1beta/openai/`) via `AsyncOpenAI` and authenticate with a bearer token. The native Gemini summarizer and token-count requests send their keys in the `x-goog-api-key` header so URLs in request errors do not carry the key.
 
 > Historical note: an earlier `gemini_client.py` translated to/from the native `/v1beta/models/` REST API (`?key=` param) when AI Studio's `AQ.`-prefix keys could not authenticate via Bearer. That adapter has been removed; if a future key format breaks compat again, reintroduce a thin native client behind a flag rather than silently regressing.
 
@@ -96,6 +144,18 @@ Both `/chat` (non-streaming) and `/chat/stream` (SSE streaming) share the same l
 
 **Streaming tool-call accumulation (`run_stream`):** Some OpenAI-compatible providers (notably Gemini) may reuse the same per-chunk `index` while streaming several different tools in parallel. The server **splits** consecutive distinct **registered** tool names into separate slots and routes `function.arguments` deltas to the matching `tool_call_id` when present, otherwise to the same-index slot whose accumulated arguments are not yet valid JSON — avoiding concatenated names like `workspace_readworkspace_grep` and merged argument blobs across tools.
 
+Some Gemini models return an opaque thought signature alongside a native tool call. Both chat paths send it back with that call when the same model client continues the turn. The signature stays out of persisted history, tool arguments, and other providers' requests.
+
+A streamed tool batch executes only after the provider sends a terminal `tool_calls` finish reason, or an explicit `stop` from a hosted provider. Gemini's OpenAI-compatible endpoint can use `stop` for a complete batch. Every call must have a name and JSON object arguments. An empty argument field is accepted as `{}` after an explicit finish. If a stream ends early or returns invalid arguments, the entire batch is discarded before tool events or execution. Before any visible answer text, the agent can retry that step with a fallback using the original context and all preceding completed tool results.
+
+In non-streaming chat, decoded tool arguments that are valid JSON but are not an object receive a tool error under the original call ID. The agent can continue the turn and correct the call without dispatching the malformed arguments.
+
+A validated `tool_calls` finish lets tools start immediately. While they run, the agent gives trailing usage and stream frames up to 100 ms to arrive, then closes the response before the next model request. A late disconnect does not undo the accepted batch. Hosted batches that report `stop` use the existing end-of-stream path.
+
+Both chat paths reuse a successful `web_search` or `fetch_url` result when the same tool and arguments recur within the current user turn, including after a provider handoff. Parallel duplicates share one request. Each tool call still receives the verbatim result under its own call ID. A different query, prompt, pagination offset, or mode runs independently. Failed, empty, or degraded reads can be retried in later tool steps. Writes, shell commands, and other potentially mutating tools clear the cache, and new user turns start fresh.
+
+Streaming publishes each tool result as it becomes available, including when a later read finishes first in a parallel batch. The model and stored transcript receive the completed batch in the original call order. A batch with a write or other stateful tool still runs sequentially.
+
 **Critical invariant (precise):** For each tool-result message, **every** LLM call in the **same user turn** that runs **after** that message was appended sees the **full, unsummarized** text. In-place summary swaps run **only** when the turn is finishing (no more tool rounds in step 3, or step 4) — **not** between tool iterations. Therefore:
 
 - **Same assistant `tool_calls` batch:** Unchanged — all results from that batch are full on the next `_call`.
@@ -126,7 +186,7 @@ In **streaming mode**, `_ThinkStripper` processes chunks in real-time:
 - Emits `thinking_done` when the `buffering → scanning` transition fires (i.e., the closing tag is received). This is necessary because the model may not emit any visible text token immediately after closing its thinking block — without `thinking_done` the counter would freeze at its last value during the generation gap. The UI reacts by clearing the count label while keeping the animated dots visible, so the indicator remains accurate until the first `text_chunk` arrives and `_hideThinking()` is called.
 - Note: `_ThinkStripper` handles `thought|think|thinking` tags only; `redacted_reasoning` and `redacted_thinking` are only handled post-stream by `_visible_after_think`. Streaming models that emit those longer forms may pass them through raw. (Known limitation.)
 
-Gemini's reasoning is exposed via the OpenAI-compat endpoint as inline `<thinking>` (or equivalent) text in the response, so the same stream stripper handles all providers uniformly.
+When a provider reports native reasoning separately from answer text, the agent surfaces a generic thinking status and keeps the reasoning hidden. After an inline thinking block closes, the UI shows that the answer is being prepared. The agent continues sending periodic progress while either phase waits for the first visible text or a tool call. These updates use the existing status interval and add no inference requests.
 
 ### 4.3 Repair call
 
@@ -147,10 +207,17 @@ The model is instructed to use native API `tool_calls` only — no XML or fenced
 ### 5.1 Memory tools (`tools/memory.py`)
 
 Backed by Mem0 + Qdrant. Qdrant host/port are read from `QDRANT_HOST` / `QDRANT_PORT` env vars (defaulting to `localhost:6333`); prod typically sets `QDRANT_HOST=qdrant` inside docker-compose. `docker-compose.yml` is gitignored because dev/prod topologies differ. Embeddings use the **Gemini Embedding API** (`GEMINI_API_KEY`, model `GEMINI_EMBEDDING_MODEL` defaulting to `models/gemini-embedding-001`, `GEMINI_EMBEDDING_DIMS` default 768). Vectors are stored under collection `MEM0_QDRANT_COLLECTION` (default `agent_memories_gemini` — new name so a prior local 768-d HuggingFace index is not reused). Mem0 uses the **Gemini** LLM provider (`MEM0_LLM_MODEL`, default **Gemma 4 26B MoE** `gemma-4-26b-a4b-it`) for memory extraction/processing — same `GEMINI_API_KEY` as the agent. This avoids Groq free-tier **tokens-per-minute** failures when the extraction prompt is large. Override with `MEM0_LLM_MODEL` (e.g. `gemma-4-31b-it`) if needed. Memory tools run in a worker thread (`asyncio.to_thread`) like `fetch_url` / `web_search` so the async event loop is not blocked during embedding or Qdrant I/O.
-Ambient memory prefetch is enabled by default. Before the first model call of a turn, the agent performs a semantic recall using the current request plus a short tail of the prior assistant response, then injects only results above `MEMORY_PREFETCH_THRESHOLD` (up to `MEMORY_PREFETCH_TOP_K`). The lookup is bounded by `MEMORY_PREFETCH_TIMEOUT_S` (default 1.5 seconds); on timeout or failure the turn continues without ambient memories. Set `MEMORY_PREFETCH_ENABLED=false` when deliberately testing zero-prefetch latency. Explicit memory tools remain available regardless of this setting.
+Ambient memory prefetch is enabled by default. Before the first model call of a turn, the agent makes one semantic search. Its query starts with the current typed request, or attachment text when there is no typed text. The query keeps the beginning and end of long requests within 2,000 characters. When the current text is 400 characters or less, it also keeps up to 400 characters of typed text from the preceding user request so a short follow-up can reuse its topic. It includes up to 200 characters from the preceding assistant reply. Tool calls and tool output stay out of the query. The model receives the original request and attachments in full. Empty queries skip the lookup. The agent injects up to `MEMORY_PREFETCH_TOP_K` semantic results above `MEMORY_PREFETCH_THRESHOLD`. The outer lookup is bounded by `MEMORY_PREFETCH_TIMEOUT_S` (default 1.5 seconds). Set `MEMORY_PREFETCH_ENABLED=false` to skip both ambient reads. Explicit memory tools remain available regardless of this setting.
+
+The user can pin up to four saved memories of up to 500 characters each in the Memories panel. A pin changes metadata on the existing Qdrant record. The text and embedding stay intact. Ambient prefetch reads pinned text directly from Qdrant in parallel with semantic recall and includes it first, deduplicated against matches. The pin read has a 250 ms deadline within the overall prefetch budget. Either read can contribute results when the other fails or times out. This keeps pinned facts available when Gemini embeddings fail and Qdrant is reachable. Unpinning stops automatic inclusion and the memory remains eligible for normal recall. Deleting a memory removes its pin with the record. Pins apply across sessions and the assistant follows current corrections in the conversation.
+
+Mem0 can use an auxiliary Qdrant collection to boost memories that share a query entity. Before that optional work, the agent checks for a matching record in the current memory scope. A missing or empty entity index contributes no boost, so the agent skips its extra embedding calls. Populated indexes and failed checks use the regular Mem0 search. Semantic retrieval and any keyword scoring run as usual. The check reads Qdrant each time so entity records added later can affect the next search.
+
 Explicit memory operations are bounded by `MEMORY_TOOL_TIMEOUT_S` and return a tool error on timeout; the underlying synchronous work may finish in its worker thread.
 
 All memories are stored under the single user ID `"user"`.
+
+The production image installs and checks Mem0's English spaCy pipeline during the build. This keeps the first memory lookup from triggering a model download in the running server. For local memory testing, install the pipeline with `python -m spacy download en_core_web_sm` if it is missing.
 
 | Tool | Description |
 |---|---|
@@ -159,7 +226,11 @@ All memories are stored under the single user ID `"user"`.
 | `list_memories()` | List all memories with IDs and categories. |
 | `delete_memory(memory_id)` | Delete a specific memory by full ID. |
 
-The system prompt instructs the model to use memory to be **maximally helpful generally** — not only teaching: **bias toward `recall`** when any durable context might help (preferences, style, project/environment, continuity, facts worth not re-deriving, teaching depth), **even with some doubt**, while treating **`recall` as cheap** and avoiding **`remember` spam** (durable nuggets only; trivia floods the store). It tells the model to write **`recall` queries** as concrete search-style strings (entities + intent). For **`remember`**, it keeps categories (`user`, `preference`, `fact`, `project`), forbids storing Q&A or transient context, requires **grounded** mastery (no invention), and clarifies **atomicity**: one retrievable unit per call — including **cluster summaries** for related subtopics when that recalls better than fragmenting into many tiny facts — while splitting genuinely separate domains. It frames memory as **tutor notes across sessions** (including after history reset) and encourages **`remember` without being asked** when Zafir clearly shows durable understanding. It encourages **asking a tight familiarity question** when recall is thin but depth matters, then remembering the answer if it should stick.
+Prefetched memories appear as a labeled user-role context block immediately before the current user message. The assistant applies relevant preferences and learning context quietly. It uses targeted `recall` when the user asks for a memory lookup or before asking the user to repeat a needed detail they may have shared. If targeted recall leaves the detail unclear, the assistant asks a focused question. Recall queries name the specific missing fact.
+
+The assistant uses `remember` for durable information grounded in what Zafir says, demonstrates, or asks to save. Each call stores one independently useful fact, preference, project decision, or learning-level note. Related tutoring progress can form one coherent note. The assistant can save demonstrated learning progress proactively and skips transient Q&A and trivia. When familiarity matters and the available evidence is thin, the assistant asks one focused question.
+
+During a turn, `remember` acknowledges text already in prefetched memory, or an identical successful save in the same category, without contacting the store again. Leading and trailing whitespace are ignored for this comparison. The tool call and its acknowledgment still appear in the turn history. An unconfirmed save can be retried. A `delete_memory` call clears the turn's duplicate check because the tool identifies records by ID and the prefetched block contains only text.
 
 If Qdrant is unreachable, memory tool calls fail with an exception caught by the tool executor, which returns the error string to the model.
 
@@ -169,31 +240,39 @@ If Qdrant is unreachable, memory tool calls fail with an exception caught by the
 
 Two tools live here: **`fetch_url`** for retrieving and reading a known URL, and **`web_search`** for discovering URLs when the model has none.
 
-#### 5.2.1 `fetch_url(url, prompt, offset, raw)`
+#### 5.2.1 `fetch_url(url, prompt, offset, raw, evidence)`
 
-Fetches a URL and returns its content.
+Fetches a URL and returns its content. HTML extraction preserves usable HTTP(S) destinations alongside their link text. Relative links resolve against the final page URL after redirects. Extraction omits same-page fragment links, non-web links, and malformed or credential-bearing destinations. It skips destinations longer than 1,024 characters and adds at most 4,000 characters of link annotations per page. Reading a linked page requires a separate tool call.
 
-**Default (summarizer) mode** — when `prompt` is provided and `raw` is not set:
+**Structured extraction** applies when `prompt` is provided at `offset=0` with `raw=False` and `evidence=False`:
 1. Fetch the URL with a browser-like User-Agent
-2. Parse HTML using a custom `_TextExtractor` (strips `script`, `style`, `nav`, `header`, `footer`, `aside`, `noscript` tags; preserves body text with block-level newlines)
-3. Truncate content to 128,000 characters if needed
-4. Send the full text + the caller's prompt to `summarizer.summarize_gemma` — the shared Gemma 4 26B native-Gemini helper used by both this tool and `_summarize_for_history` (uses `config.GEMINI_API_KEY_FREE_RESOLVED` — see §2)
+2. Parse HTML using `_TextExtractor`, preserving body text, block-level newlines, and link annotations while excluding `script`, `style`, `nav`, `header`, `footer`, `aside`, and `noscript` sections
+3. Truncate the extracted content to 256,000 characters if needed
+4. Send the extracted text and the caller's prompt to the shared Gemma 4 26B summarizer used by `_summarize_for_history` (see §2 for key configuration)
 5. Return the summarizer's extracted/structured response (up to 8,192 output tokens)
 
 The summarizer gives the model exactly what it asked for rather than a raw HTML dump. The prompt should describe what to extract (e.g., "list all albums in chronological order").
 
-**Raw/paginated mode** — when `raw=True` or no prompt given:
-- Returns up to 8,000 characters starting from `offset`
-- Appends a pagination note: `[… N more chars — call fetch_url with offset=M to continue]`
-- The model can call `fetch_url` with an increasing offset to walk through large documents
+**Evidence mode** applies with `evidence=True` at offset zero. Give it a focused prompt with the entity and fact to locate. It returns the complete extracted text if it fits in 8,000 characters. For longer pages it uses the same passage search described below, or returns the first raw chunk with an offset if no passage qualifies. It includes the final source URL and makes no summarizer call. Treat excerpts as partial coverage. Use raw pagination to check a qualification or structured extraction when a broad scan requires more of the page.
 
-**Verification pitfall:** prompt mode exposes the summarizer to up to 128,000 characters of extracted text; raw mode exposes only 8,000 characters per call from a given `offset`. The first raw chunk is often intro/nav/infobox. The system prompt therefore instructs the agent not to treat "fact X missing from the first raw window" as evidence that prompt-mode output was hallucinated — the likelier explanation is that X appears deeper in the page and requires pagination or a second prompt-mode extraction.
+**Raw/paginated mode** applies when `raw=True`, `offset` is positive, or neither a prompt nor evidence mode is supplied. An explicit raw request or positive offset takes precedence over evidence mode.
+- Returns up to 8,000 characters of extracted text, including any retained link annotations, starting from `offset`
+- Appends `[… N more chars — call fetch_url with offset=M to continue in raw mode]` when more text remains
+- After a raw result, including a fallback from failed extraction, pass the advertised offset to continue. The same prompt may be carried forward. Any positive offset skips Gemma extraction even when `raw=False`.
+
+Prompt mode exposes the summarizer to up to 256,000 characters of extracted text. To run a separate structured extraction within that window, use a targeted prompt with `offset=0` and `raw=False`. Use raw pagination to read beyond the extraction window.
 
 The model can always paginate regardless of whether a pagination note is visible. The note exists only as a convenience hint; it is preserved through history summarization specifically so the model doesn't lose track of where it left off.
 
-Retry behavior: up to 4 retries on timeout or connection errors with exponential backoff; up to 3 retries on HTTP 429 (rate limit) with `Retry-After` header respect.
+Fetching allows up to four attempts for transient network errors, HTTP 408, 425, 429, and 5xx. Other HTTP errors return immediately, including access denials and missing pages. The default backoff is 1, 2, and 4 seconds. For HTTP 429 and 503, a valid `Retry-After` in seconds or HTTP-date sets the delay. Backoff has a total budget of 20 seconds per call. If another delay would exceed that budget, the tool returns the error so the agent can try another source.
 
-If the summarizer fails, the tool falls back to raw mode with an explicit note that the result may be incomplete and can require pagination; the failure is also logged.
+Interactive extraction makes one Gemma request with an 8-second network timeout. If extraction raises or yields no visible text, `fetch_url` uses the page text it already fetched. For pages longer than 8,000 extracted characters, the excerpt search takes up to 24 distinct terms from the first 4,000 characters of the explicit prompt, dropping short and common words and generic extraction instructions. It looks for whole terms in the first 512,000 extracted characters.
+
+Passages with more distinct matching terms rank first, with rarer terms breaking ties. URL destinations are ignored for scoring so link paths cannot create matches. A passage with just one distinct term needs a prose-like line containing that term and at most 24 occurrences of the term in the search window. This reduces false matches from isolated menu labels and repeated page vocabulary.
+
+The tool returns up to three non-overlapping excerpts and caps the entire response at 4,000 characters. Each excerpt is a verbatim slice of the same text used for raw pagination, with any retained links in that slice. Excerpts leave room for a following paragraph that may qualify the match. Each edge can extend up to 120 characters to keep a line intact. Lines that extend farther can still be clipped. The result labels the excerpts, gives the final source URL, and reports zero-based, end-exclusive character ranges. Pass an excerpt's start as `offset` to inspect the surrounding source in raw mode.
+
+This lexical search can miss synonyms, inflections, and evidence outside the search window. It evaluates at most one excerpt candidate per 300 characters, and nearby matches may cover the same passage. Short pages and long pages without a qualifying match use the raw fallback and its pagination note when needed. History and title summarization retain their separate background retry behavior.
 
 #### 5.2.2 `web_search(query, max_results=5)`
 
@@ -272,7 +351,7 @@ Accepts a bare video ID (e.g. `dQw4w9WgXcQ`) or any YouTube URL form (watch, you
 **Default (summarizer) mode** — when `prompt` is provided and `raw` is not set:
 1. Fetch the full plain-text transcript via `supadata.Supadata.transcript(url, text=True)`
 2. Truncate to 128,000 characters if needed
-3. Pass the transcript + prompt to `summarizer.summarize_gemma` (same Gemma 4 26B helper as `fetch_url`)
+3. Pass the transcript + prompt to `summarizer.extract_with_gemma` (same single-attempt Gemma 4 26B helper as `fetch_url`)
 4. Return the summarizer's focused response
 
 If the summarizer fails, falls back to raw mode with an explicit note that the transcript may be incomplete (and logs a warning).
@@ -349,12 +428,14 @@ The **cache** is extended with `turn_messages` directly. SQLite stores `turn_mes
 
 ### 6.4 History sent to the model
 
-Every LLM call receives:
+By default, chat model calls receive:
 ```
 [system prompt] + [sanitized history] + [user message] + [tool results so far this turn]
 ```
 
 `_sanitize_history()` is whitelist-based — it keeps only API-safe keys (`role`, `content`, `tool_calls`, `name`, `tool_call_id`) and drops malformed messages. Anything else (stray UI fields, extensions) is silently discarded.
+
+The provider-specific input-limit recovery in §3 can omit older replay history while retaining the active turn intact.
 
 ### 6.5 Tool result summarization
 
@@ -375,7 +456,7 @@ The upshot: **the HTTP response returns the moment the model's final answer is r
 
 **§4.1 ordering guard.** `_apply_finished_summaries` runs only at **turn end** (not between tool rounds), and the summary task never mutates the dict directly. Every in-turn `_call` therefore already sent the raw tool content to the API before any swap. Pinned by `test_raw_tool_content_preserved_even_when_summary_wins_race` and `test_multi_iteration_tools_prior_results_stay_raw_until_turn_end`.
 
-**Pagination note preservation**: For `fetch_url` results, any `[… N more chars — call fetch_url with offset=M to continue]` note in the original output is extracted before summarization and re-appended to the summary. This ensures the model can continue paginating even after the raw content is compressed in history.
+**Pagination note preservation** applies to `fetch_url` notes containing `call fetch_url with offset=M`. The note is retained in the summary or truncated fallback so the model can resume pagination from history.
 
 **Fallback**: If the summarizer raises or returns thinking-only (empty visible) output, the raw content is truncated to 8 000 characters instead. The DB row is never overwritten with an error — the raw-truncated form simply sticks.
 
@@ -412,20 +493,25 @@ Table: `messages` — one row per completed turn.
 |---|---|---|
 | `POST` | `/chat` | Non-streaming chat. Returns `{response, session_id, provider}`. Used by tests; the UI streams exclusively. |
 | `POST` | `/chat/stream` | SSE streaming chat. Yields event objects (see §8.1). |
+| `POST` | `/chat/stream/recover` | Given `{session_id, failed_turn_id}`, stream a synthesis from the latest failed turn's saved tool results. Returns 409 for a busy session or an ineligible turn. |
+| `POST` | `/chat/stream/review` | Given `{session_id, turn_id}`, recheck the latest completed answer using the stronger route and saved context. Returns 409 for a busy session or an ineligible turn. |
 | `POST` | `/chat/stream/cancel` | Cancel an active stream for `session_id`. Returns `{cancelled: bool}`. |
 | `POST` | `/upload` | PDF text extraction (see §13). Returns `{filename, type, content}`. |
 | `GET` | `/sessions` | List all sessions with preview text, turn count (stored turns), and last timestamp. |
 | `GET` | `/sessions/{id}/history` | Display-friendly history for the UI (`get_display_history()`). |
 | `DELETE` | `/sessions/{id}` | Delete a session from cache and SQLite. |
-| `GET` | `/memories` | List all Mem0 memories. |
+| `GET` | `/memories` | List saved memories, including `metadata.ambient_pinned` on pinned records. |
+| `PATCH` | `/memories/{id}` | Set a memory's pin with `{"pinned": true}` or `{"pinned": false}`. Returns the pin state. |
 | `DELETE` | `/memories/{id}` | Delete a memory by ID. |
 | `GET` | `/health` | Returns status plus configured provider/model metadata and whether web search has a key. It does not perform live provider calls. |
-| `GET` | `/latency` | Returns the most recent bounded stream timing samples (first event, first model-visible event, first text, memory completion, tools, provider, total). In-process only; not a metrics database. |
+| `GET` | `/latency` | Returns bounded stream timing samples for the first agent event, first observed model activity, first answer text, memory completion, tools, provider, and total time. Observed model activity can be hidden reasoning, a tool call, or text. Samples stay in process. |
 | `GET` | `/*` | Static files from `static/` (serves the web UI). |
+
+Both chat endpoints accept optional `stronger` (boolean, default `false`). The choice applies to the submitted turn.
 
 ### 8.1 Telegram bot transport (optional)
 
-When `TELEGRAM_BOT_TOKEN` is set, `main.py` starts **long-polling** `getUpdates` in the FastAPI lifespan (`telegram_transport.py`). The bot shares the same SQLite history and `main.complete_chat_turn()` (non-streaming) as `POST /chat`. Production starts Gunicorn with a configurable `GUNICORN_TIMEOUT` (default 90 seconds), which exceeds Telegram's 60-second HTTP long-poll timeout and leaves headroom for slower reasoning/tool turns while retaining worker recycling for genuinely stuck processes.
+When `TELEGRAM_BOT_TOKEN` is set, `main.py` starts **long-polling** `getUpdates` in the FastAPI lifespan (`telegram_transport.py`). The bot shares the browser's SQLite history and streaming agent loop. The `/nuke` command uses `main.complete_chat_turn()`, the same non-streaming path as `POST /chat`. Production starts Gunicorn with a configurable `GUNICORN_TIMEOUT` (default 90 seconds), which exceeds Telegram's 60-second HTTP long-poll timeout and leaves headroom for slower reasoning/tool turns while retaining worker recycling for genuinely stuck processes.
 
 **Access control**: Set `TELEGRAM_ALLOWED_USER_IDS` to a comma-separated list of Telegram **user** IDs (integers). When set, updates from anyone else are ignored (no reply, no LLM call). Uses `message.from.id`, so in groups only allowlisted senders can trigger the bot. When unset, any user who finds the bot can use it—set the allowlist in production.
 
@@ -437,11 +523,11 @@ When `TELEGRAM_BOT_TOKEN` is set, `main.py` starts **long-polling** `getUpdates`
 
 **Per-chat routing**: An in-memory map `(chat_id, thread_key) → active session_id` chooses which `session_id` receives plain text messages. It is **process-local** (lost on restart); sessions on disk remain, and `/sessions` + `/switch` recover them.
 
-**Commands** (text starting with `/`): `/new`, `/sessions`, `/switch` (by **name**: short slug or `default`, or full internal `session_id` if needed), `/nuke` (instructs the model to call `nuke_chat`), `/help`, `/start`. Bot copy shows only the **slug** (or the label **default** for the base session), not the full `tg:…` id.
+**Commands** (text starting with `/`): `/new`, `/sessions`, `/switch` (by **name**: short slug or `default`, or full internal `session_id` if needed), `/stronger <message>` (send that message on the stronger route), `/nuke` (instructs the model to call `nuke_chat`), `/help`, `/start`. Bot copy shows only the **slug** (or the label **default** for the base session), not the full `tg:…` id.
 
 **Transport**: Bot messages use `sendMessage` with **`parse_mode: HTML`**. Incoming user text is still plain. No attachment forwarding from Telegram in this version.
 
-**Live output**: normal chat messages are now streamed to Telegram by creating one placeholder message and updating it with `editMessageText` as chunks arrive. On completion, the edited message becomes the final reply (or a short notice + follow-up full send if the final text exceeds Telegram edit size comfort).
+**Live output**: normal chat messages are streamed to Telegram by creating one placeholder message and updating it with `editMessageText` as chunks arrive. On completion, the edited message becomes the final reply (or a short notice + follow-up full send if the final text exceeds Telegram edit size comfort). If the stream fails, the final Telegram reply includes the error after any partial answer.
 
 **Formatting (model)**: `agent.run(..., output_channel="telegram")` appends a Telegram addendum: plain text style, no markdown emphasis (`**`), no HTML tags, no fenced code, no LaTeX. Server-side send/edit sanitization also strips leaked thought tags (`<thought>/<thinking>/<redacted_*>`) and removes literal `**` before escaping HTML.
 
@@ -454,33 +540,43 @@ until the response is complete.
 | `type` | Fields | Description |
 |---|---|---|
 | `text_chunk` | `text: str` | Incremental visible text from the model |
-| `status` | `stage: str`, optional `elapsed_ms: int` | Request lifecycle status emitted before or during memory/provider work; `waiting` repeats while a provider has not produced its stream yet |
+| `status` | `stage: str`, optional `elapsed_ms: int` | `started` acknowledges the turn. `waiting` repeats while waiting for the provider to start generating. `reasoning` indicates hidden model work before visible output, and `answering` indicates that an inline thinking block closed and the answer is pending. `fallback` signals a provider switch after an interruption before visible text or tool fragments. `quota_wait` means the agent is waiting for a short quota reset before reusing completed tool results. |
 | `memory_prefetch_started` | *(none)* | Ambient memory retrieval has started |
 | `thinking_chars` | `count: int` | Number of thinking chars buffered so far (drives indicator) |
-| `tool_call` | `name: str`, `args: dict` | A tool is about to be called |
-| `tool_result` | `name: str`, `result: str` | Tool execution completed |
-| `cancelled` | *(none)* | Stream was cancelled server-side (via `/chat/stream/cancel`) |
+| `thinking_done` | *(none)* | An inline thinking block closed |
+| `tool_call` | `tool_call_id: str`, `name: str`, `args: dict` | A tool is about to be called |
+| `tool_result` | `tool_call_id: str`, `name: str`, `result: str` | Tool execution completed. Parallel results can arrive out of call order. |
+| `cancelled` | optional `retained: true` | Stream was cancelled server-side. When present, `retained` confirms SQLite saved the interrupted turn. |
 | `done` | `provider: str`, `turn_messages: list` | Turn complete; `turn_messages` is the full history slice |
 | `error` | `detail: str` | Unrecoverable error |
 
 After a successful turn, `main.py` extends the per-session in-memory cache and fills in the **pending** SQLite row via `update_turn_messages` (`_persist_stream_turn` runs in the stream producer’s `finally`, so this still happens if the browser disconnects mid-stream).
 
-**Failed stream persistence:** If the producer raises or `run_stream` yields `{"type":"error",...}` (before a `done` event), the same pending row is still completed. When the error event carries **`turn_messages`** (from `agent.py`: snapshot of the turn including **`tool_calls` / `tool` rows** plus a closing assistant line with streamed visible text and `**Error:** …`), that list is stored verbatim; otherwise `main.py` synthesizes user + `text_chunk` text + error. **User-initiated cancellation** (`/chat/stream/cancel` or task cancel) still **deletes** the pending row so an intentional stop does not clutter history.
+**Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message.
+
+**Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results, conversation context, and the failed turn's stronger selection. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. The completion event follows a successful SQLite write. If recovery fails, is stopped, or the reply cannot be saved, the server releases the reservation so the original failure can be retried. Older rows without the failure marker are displayed normally.
+
+**Recheck with stronger model:** History and successful ordinary stream completions include `reviewable_turn_id` for an eligible answer. This action is available on the latest completed ordinary turn, with or without tool results. It uses the configured stronger route and its usual fallbacks. It reviews the saved answer against the original request, attachments and any stored tool evidence, which can include history summaries. It skips ambient recall and sends no tools. If more verification is needed, the reply says what remains open. SQLite saves the recheck as a separate turn before the server confirms completion. Failure, cancellation, or a failed write releases the recheck reservation and keeps the original answer available.
 
 The UI renders from `turn_messages` on `done` for successful turns; canonical history is `GET /sessions/{id}/history`. After an SSE `error` event, the web client calls `loadHistory()` so the feed matches SQLite (partial streamed text + error line) without orphan optimistic-only bubbles.
 
+The composer keeps its draft while history loads during a session switch. Submission becomes available after the history render, independently of the token-count request. A history response from an older session or stream cannot replace the current reply.
+
 **Server-owned streaming (per session):**
 
-- **Multiple chats**: Any number of sessions may exist in parallel; each `session_id` has its own history and at most **one** active streamed turn at a time. A second `POST /chat/stream` for the same session while a turn is still running **attaches** to that turn’s event queue (duplicate generation is not started).
+- **Multiple chats**: Web sessions may run in parallel, with at most **one** active web producer per `session_id`.
+- **Reattach while active**: A second `POST /chat/stream` with the same message, stronger selection, and ordered attachments (content, type, and filename) subscribes to the active turn. Each response replays events from the beginning, then follows new events in order through EOF. A different payload receives HTTP 409. The browser keeps the draft in the composer and asks the user to retry after the active turn ends.
+- **Replay lifetime**: The producer removes its session from the active registry when it terminates, including when no responses are connected. Existing response iterators can finish draining the turn's events and release the replay buffer as they close. SQLite-backed history remains the source for completed turns.
 - **Client disconnect**: Closing the tab or losing the SSE connection **cancels only the HTTP response handler** for that browser; the background producer keeps running until the turn finishes, errors, or is cancelled via `/chat/stream/cancel`.
-- **Persistence**: A completed, non-cancelled turn is written to SQLite (the pending row is finalized with `turn_messages`) even when no client was connected at completion time (disconnect-safe persistence). **Errored** streams still finalize the pending row with a synthetic user+assistant turn (partial visible output plus `**Error:** …`). Mid-stream partials alone are not stored until the turn ends (success or error).
+- **Persistence**: A successful turn is written to SQLite even when no client was connected at completion time. Failed normal turns persist the available partial output as described above. Failed recovery attempts delete their pending row.
 
 Cancellation semantics:
 
 - `main.py` tracks one active streaming producer task per `session_id`.
-- `POST /chat/stream/cancel` calls `task.cancel()` for that session and returns `{cancelled: true}` when a live stream existed.
-- On cancellation, the SSE stream emits `{"type":"cancelled"}` and exits.
-- Cancelled streams are **not** persisted to SQLite/history (pending row removed). **Errored** streams **are** persisted: user message plus any streamed assistant text and an explicit error footer.
+- `POST /chat/stream/cancel` requests cancellation once and returns `{cancelled: true}` while a live stream is stopping.
+- An explicit Stop on a normal chat retains the original input, any visible reply text, and complete tool exchanges that reached the server's stream producer. History ends with **Stopped by user.** and provides the saved work to the next turn. Tools are never replayed on Stop. A call without a result is omitted from the saved trace. Large results use the 8,000-character history limit with a truncation notice and any fetch pagination note. Stopping requires no model request to summarize the saved output.
+- If the chat produced neither visible text nor a completed exchange, Stop deletes its pending row. If Stop interrupted a recovery, the original failed turn stays in history.
+- Attached SSE readers receive `{"type":"cancelled"}` after the producer settles history. Successful retention adds `"retained":true` to that event.
 
 ---
 
@@ -492,7 +588,9 @@ Single-page app (`static/index.html`). All state is managed client-side except c
 
 - **Left sidebar** (sessions panel): session list with preview text and timestamp; switch, create, delete sessions
 - **Center** (chat): message feed + input bar (see §13 for file attach)
-- **Right sidebar** (memories panel): list of all Mem0 memories with per-entry delete
+- **Right sidebar** (memories panel): list saved memories with per-entry pin, unpin, and delete controls
+
+The composer can send the current draft and attachments with the stronger model first. This applies to one submission. Enter and ordinary Send use the server's normal route.
 
 ### 9.2 Message rendering
 
@@ -500,11 +598,9 @@ Single-page app (`static/index.html`). All state is managed client-side except c
 
 **Agent messages**: markdown rendered via Marked.js with `breaks: true, gfm: true`. Before `marked.parse`, `escapeBracketMathDelimitersForMarked()` in `static/index.html` (1) doubles backslashes on `\(` `\)` `\[` `\]` outside fenced code so CommonMark does not strip them to plain brackets, and (2) inside those math segments normalizes broken row breaks: a lone `\` before optional spaces and a newline (Markdown hard break) becomes `\\`, and `\` + spaces before a digit, `(`, or `&` (common mistaken matrix row separator) becomes `\\`. During streaming, KaTeX runs on each repaint so previously-closed math stays rendered while later text is still arriving. LaTeX is rendered via KaTeX `auto-render` with bracket delimiters as the primary style (`\(...\)` inline, `\[...\]` display), with `$...$` tolerated as a compatibility fallback for occasional model slip-ups. Each text segment between tool calls gets its own bubble. Fenced code blocks are syntax-highlighted via **highlight.js** (GitHub theme) and include a per-block **Copy** button (hover-to-reveal on desktop; always visible on mobile) that writes the raw code text to the clipboard.
 
-**Tool steps**: collapsible rows between bubbles. Collapsed: shows direction tag (`>`/`<`), tool name, and a short meta hint (first arg value or result character count). Expanded: shows full args/result (capped at 600 chars display).
+**Tool steps**: collapsible rows between bubbles. Collapsed: shows direction tag (`>`/`<`), tool name, and a short meta hint (first arg value or result character count). Expanded: shows full args/result (capped at 600 chars display). Live tool results appear beneath their matching call using `tool_call_id`.
 
-**Fallback tag**: if `provider` in the `done` event is not `"gemini-gemma4-31b"`, a small italic "via X" label appears above the response bubble.
-
-**Thinking indicator**: animated dots above the bottom bar while the model is generating (1 to 2 to 3 to 2 to 1 dots repeatedly). Shows "received N chars" when thinking blocks are being buffered.
+**Thinking indicator**: animated dots above the bottom bar. Displays waiting time, thinking progress, and provider switches. Shows "received N chars" while buffering an inline thinking block, then "preparing answer" until visible text or a tool call arrives.
 
 ### 9.3 Streaming rendering
 
@@ -516,6 +612,8 @@ When a `tool_call` event arrives mid-stream:
 3. `agentMd` is reset to `null` so the next `text_chunk` creates a fresh bubble
 
 This guarantees text → tool → text ordering is reflected in the DOM regardless of what arrives when.
+
+If an accepted regular chat stream ends or its body read fails before `done`, `error`, or `cancelled`, the browser shows all received reply text and polls `GET /sessions/{id}/history`. When the turn finishes, it replaces the feed with the saved history, including tool steps. The original submission runs once. The composer remains editable, keeps its draft, and resumes sending after the history renders. An explicit Stop waits briefly for a terminal event, keeps the draft, and skips reconnecting. Switching sessions discards the old poll. A connection failure after a terminal event leaves the terminal result in place. The **Finish from tool results** action uses its own recovery status and history refresh.
 
 ### 9.4 History loading on page load / session switch
 
@@ -529,44 +627,43 @@ Session ID is stored in `localStorage` as `"sid"`. Survives page reloads and bro
 
 ### 9.6 Keyboard shortcuts
 
-Global shortcuts are implemented in `static/index.html` and intentionally work even when focus is in the contenteditable input:
+Web shortcuts are implemented in `static/index.html`:
 
+- `Enter` — send from the input.
+- `Shift + Enter` — insert a newline.
+- `Tab` — focus the input from outside the composer and Memories panel. Inside either area, Tab moves between its controls.
 - `Alt/Option + N` — new session (`newSession()`), then focus input.
-- `Alt/Option + J` — toggle sessions panel.
-- `Alt/Option + K` — toggle memories panel.
-- `Alt/Option + L` — open file picker (`#file-input.click()`).
+- `Alt/Option + M` — delete the current session after confirmation.
+- `Alt/Option + H` — toggle the sessions panel.
+- `Alt/Option + L` — toggle the memories panel.
+- `Alt/Option + O` — open the file picker.
+- `Alt/Option + K` — scroll to the previous user message.
+- `Alt/Option + J` — scroll to the next user message.
 - `Alt/Option + 1..9` — switch to sessions index 1..9 from latest `/sessions` list.
 - `Alt/Option + 0` — switch to sessions index 10.
 
 Guardrails:
 - Browser-native `Cmd/Ctrl` shortcuts are untouched (`Cmd+N`, `Cmd+1`, etc.).
-- Shortcuts are ignored during IME composition and when `Ctrl` or `Cmd` is pressed.
-- Option shortcuts are bound in capture phase and call `preventDefault()` + `stopPropagation()` so handled shortcuts do not insert text in the contenteditable.
+- Option shortcuts work in the input and ignore key presses with `Ctrl` or `Cmd`. They intercept handled keys before the browser inserts text in the input.
 - Session switches (`switchSession`) await history load and then focus the input.
 
 ---
 
 ## 10. System Prompt
 
-The system prompt is stored in `data/system_prompt.md` and read on every LLM call via `_build_system_prompt()` (so edits take effect immediately). The build step assembles three pieces:
+The system prompt is stored in `data/system_prompt.md` and read at the start of each turn via `_build_system_prompt()`. Edits take effect on the next turn. The build step assembles three pieces:
 
-1. `Today's date: {weekday} YYYY-MM-DD` — prepended at request time so the model has a concrete present to reason against its January 2025 training cutoff. This is the structural anchor that makes the Trust & calibration section actually bind: without a known "today", post-cutoff stays abstract and the model's RLHF-trained reflex to disclaim recent info as possible hallucination tends to fire even on tool-grounded data.
+1. `Today's date: {weekday} YYYY-MM-DD` anchors current claims across providers.
 2. The contents of `data/system_prompt.md` — the editable behavioral spec.
 3. A compact **Tool usage** block from `agent._tool_docs()` (native `tool_calls`, **parallel read-only batches** when every call is discovery, one-at-a-time for writes/shell/memory mutations, narrow `workspace_search_replace`, empty-args discipline). Tool **schemas** are still passed separately via `TOOL_SCHEMAS` on the API; the markdown file does not duplicate full schema text.
 
 ### 10.1 Current behavioral directives
 
-The prompt is organized into compact sections so the file stays scannable. Headings (in order):
+Every model step resends the instructions and tool schemas. The shipped prompt concentrates on judgment, evidence, memory and tutoring, workspace workflow, and reply format. Detailed tool parameters belong in their schemas and runtime behavior belongs in this design document.
 
-- **Identity** — personal assistant for Zafir; correct + useful per minute; direct over performed politeness; concise.
-- **Today** — pointer to the injected date line; January 2025 cutoff; post-cutoff facts from tools or chat, not weights.
-- **Trust & calibration** — hallucination vs post-cutoff vs source error; override disclaim reflex on tool/chat data; tools primary not infallible; **`fetch_url` long-page pitfall** (summarizer window vs 8k raw chunks — chunk 0 gaps imply depth/pagination); don't retroactively disclaim past tool-grounded answers.
-- **Quality bar** — calibration, no filler, honesty, no fabrication, verify, finish, reasoning depth, format, self-consistency (one line each).
-- **Response style** — visible outside thinking blocks; Markdown + KaTeX (**`\(...\)` / `\[...\]` only for math**; **`$` in prose OK**; no `$`/`$$` math); native `tool_calls` only; matrix row breaks `\\`.
-- **System context** — multi-turn loop (30 tool iterations), streaming UI, repair if no visible text.
-- **Context, turns, and tool results** — turn boundary; raw tool I/O for all model calls in the same turn; `[history summary of …]` only after the turn; summaries faithful/sparse; pagination hints.
-- **Tool strategy** — subsections: **`fetch_url`** (128k vs 8k, prompt vs raw), **`web_search`**, **`youtube_transcript`** (same prompt/raw pattern as fetch), **memory** (bias toward `recall`; query craft; `remember` atomicity + teaching cluster summaries + ask-when-thin; cleanup), **`nuke_chat`**, **Pyright LSP** (`lsp_go_to_definition`, `lsp_find_references`, `lsp_outline`, `lsp_workspace_symbols` — Python-first; §5.6), **`workspace_grep` / `workspace_read` / `workspace_search_replace`** + **`shell_exec`**, then **sequencing** (multiple **read-only** tool_calls per assistant message allowed; writes/shell one at a time) and **payloads** (intent–action gap, mirror/fill/buffer, failure discipline). Generated `agent._tool_docs()` appends a short **Tool usage** block (native calls, parallel read-only batches, workspace_search_replace narrow edits, empty-args discipline).
-- **Failure handling** — tool errors as data; don't loop blindly.
+The assistant asks for clarification when the answer would change, verifies claims and actions, and teaches at the user's level. On follow-ups, it reuses previously verified evidence and source links when they still answer the question. It rechecks a source when prior evidence lacks a needed detail or the request calls for fresh data, exact wording, or stronger evidence. It applies relevant prefetched memory as described in §5.1. The workspace workflow remains locate, read, edit narrowly, and verify. Math uses bracket delimiters, and the Telegram format addendum remains channel-specific.
+
+The default tests enforce a size budget for the shipped instructions and schemas as a proxy for repeated provider input. The budget does not truncate any prompt, tool definition, history, attachment, or tool result at runtime.
 
 ---
 
@@ -586,7 +683,7 @@ The streaming repair gate now keys on visible content (`visible_parts`), not raw
 
 ## 13. File Uploads
 
-Users can attach files to any message via drag-and-drop onto the chat area or the ⊕ button.
+Users can upload local files through the attachment button or by dragging them into chat. To include an existing server workspace file, use **Attach workspace file** and supply its path relative to the workspace root.
 
 ### 13.1 Supported types
 
@@ -595,8 +692,9 @@ Users can attach files to any message via drag-and-drop onto the chat area or th
 | Images (`image/*`) | `FileReader.readAsDataURL` in browser | No — base64 data URL held in JS state |
 | Text / code files (`text/*` or known extensions) | `FileReader.readAsText` in browser | No — UTF-8 text held in JS state |
 | PDFs (`application/pdf`) | `POST /upload` → `pypdf` extraction → text returned | Yes — pypdf runs server-side |
+| Workspace text | Server reads the selected path on Send | Read during the chat request |
 
-Size cap: **5 MB per file**. Rejected with HTTP 413 at the `/upload` endpoint; enforced client-side for browser-handled types.
+Local uploads have a 5 MB per-file limit. Workspace attachments require UTF-8 text within the workspace and allow up to 64 KiB per file and 128 KiB per request. A missing or invalid path, a non-text file, or a file over these limits returns HTTP 422 before the model is called.
 
 ### 13.2 API contract
 
@@ -608,13 +706,15 @@ Size cap: **5 MB per file**. Rejected with HTTP 413 at the `/upload` endpoint; e
   "session_id": "...",
   "attachments": [
     {"type": "text",  "filename": "foo.py",    "content": "def f(): pass"},
-    {"type": "image", "filename": "shot.png",  "content": "data:image/png;base64,..."}
+    {"type": "image", "filename": "shot.png",  "content": "data:image/png;base64,..."},
+    {"type": "workspace", "filename": "src/handler.py", "content": ""}
   ]
 }
 ```
 
 `main._build_user_content()` converts this to an OpenAI vision-format content list:
 - Text attachments → `{"type": "text", "text": "[File: <name>]\n<content>"}` (prepended before the message)
+- Workspace paths → the same text-part format with a snapshot read by the server. Requests use the workspace root regardless of the persistent shell's current directory. Reconnecting to an active stream with the same request replays that snapshot.
 - Image attachments → `{"type": "image_url", "image_url": {"url": "<data-url>"}}`
 - User's text message → `{"type": "text", "text": "<message>"}` (appended last)
 
@@ -652,12 +752,15 @@ Graceful degradation is tested explicitly — the agent must never crash when an
 
 | Failure mode | Expected behavior | Test |
 |---|---|---|
-| Provider raises retryable error (RateLimit, APIConnection) | Retry 3× with backoff, then move to next provider in chain | `test_provider_fallback_on_retryable_error` |
-| Provider raises `APIError` | Skip immediately to next provider (no retries) | `test_api_error_skips_provider_immediately` |
-| Every provider in the chain fails | `RuntimeError("All providers exhausted")` — `main.py` converts to HTTP 500 | `test_all_providers_exhausted_raises_cleanly` |
+| Provider returns HTTP 429 | Advance after one HTTP request and skip the provider during its cooldown | `test_rate_limit_falls_through_without_sdk_retry` |
+| Provider fails during request setup with a transient error | Advance immediately and keep up to two retries with backoff if needed | `test_chat_tries_fallback_before_transient_retries` |
+| SDK request times out | Advance after one attempt and skip the provider during its cooldown | `test_chat_request_timeout_falls_through_and_cools_down` |
+| Provider raises a non-retryable `APIError` | Advance immediately | `test_api_error_skips_provider_immediately` |
+| Provider stream goes idle | Fall back before model output or surface a timeout and preserve any partial text | `test_stream_idle_timeout_recovers_or_preserves_partial` |
+| Every provider fails or is skipped | A readable report includes each outcome and preserves completed streaming tool results | `test_provider_exhaustion_reports_each_cause`, `test_provider_exhaustion_all_cooldown` |
 | Tool callable raises an exception | Catch and inject `"Error in {tool}: {msg}"` as the tool message; loop continues so the model can react | `test_tool_exception_returned_as_error_string` |
 | Model hallucinates an unknown tool name | Inject `"Unknown tool: {name}"` as the tool message; loop continues | `test_unknown_tool_name_returns_error_string` |
-| `fetch_url` summarizer LLM fails | Fall back to raw paginated text (DESIGN §5.2) | `test_summarizer_failure_falls_back_to_raw` |
+| `fetch_url` summarizer LLM fails or produces no visible text | Return verbatim excerpts when a long page has a qualifying match, otherwise raw paginated text (DESIGN §5.2) | `test_failed_extraction_returns_deep_verbatim_excerpts`, `test_summarizer_failure_falls_back_to_raw` |
 | `youtube_transcript` summarizer LLM fails | Fall back to raw paginated text (DESIGN §5.5) | `test_summarizer_failure_falls_back_to_raw` (youtube) |
 | History summarizer LLM fails | Truncate raw output to 8 000 chars and store that (DESIGN §6.5) | `test_summarize_for_history_truncates_when_llm_raises` |
 | History summarizer returns thinking-only (empty visible) | Same fallback — truncate raw to 8 000 chars | `test_summarize_for_history_truncates_when_summary_is_empty` |

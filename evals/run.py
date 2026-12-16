@@ -43,29 +43,35 @@ async def _run_case(provider: dict, case: dict) -> dict:
         messages.append({"role": "user", "content": f"[Memory — these may help]\n- {memory}"})
     messages.append({"role": "user", "content": case["prompt"]})
 
+    stripper = agent._ThinkStripper()
     started = time.perf_counter()
-    first_event = None
+    first_chunk = None
     first_visible = None
     text_parts: list[str] = []
     tool_calls: list[dict] = []
     error = None
     try:
-        stream = await client.chat.completions.create(
-            model=provider["model"],
-            messages=messages,
-            tools=agent.TOOL_SCHEMAS,
-            tool_choice="auto",
-            stream=True,
-        )
+        request = {
+            "model": provider["model"], "messages": messages, "tools": agent.TOOL_SCHEMAS,
+            "tool_choice": "auto", "stream": True,
+        }
+        if headers := agent._completion_header_overrides(provider["name"]):
+            request["extra_headers"] = headers
+        stream = await agent._create_provider_completion({**provider, "client": client}, request)
         async for chunk in stream:
-            if first_event is None:
-                first_event = time.perf_counter()
+            if first_chunk is None:
+                first_chunk = time.perf_counter()
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
             if delta.content:
                 text_parts.append(delta.content)
-                if first_visible is None:
+                # The live stream stops forwarding text when a tool call begins.
+                if (
+                    first_visible is None
+                    and not (tool_calls or delta.tool_calls)
+                    and stripper.feed(delta.content)
+                ):
                     first_visible = time.perf_counter()
             for tc in delta.tool_calls or []:
                 tool_calls.append({
@@ -74,6 +80,8 @@ async def _run_case(provider: dict, case: dict) -> dict:
                     "name": getattr(tc.function, "name", None),
                     "arguments": getattr(tc.function, "arguments", None),
                 })
+        if first_visible is None and not tool_calls and stripper.finalize():
+            first_visible = time.perf_counter()
     except Exception as exc:  # raw failure belongs in the result artifact
         error = f"{type(exc).__name__}: {exc}"
 
@@ -84,8 +92,8 @@ async def _run_case(provider: dict, case: dict) -> dict:
         "case": case["id"],
         "category": case["category"],
         "rubric": case["rubric"],
-        "ttft_ms": round((first_event - started) * 1000, 1) if first_event else None,
-        "first_visible_ms": round((first_visible - started) * 1000, 1) if first_visible else None,
+        "ttft_ms": round((first_chunk - started) * 1000, 1) if first_chunk is not None else None,
+        "first_visible_ms": round((first_visible - started) * 1000, 1) if first_visible is not None else None,
         "total_ms": round((finished - started) * 1000, 1),
         "text": "".join(text_parts),
         "tool_calls": tool_calls,
