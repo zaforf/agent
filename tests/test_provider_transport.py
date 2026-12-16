@@ -17,26 +17,90 @@ import main
 
 
 @pytest.fixture
+def load_configured_providers(monkeypatch):
+    def load(**overrides):
+        env = {
+            "GEMINI_API_KEY": "test-gemini",
+            "GEMINI_API_KEY_FREE": "test-summarizer",
+            "GEMINI_CHAT_MODEL": None,
+            "GEMINI_CHAT_FALLBACK_MODEL": None,
+            "GROQ_API_KEY": "test-groq",
+            "GROQ_MODEL": "test-groq-model",
+            "CEREBRAS_API_KEY": "test-cerebras",
+        }
+        with monkeypatch.context() as setup:
+            setup.setattr("dotenv.load_dotenv", lambda: None)
+            for name, value in (env | overrides).items():
+                if value is None:
+                    setup.delenv(name, raising=False)
+                else:
+                    setup.setenv(name, value)
+            return runpy.run_path(agent.config.__file__)["PROVIDERS"]
+
+    return load
+
+
+def test_config_loads_gemini_chat_fallback_with_shared_compat_settings(load_configured_providers):
+    providers = load_configured_providers(
+        GEMINI_CHAT_MODEL="gemini-test-primary",
+        GEMINI_CHAT_FALLBACK_MODEL="  gemini-test-fallback  ",
+        GROQ_MODEL="gemini-test-fallback",
+        GROQ_API_KEY="test-gemini",
+    )
+
+    assert [entry["name"] for entry in providers] == [
+        "gemini-chat", "gemini-gemma4-31b", "gemini-gemma4-26b", "cerebras", "groq",
+        "gemini-chat-fallback",
+    ]
+    fallback = providers[-1]
+    assert fallback["model"] == "gemini-test-fallback"
+    assert fallback["api_key"] == providers[0]["api_key"] == "test-gemini"
+    assert fallback["base_url"] == providers[0]["base_url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/openai/"
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"GEMINI_CHAT_FALLBACK_MODEL": ""},
+        {"GEMINI_CHAT_FALLBACK_MODEL": "  \t"},
+        {"GEMINI_CHAT_FALLBACK_MODEL": "gemini-test-fallback", "GEMINI_API_KEY": None},
+        {"GEMINI_CHAT_FALLBACK_MODEL": "gemma-4-26b-a4b-it"},
+        {"GEMINI_CHAT_FALLBACK_MODEL": "gemma-4-31b-it"},
+        {"GEMINI_CHAT_FALLBACK_MODEL": "gemini-test-primary", "GEMINI_CHAT_MODEL": "gemini-test-primary"},
+    ],
+    ids=["unset", "empty", "whitespace", "no-chat-key", "duplicate-26b", "duplicate-31b", "duplicate-primary"],
+)
+def test_config_skips_unconfigured_or_duplicate_gemini_chat_fallback(load_configured_providers, overrides):
+    providers = load_configured_providers(**overrides)
+
+    assert "gemini-chat-fallback" not in [entry["name"] for entry in providers]
+
+
+@pytest.fixture
 def provider_client(monkeypatch, tmp_db):
     sdk_client = openai.AsyncOpenAI
     entries = []
 
-    def install(handler, *, primary_only=False, include_cerebras=False):
+    def install(handler, *, primary_only=False, include_cerebras=False, providers=None):
         def with_mock_transport(**kwargs):
             transport = httpx.MockTransport(handler)
             return sdk_client(http_client=httpx.AsyncClient(transport=transport), **kwargs)
 
-        providers = [
-            {"name": "gemini-gemma4-26b", "model": "test", "api_key": "test", "base_url": "https://primary.test/v1"},
-            {"name": "groq", "model": "test", "api_key": "test", "base_url": "https://fallback.test/v1"},
-        ]
-        if primary_only:
-            providers.pop()
-        if include_cerebras:
-            providers.append({
-                "name": "cerebras", "model": "test", "api_key": "test",
-                "base_url": "https://cerebras.test/v1",
-            })
+        if providers is None:
+            providers = [
+                {"name": "gemini-gemma4-26b", "model": "test", "api_key": "test", "base_url": "https://primary.test/v1"},
+                {"name": "groq", "model": "test", "api_key": "test", "base_url": "https://fallback.test/v1"},
+            ]
+            if primary_only:
+                providers.pop()
+            if include_cerebras:
+                providers.append({
+                    "name": "cerebras", "model": "test", "api_key": "test",
+                    "base_url": "https://cerebras.test/v1",
+                })
         # Use the production client construction without reloading the running agent module.
         with monkeypatch.context() as setup:
             setup.setattr(agent.config, "PROVIDERS", providers)
@@ -69,29 +133,29 @@ def recorded_backoffs(monkeypatch):
     return delays
 
 
-def _sse_chunk(**delta):
+def _sse_chunk(*, model="test", **delta):
     payload = {
         "id": "test",
         "object": "chat.completion.chunk",
         "created": 0,
-        "model": "test",
+        "model": model,
         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
     }
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-def _answer(stream=True):
+def _answer(stream=True, *, model="test"):
     if stream:
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=_sse_chunk(content="Fallback answer.") + b"data: [DONE]\n\n",
+            content=_sse_chunk(model=model, content="Fallback answer.") + b"data: [DONE]\n\n",
         )
     return httpx.Response(200, json={
         "id": "test",
         "object": "chat.completion",
         "created": 0,
-        "model": "test",
+        "model": model,
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "Fallback answer."}, "finish_reason": "stop"}],
     })
 
@@ -339,6 +403,63 @@ def _assert_answer(client, stream, session_id, provider):
         assert response.status_code == 200, response.text
         assert response.json()["provider"] == provider
         assert response.json()["response"] == "Fallback answer."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_configured_gemini_chat_fallback_resumes_tool_step_after_429s(
+    provider_client, load_configured_providers, monkeypatch, stream
+):
+    client, install = provider_client
+    requests = []
+    searches = []
+    memory = "Prefers the accessible entrance."
+    search_result = '  Réception: "South entrance"\nRoute: A\\B\n'
+
+    async def prefetch(_, __):
+        return [memory]
+
+    def search(query):
+        searches.append(query)
+        return search_result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        model = body["model"]
+        if len(requests) == 1:
+            return _lookup(stream)
+        if model == "gemma-4-26b-a4b-it":
+            return _quota_error("5")
+        if model == "test-groq-model":
+            return _quota_error("5", _GROQ_TPM)
+        return _answer(stream, model=model)
+
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=load_configured_providers(GEMINI_CHAT_FALLBACK_MODEL="gemini-test-fallback"))
+
+    _assert_answer(client, stream, "gemini-chat-fallback-tool-step", "gemini-chat-fallback")
+    assert searches == ["Austin"]
+    assert [body["model"] for body in requests] == [
+        "gemma-4-26b-a4b-it", "gemma-4-26b-a4b-it", "test-groq-model", "gemini-test-fallback",
+    ]
+
+    initial, gemma_continuation, groq_continuation, fallback = requests
+    messages = fallback["messages"]
+    assert messages == gemma_continuation["messages"] == groq_continuation["messages"]
+    assert messages[:-2] == initial["messages"]
+    assert fallback["tools"] and fallback["tool_choice"] == "auto"
+    memory_message, _, assistant_call, tool_result = messages[-4:]
+    assert memory_message["role"] == "user" and memory in memory_message["content"]
+    assert assistant_call["role"] == "assistant"
+    assert assistant_call["tool_calls"] == [{
+        "id": "lookup-Austin",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": json.dumps({"query": "Austin"})},
+    }]
+    assert tool_result == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": search_result,
+    }
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
