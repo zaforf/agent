@@ -91,6 +91,8 @@ PROVIDER_API_ERROR_COOLDOWN_S = float(os.environ.get("PROVIDER_API_ERROR_COOLDOW
 PROVIDER_STREAM_INTERRUPT_COOLDOWN_S = float(
     os.environ.get("PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", "10")
 )
+# Limit idle reads while waiting for response headers or the next stream bytes.
+PROVIDER_IDLE_READ_TIMEOUT_S = float(os.environ.get("PROVIDER_IDLE_READ_TIMEOUT_S", "20"))
 # Emit honest SSE progress while a provider is still preparing its stream.
 # This is especially useful for reasoning models whose first chunk contains
 # hidden thinking and may arrive several seconds after the request begins.
