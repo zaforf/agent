@@ -69,8 +69,7 @@ def recorded_backoffs(monkeypatch):
     return delays
 
 
-def _sse_chunk(text, *, tool_calls=None):
-    delta = {"content": text} if tool_calls is None else {"tool_calls": tool_calls}
+def _sse_chunk(**delta):
     payload = {
         "id": "test",
         "object": "chat.completion.chunk",
@@ -86,7 +85,7 @@ def _answer(stream=True):
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=_sse_chunk("Fallback answer.") + b"data: [DONE]\n\n",
+            content=_sse_chunk(content="Fallback answer.") + b"data: [DONE]\n\n",
         )
     return httpx.Response(200, json={
         "id": "test",
@@ -144,7 +143,7 @@ def test_provider_exhaustion_reports_each_cause(provider_client, monkeypatch, ca
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},
-                content=_sse_chunk(None, tool_calls=tool_calls) + b"data: [DONE]\n\n",
+                content=_sse_chunk(tool_calls=tool_calls) + b"data: [DONE]\n\n",
             )
         status, diagnostic = diagnostics[request.url.host]
         return httpx.Response(status, json={"error": {"message": diagnostic}})
@@ -306,7 +305,7 @@ def _lookup(stream, query="Austin"):
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=_sse_chunk(None, tool_calls=[{"index": 0, **call}]) + b"data: [DONE]\n\n",
+            content=_sse_chunk(tool_calls=[{"index": 0, **call}]) + b"data: [DONE]\n\n",
         )
     return httpx.Response(200, json={
         "id": "test",
@@ -641,7 +640,7 @@ def test_stream_idle_timeout_recovers_or_preserves_partial(
 
         async def __aiter__(self):
             if partial:
-                yield _sse_chunk(partial)
+                yield _sse_chunk(content=partial)
             # MockTransport supplies the read exception after the SDK accepts the headers.
             raise httpx.ReadTimeout("", request=self.request)
 
@@ -674,3 +673,226 @@ def test_stream_idle_timeout_recovers_or_preserves_partial(
 
     assert read_timeouts == [7.5] * len(requests)
     assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    ("deadline", "provider", "answer"),
+    [(0.15, "groq", "Fallback answer."), (0, "gemini-gemma4-26b", "Primary answer.")],
+    ids=["enabled", "disabled"],
+)
+def test_first_output_deadline_includes_request_opening(provider_client, monkeypatch, deadline, provider, answer):
+    client, install = provider_client
+    timeline = []
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", deadline, raising=False)
+
+    # Each 100 ms wait fits the 150 ms budget on its own.
+    class DelayedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            timeline.append("primary body read")
+            await asyncio.sleep(0.1)
+            timeline.append("primary output ready")
+            yield _sse_chunk(content="Primary answer.") + b"data: [DONE]\n\n"
+
+    async def handler(request):
+        timeline.append(request.url.host)
+        if request.url.host == "primary.test":
+            await asyncio.sleep(0.1)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=DelayedStream())
+        return _answer()
+
+    install(handler)
+    events = _stream_turn(client, "first-output-opening")
+    next_step = "fallback.test" if deadline else "primary output ready"
+    assert timeline == ["primary.test", "primary body read", next_step]
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == [answer]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == provider
+
+
+def test_first_output_deadline_reuses_raw_tool_result_after_metadata_stall(provider_client, monkeypatch):
+    client, install = provider_client
+    timeline = []
+    request_messages = []
+    tool_queries = []
+    tool_result = "Search results for Austin:\n" + ("  raw evidence π\n" * 600) + "Final source.\n"
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 0.03, raising=False)
+
+    def search(query):
+        tool_queries.append(query)
+        return tool_result
+
+    async def summarize(name, args, user_text, result):
+        timeline.append("summary finished")
+        return "Condensed search results."
+
+    class MetadataStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keep-alive\n\n"
+            yield _sse_chunk(role="assistant")
+            yield b": keep-alive\n\n"
+            timeline.append("primary waiting after metadata")
+            await asyncio.sleep(0.15)
+            timeline.append("primary output ready")
+            yield _sse_chunk(content="Late primary answer.") + b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            timeline.append("primary stream closed")
+
+    def handler(request):
+        request_messages.append(json.loads(request.content)["messages"])
+        timeline.append(request.url.host)
+        if len(request_messages) == 1:
+            return _lookup(stream=True)
+        if request.url.host == "primary.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=MetadataStream())
+        return _answer()
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    monkeypatch.setattr(agent, "_summarize_for_history", summarize)
+    install(handler)
+    events = _stream_turn(client, "first-output-metadata-stall")
+
+    assert timeline == [
+        "primary.test", "summary finished", "primary.test", "primary waiting after metadata",
+        "primary stream closed", "fallback.test",
+    ]
+    assert request_messages[2] == request_messages[1]
+    assert request_messages[2][1:] == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "lookup-Austin", "type": "function",
+            "function": {"name": "web_search", "arguments": json.dumps({"query": "Austin"})},
+        }]},
+        {"role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": tool_result},
+    ]
+    assert tool_queries == ["Austin"]
+    assert any(event.get("stage") == "fallback" for event in events)
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "groq"
+
+
+@pytest.mark.parametrize(
+    "first_delta",
+    [
+        {"content": "Primary "},
+        {"reasoning_content": "Considering the answer."},
+        {"tool_calls": [{
+            "index": 0, "id": "lookup-Austin", "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query":'},
+        }]},
+    ],
+    ids=["text", "reasoning", "tool-fragment"],
+)
+def test_first_output_deadline_stops_at_meaningful_delta(provider_client, monkeypatch, first_delta):
+    client, install = provider_client
+    requests = []
+    tool_queries = []
+    calls_tool = "tool_calls" in first_delta
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 0.03, raising=False)
+
+    def search(query):
+        tool_queries.append(query)
+        return "Search result."
+
+    class StartedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(**first_delta)
+            await asyncio.sleep(0.09)
+            if calls_tool:
+                yield _sse_chunk(tool_calls=[{"index": 0, "function": {"arguments": '"Austin"}'}}])
+            else:
+                yield _sse_chunk(content="answer." if "content" in first_delta else "Primary answer.")
+            yield b"data: [DONE]\n\n"
+
+    def handler(request):
+        requests.append(request.url.host)
+        if request.url.host == "fallback.test":
+            return _answer()
+        if len(requests) == 1:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=StartedStream())
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=_sse_chunk(content="Primary answer.") + b"data: [DONE]\n\n",
+        )
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler)
+    events = _stream_turn(client, "first-output-meaningful")
+
+    assert requests == ["primary.test"] * (2 if calls_tool else 1)
+    assert tool_queries == (["Austin"] if calls_tool else [])
+    assert "".join(event["text"] for event in events if event["type"] == "text_chunk") == "Primary answer."
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "gemini-gemma4-26b"
+
+
+def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_client, monkeypatch):
+    client, install = provider_client
+    requests = []
+    session_id = "stop-before-first-output"
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 3, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.01)
+    body_waiting = asyncio.Event()
+    release_body = asyncio.Event()
+    closed = asyncio.Event()
+
+    class MetadataStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keep-alive\n\n"
+            yield _sse_chunk(role="assistant")
+            body_waiting.set()
+            await asyncio.wait_for(release_body.wait(), timeout=4)
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            closed.set()
+
+    def handler(request):
+        requests.append(request.url.host)
+        if request.url.host == "primary.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=MetadataStream())
+        return _answer()
+
+    async def scenario():
+        waiting_events = []
+        progress = asyncio.Event()
+
+        async def observe_app(scope, receive, send):
+            async def observe_send(message):
+                body = message.get("body", b"")
+                if body_waiting.is_set() and body.startswith(b"data: "):
+                    event = json.loads(body[6:])
+                    if event.get("stage") == "waiting":
+                        waiting_events.append(event)
+                        if len(waiting_events) == 2:
+                            progress.set()
+                await send(message)
+
+            await main.app(scope, receive, observe_send)
+
+        transport = httpx.ASGITransport(app=observe_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            turn = asyncio.create_task(api.post("/chat/stream", json={"message": "hello", "session_id": session_id}))
+            try:
+                await asyncio.wait_for(progress.wait(), timeout=1)
+                assert not closed.is_set()
+                cancel = await asyncio.wait_for(api.post("/chat/stream/cancel", json={"session_id": session_id}), timeout=1)
+                assert cancel.status_code == 200
+                assert cancel.json() == {"cancelled": True}
+                response = await asyncio.wait_for(turn, timeout=1)
+                assert closed.is_set()
+            finally:
+                release_body.set()
+                if not turn.done():
+                    await asyncio.wait_for(turn, timeout=1)
+
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "cancelled"
+        assert db.get_history(session_id) == []
+
+    install(handler)
+    client.portal.call(scenario)
+    assert requests == ["primary.test"]
