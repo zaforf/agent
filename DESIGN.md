@@ -193,13 +193,13 @@ The model can always paginate regardless of whether a pagination note is visible
 
 Retry behavior: up to 4 retries on timeout or connection errors with exponential backoff; up to 3 retries on HTTP 429 (rate limit) with `Retry-After` header respect.
 
-Interactive extraction makes one Gemma request with an 8-second network timeout. If extraction raises or yields no visible text, `fetch_url` uses the page text it already fetched. For pages longer than 8,000 extracted characters it looks for up to 24 whole terms from the explicit prompt, dropping common words and generic extraction instructions. The search is limited to the first 512,000 extracted characters.
+Interactive extraction makes one Gemma request with an 8-second network timeout. If extraction raises or yields no visible text, `fetch_url` uses the page text it already fetched. For pages longer than 8,000 extracted characters it takes up to 24 distinct terms from the first 4,000 characters of the explicit prompt, dropping short and common words and generic extraction instructions. It looks for whole terms in the first 512,000 extracted characters.
 
 Passages with more distinct matching terms rank first, with rarer terms breaking ties. URL destinations are ignored for scoring so link paths cannot create matches. A passage with just one distinct term needs a prose-like line containing that term and at most 24 occurrences of the term in the search window. This reduces false matches from isolated menu labels and repeated page vocabulary.
 
 The tool returns up to three non-overlapping excerpts and caps the entire response at 4,000 characters. Each excerpt is a verbatim slice of the same text used for raw pagination, with any retained links in that slice. Excerpts prefer line boundaries and leave room for a following paragraph that may qualify the match. The result labels the excerpts, gives the final source URL, and reports zero-based, end-exclusive character ranges. Pass an excerpt's start as `offset` to inspect the surrounding source in raw mode.
 
-This lexical search can miss synonyms, inflections, and evidence outside the search window. Excerpts may be incomplete. Short pages and long pages without a qualifying match use the raw fallback and its pagination note when needed. History and title summarization retain their separate background retry behavior.
+This lexical search can miss synonyms, inflections, and evidence outside the search window. It evaluates at most one excerpt candidate per 300 characters, and nearby matches may cover the same passage. Short pages and long pages without a qualifying match use the raw fallback and its pagination note when needed. History and title summarization retain their separate background retry behavior.
 
 #### 5.2.2 `web_search(query, max_results=5)`
 
