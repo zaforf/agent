@@ -492,6 +492,26 @@ _PARALLEL_SAFE_TOOLS: frozenset[str] = frozenset({
     "lsp_definition_for_symbol",
 })
 
+_WEB_READ_TOOLS = frozenset({"web_search", "fetch_url"})
+_WebReadKey = tuple[str, str]
+_WebReadCache = dict[_WebReadKey, str]
+_WEB_READ_INCOMPLETE_PREFIXES = (
+    "error:",
+    "error in ",
+    "error fetching ",
+    "unknown tool:",
+    "no results for ",
+    "(no readable content)",
+    "[fetch_url note: structured page summarization was unavailable",
+    "[fetch_url note: no matching evidence passage found",
+)
+
+
+def _web_read_key(name: str, args: dict) -> _WebReadKey | None:
+    if name in _WEB_READ_TOOLS:
+        return name, json.dumps(args, sort_keys=True, separators=(",", ":"))
+    return None
+
 
 def _tool_batch_parallel_eligible(names: list[str]) -> bool:
     """True when every tool in the batch may run concurrently on the server."""
@@ -514,6 +534,8 @@ def _tool_specs_from_message(msg) -> list[tuple[str, str, dict]]:
 
 async def _run_tool_specs_to_results(
     specs: list[tuple[str, str, dict]],
+    *,
+    web_reads: _WebReadCache | None = None,
 ) -> list[tuple[str, str, dict, str]]:
     """Run tools in model order; parallelize read-only batches when enabled.
 
@@ -522,18 +544,44 @@ async def _run_tool_specs_to_results(
     """
     if not specs:
         return []
+    if web_reads is None:
+        web_reads = {}
+
+    async def execute(name: str, args: dict, key: _WebReadKey | None) -> str:
+        if key is not None and key in web_reads:
+            return web_reads[key]
+        result = await _run_tool_async(name, args)
+        if key is not None:
+            content = result.strip().casefold()
+            if content and not content.startswith(_WEB_READ_INCOMPLETE_PREFIXES):
+                web_reads[key] = result
+        return result
+
     names = [s[1] for s in specs]
     if config.AGENT_PARALLEL_TOOL_CALLS and _tool_batch_parallel_eligible(names):
-        results = await asyncio.gather(
-            *[_run_tool_async(name, args) for _, name, args in specs]
-        )
+        jobs = []
+        job_for_read: dict[_WebReadKey, int] = {}
+        row_jobs = []
+        for _, name, args in specs:
+            key = _web_read_key(name, args)
+            if key is not None and key in job_for_read:
+                row_jobs.append(job_for_read[key])
+                continue
+            row_jobs.append(len(jobs))
+            if key is not None:
+                job_for_read[key] = len(jobs)
+            jobs.append(execute(name, args, key))
+        results = await asyncio.gather(*jobs)
         return [
-            (specs[i][0], specs[i][1], specs[i][2], results[i])
-            for i in range(len(specs))
+            (*spec, results[job_index])
+            for spec, job_index in zip(specs, row_jobs)
         ]
     out: list[tuple[str, str, dict, str]] = []
     for tc_id, name, args in specs:
-        res = await _run_tool_async(name, args)
+        if name not in _PARALLEL_SAFE_TOOLS:
+            # A write or shell command may change a source read earlier in the turn.
+            web_reads.clear()
+        res = await execute(name, args, _web_read_key(name, args))
         out.append((tc_id, name, args, res))
     return out
 
@@ -1113,7 +1161,7 @@ def _tool_docs() -> str:
         "Run writes, shell commands, and memory mutations one at a time.\n"
         "Supply required fields in the tool JSON. Use {} only for tools with no required fields. "
         "For workspace_search_replace use a short, unique snippet read from the file. "
-        "Do not repeat identical failing calls.\n"
+        "Use web evidence already collected in this turn. Do not repeat identical failing calls.\n"
     )
 
 
@@ -1392,6 +1440,7 @@ async def run(
     pending_summaries: list[tuple[dict, asyncio.Task]] = []
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
+    web_reads: _WebReadCache = {}
     preferred_provider = None
 
     for iteration in range(MAX_TOOL_ITERATIONS):
@@ -1453,7 +1502,7 @@ async def run(
             return final, provider_used, messages[turn_start:], pending_summaries
 
         specs = _tool_specs_from_message(msg)
-        rows = await _run_tool_specs_to_results(specs)
+        rows = await _run_tool_specs_to_results(specs, web_reads=web_reads)
         result_blocks: list[dict] = []
         for tc_id, name, args, result in rows:
             log.info("tool-call  %s  %s", name, str(args)[:120])
@@ -1539,6 +1588,7 @@ async def run_stream(
     requests: _ProviderRequests | None = None
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
+    web_reads: _WebReadCache = {}
     preferred_provider = None
 
     iteration = 0
@@ -1725,7 +1775,7 @@ async def run_stream(
                     session_log.log("TOOL_CALL", f"{name}({json.dumps(args)})")
                     yield {"type": "tool_call", "name": name, "args": args}
 
-                rows = await _run_tool_specs_to_results(specs)
+                rows = await _run_tool_specs_to_results(specs, web_reads=web_reads)
                 result_messages = []
                 for tc_id, name, args, result in rows:
                     log.debug("stream: tool_result %s → %.120s", name, result)

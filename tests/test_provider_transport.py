@@ -663,6 +663,100 @@ def test_configured_gemini_chat_fallback_resumes_tool_step_after_429s(
     }
 
 
+_WEB_READ_CASES = [
+    pytest.param("web_search", {"query": "Austin"}, id="search"),
+    pytest.param("fetch_url", {"url": "https://campus.test/entrances", "evidence": True}, id="fetch"),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(("tool", "arguments"), _WEB_READ_CASES)
+def test_reuses_successful_web_read_after_provider_handoff(
+    provider_client, monkeypatch, stream, tool, arguments
+):
+    client, install = provider_client
+    requests = []
+    reads = []
+    evidence = '  Réception: "South entrance"\nRoute: A\\B\n'
+    call_ids = ["primary-read", "fallback-read"]
+
+    def read(**kwargs):
+        reads.append(kwargs)
+        return evidence
+
+    responses = iter([
+        _tool_call_response(stream, call_id=call_ids[0], name=tool, arguments=arguments),
+        _quota_error(None, "Daily quota exceeded"),
+        _tool_call_response(stream, call_id=call_ids[1], name=tool, arguments=arguments),
+        _answer(stream),
+    ])
+
+    def handler(request):
+        requests.append((request.url.host, json.loads(request.content)["messages"]))
+        return next(responses)
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, tool, read)
+    install(handler)
+    session_id = "repeated-web-read"
+    _assert_answer(client, stream, session_id, "groq")
+
+    assert [host for host, _ in requests] == ["primary.test", "primary.test", "fallback.test", "fallback.test"]
+    final_trace = requests[-1][1][-4:]
+    assert requests[-2][1][-2:] == final_trace[:2]
+    history = db.get_history(session_id)
+    assert history[-1] == {"role": "assistant", "content": "Fallback answer."}
+    for trace in (final_trace, history[1:-1]):
+        assert [message["role"] for message in trace] == ["assistant", "tool"] * 2
+        assert [message["tool_calls"][0]["id"] for message in trace[::2]] == call_ids
+        assert trace[1::2] == [
+            {"role": "tool", "name": tool, "tool_call_id": call_id, "content": evidence}
+            for call_id in call_ids
+        ]
+    assert reads == [arguments]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(("tool", "arguments"), _WEB_READ_CASES)
+def test_rereads_web_evidence_on_followup(provider_client, monkeypatch, stream, tool, arguments):
+    client, install = provider_client
+    requests = []
+    reads = []
+    evidence = ["South entrance closes at 8 p.m.\n", "South entrance closes at 6 p.m.\n"]
+    results = iter(evidence)
+    call_ids = ["first-read", "followup-read"]
+
+    def read(**kwargs):
+        reads.append(kwargs)
+        return next(results)
+
+    responses = iter([
+        _tool_call_response(stream, call_id=call_ids[0], name=tool, arguments=arguments),
+        _answer(stream),
+        _tool_call_response(stream, call_id=call_ids[1], name=tool, arguments=arguments),
+        _answer(stream),
+    ])
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        return next(responses)
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, tool, read)
+    install(handler, primary_only=True)
+    session_id = "followup-web-read"
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b")
+    assert reads == [arguments]
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message="Check the entrance again.")
+
+    assert reads == [arguments, arguments]
+    expected = [
+        {"role": "tool", "name": tool, "tool_call_id": call_id, "content": result}
+        for call_id, result in zip(call_ids, evidence, strict=True)
+    ]
+    assert [message for message in requests[2] if message["role"] == "tool"] == expected[:1]
+    for messages in (requests[3], db.get_history(session_id)):
+        assert [message for message in messages if message["role"] == "tool"] == expected
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
 def test_configured_cloudflare_continues_tool_turn(
     provider_client, load_configured_providers, quota_timeline, monkeypatch, stream

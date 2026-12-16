@@ -69,6 +69,127 @@ def test_run_tool_specs_respects_parallel_gate(monkeypatch, names, expect_parall
         assert elapsed >= 0.12, f"sequential wall-clock too low: {elapsed:.3f}s"
 
 
+def test_duplicate_web_reads_share_one_parallel_request_and_keep_order(monkeypatch):
+    calls = []
+
+    async def read(name, args):
+        calls.append((name, args))
+        await asyncio.sleep(0)
+        return f"source page {args['offset']}"
+
+    monkeypatch.setattr(agent, "_run_tool_async", read)
+    monkeypatch.setattr(config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    a = {"url": "https://example.test/guide", "offset": 0}
+    b = {"url": a["url"], "offset": 8_000}
+    duplicate = {"offset": 0, "url": a["url"]}
+    specs = [("initial", "fetch_url", a), ("next", "fetch_url", b), ("again", "fetch_url", duplicate)]
+
+    rows = asyncio.run(agent._run_tool_specs_to_results(specs))
+
+    assert calls == [("fetch_url", a), ("fetch_url", b)]
+    assert rows == [
+        ("initial", "fetch_url", a, "source page 0"),
+        ("next", "fetch_url", b, "source page 8000"),
+        ("again", "fetch_url", duplicate, "source page 0"),
+    ]
+
+
+@pytest.mark.parametrize(("tool", "args", "failure"), [
+    ("web_search", {"query": "campus"}, "Error: web_search HTTP 429"),
+    ("web_search", {"query": "campus"}, "No results for 'campus'."),
+    ("fetch_url", {"url": "https://example.test", "offset": 8_000}, ""),
+    ("fetch_url", {"url": "https://example.test"}, "(no readable content)"),
+    (
+        "fetch_url",
+        {"url": "https://example.test", "prompt": "campus hours"},
+        "[fetch_url note: Structured page summarization was unavailable. Source excerpts follow.]",
+    ),
+])
+def test_failed_web_read_can_retry_on_a_later_step(monkeypatch, tool, args, failure):
+    responses = iter([failure, "verified source"])
+
+    async def read(name, args):
+        return next(responses)
+
+    monkeypatch.setattr(agent, "_run_tool_async", read)
+
+    async def run():
+        reads = {}
+        for call_id, expected in [("first", failure), ("retry", "verified source"), ("repeat", "verified source")]:
+            spec = (call_id, tool, args)
+            rows = await agent._run_tool_specs_to_results([spec], web_reads=reads)
+            assert rows == [(*spec, expected)]
+
+    asyncio.run(run())
+
+
+def test_write_between_same_web_reads_refreshes_the_result(monkeypatch):
+    state = "old content"
+
+    async def execute(name, args):
+        nonlocal state
+        if name == "shell_exec":
+            state = "new content"
+            return "updated"
+        return state
+
+    monkeypatch.setattr(agent, "_run_tool_async", execute)
+    monkeypatch.setattr(config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    args = {"url": "https://example.test/guide"}
+    specs = [
+        ("read", "fetch_url", args),
+        ("write", "shell_exec", {"command": "update-guide"}),
+        ("reread", "fetch_url", args),
+    ]
+
+    rows = asyncio.run(agent._run_tool_specs_to_results(specs))
+
+    assert rows == [
+        (*specs[0], "old content"),
+        (*specs[1], "updated"),
+        (*specs[2], "new content"),
+    ]
+
+
+def test_cancelling_parallel_web_reads_cancels_work_without_caching(monkeypatch):
+    monkeypatch.setattr(config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    specs = [
+        ("first", "web_search", {"query": "campus"}),
+        ("duplicate", "web_search", {"query": "campus"}),
+        ("distinct", "web_search", {"query": "dorms"}),
+    ]
+
+    async def run():
+        started = []
+        cancelled = []
+        both_reads_started = asyncio.Event()
+
+        async def read(name, args):
+            query = args["query"]
+            started.append(query)
+            if query == "dorms":
+                both_reads_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.append(query)
+
+        monkeypatch.setattr(agent, "_run_tool_async", read)
+        reads = {}
+        batch = asyncio.create_task(agent._run_tool_specs_to_results(specs, web_reads=reads))
+        try:
+            await asyncio.wait_for(both_reads_started.wait(), timeout=1)
+        finally:
+            batch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await batch
+        assert not reads
+        assert sorted(started) == ["campus", "dorms"]
+        assert sorted(cancelled) == sorted(started)
+
+    asyncio.run(run())
+
+
 async def _collect_stream(user_msg, history=None):
     events = []
     async for ev in agent.run_stream(user_msg, history or []):

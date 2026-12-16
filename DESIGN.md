@@ -120,6 +120,8 @@ Both `/chat` (non-streaming) and `/chat/stream` (SSE streaming) share the same l
 
 Some Gemini models return an opaque thought signature alongside a native tool call. Both chat paths send it back with that call when the same model client continues the turn. The signature stays out of persisted history, tool arguments, and other providers' requests.
 
+Both chat paths reuse a successful `web_search` or `fetch_url` result when the same tool and arguments recur within the current user turn, including after a provider handoff. Parallel duplicates share one request. Each tool call still receives the verbatim result under its own call ID. A different query, prompt, pagination offset, or mode runs independently. Failed, empty, or degraded reads can be retried in later tool steps. Writes, shell commands, and other potentially mutating tools clear the cache, and new user turns start fresh.
+
 **Critical invariant (precise):** For each tool-result message, **every** LLM call in the **same user turn** that runs **after** that message was appended sees the **full, unsummarized** text. In-place summary swaps run **only** when the turn is finishing (no more tool rounds in step 3, or step 4) — **not** between tool iterations. Therefore:
 
 - **Same assistant `tool_calls` batch:** Unchanged — all results from that batch are full on the next `_call`.
