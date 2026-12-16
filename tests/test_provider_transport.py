@@ -4139,6 +4139,135 @@ def test_startup_hedge_commits_meaningful_secondary_before_tool_dispatch(
         assert "gemini-gemma4-26b" not in agent._provider_cooldowns
 
 
+@pytest.mark.parametrize(("status", "reject_replacement"), [
+    pytest.param(429, False, id="quota"),
+    pytest.param(402, False, id="payment"),
+    pytest.param(401, False, id="authentication"),
+    pytest.param(403, False, id="permission"),
+    pytest.param(404, False, id="unavailable"),
+    pytest.param(429, True, id="one-replacement-limit"),
+])
+def test_startup_hedge_replaces_rejected_backup_before_dispatching_tools(
+    provider_client, load_configured_providers, monkeypatch, status, reject_replacement,
+):
+    client, install = provider_client
+    primary_model = "gemma-startup-primary"
+    answer = "The Austin library closes at 8 p.m."
+    evidence = "Library hours: closes at 8 p.m. Source: https://campus.example/library"
+    timeline = []
+    requests = []
+    primary_reading = asyncio.Event()
+
+    class SlowPrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            primary_reading.set()
+            yield _sse_chunk(reasoning_content="Still thinking.")
+            await asyncio.Future()
+
+        async def aclose(self):
+            timeline.append("close primary")
+
+    def search(query):
+        timeline.append(f"search {query}")
+        return evidence
+
+    async def handler(request):
+        body = json.loads(request.content)
+        model = body["model"]
+        requests.append(body)
+        timeline.append(model)
+        if model == primary_model:
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=SlowPrimaryStream(),
+            )
+        if model == _GROQ_PRIMARY_MODEL:
+            await primary_reading.wait()
+            return httpx.Response(status, json={"error": {"message": "Rejected at request open."}})
+        if model == _GROQ_FALLBACK_MODEL and reject_replacement:
+            return _quota_error(None)
+        if model == _GROQ_FALLBACK_MODEL and body["messages"][-1]["role"] == "user":
+            return _lookup(stream=True)
+        return _answer(answer=answer)
+
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.01)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 2)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_VISIBLE_TIMEOUT_S", 1)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=load_configured_providers(
+        GEMINI_CHAT_MODEL=primary_model, GROQ_MODEL=_GROQ_PRIMARY_MODEL, GROQ_FALLBACK_MODEL=_GROQ_FALLBACK_MODEL,
+    ))
+    events = _stream_turn(client, "startup-hedge-replacement")
+
+    startup = [primary_model, _GROQ_PRIMARY_MODEL, _GROQ_FALLBACK_MODEL, "close primary"]
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == [answer]
+    if reject_replacement:
+        # Cerebras is available, but the next request comes from the normal cascade.
+        assert timeline == [*startup, "gemma-4-26b-a4b-it"]
+        assert (events[-1]["type"], events[-1]["provider"]) == ("done", "gemini-gemma4-26b")
+        return
+
+    assert timeline == [
+        *startup, "search Austin", _GROQ_FALLBACK_MODEL,
+    ]
+    primary, rejected, replacement, followup = requests
+    assert primary["messages"] == rejected["messages"] == replacement["messages"] == followup["messages"][:-2]
+    assistant, result = followup["messages"][-2:]
+    assert assistant["tool_calls"] == [_native_call("lookup-Austin", "web_search", {"query": "Austin"})]
+    assert result == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": evidence,
+    }
+    assert (events[-1]["type"], events[-1]["provider"]) == ("done", "groq-fallback")
+
+
+@pytest.mark.parametrize("backup_outcome", ["thinking-only", "open-timeout"])
+def test_startup_hedge_does_not_replace_thinking_only_or_timed_out_backup(
+    provider_client, load_configured_providers, monkeypatch, backup_outcome,
+):
+    client, install = provider_client
+    primary_model = "gemma-4-26b-a4b-it"
+    thinking = "<thinking>Private fixture reasoning.</thinking>"
+    answer = "Final answer."
+    requests = []
+    primary_closed = asyncio.Event()
+
+    class SlowPrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(reasoning_content="Still thinking.")
+            await asyncio.Future()
+
+        async def aclose(self):
+            primary_closed.set()
+
+    def handler(request):
+        body = json.loads(request.content)
+        model, stream = body["model"], body.get("stream", False)
+        requests.append((model, stream, primary_closed.is_set()))
+        if model == primary_model:
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=SlowPrimaryStream(),
+            )
+        if model == _GROQ_PRIMARY_MODEL and stream:
+            if backup_outcome == "open-timeout":
+                raise httpx.ReadTimeout("Startup backup timed out.", request=request)
+            return _answer(answer=thinking, stream_finish_reason="stop")
+        return _answer(stream, answer=answer)
+
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.01)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 2)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_VISIBLE_TIMEOUT_S", 1)
+    install(handler, providers=load_configured_providers(
+        GROQ_MODEL=_GROQ_PRIMARY_MODEL, GROQ_FALLBACK_MODEL=_GROQ_FALLBACK_MODEL,
+    ))
+    session_id = "startup-hedge-no-replacement"
+    if backup_outcome == "thinking-only":
+        _assert_answer(client, True, session_id, "groq", answer=answer)
+        completion = (_GROQ_PRIMARY_MODEL, False, True)
+    else:
+        _assert_answer(client, True, session_id, "groq-fallback", answer=answer)
+        completion = (_GROQ_FALLBACK_MODEL, True, True)
+    assert requests == [(primary_model, True, False), (_GROQ_PRIMARY_MODEL, True, False), completion]
+
+
 @pytest.mark.parametrize(
     "hidden_deltas",
     [

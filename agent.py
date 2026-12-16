@@ -1541,10 +1541,11 @@ class _ProviderRequests:
 
     async def _start_hedge_candidate(
         self, attempt: _ProviderAttempt, opened_streams: list[_ProviderStream],
-    ) -> tuple[_ProviderStream | None, bool]:
+    ) -> tuple[_ProviderStream | None, bool, bool]:
         opened = await self._request(attempt)
         if opened is None:
-            return None, False
+            rejected = self.outcomes.get(attempt.entry["name"]) in {"quota", "payment", "unavailable"}
+            return None, False, rejected
         opened_streams.append(opened)
         try:
             iterator = aiter(opened.stream)
@@ -1554,13 +1555,13 @@ class _ProviderRequests:
             # A repair candidate is already at EOF. Some SDK iterators can be
             # entered again, so replay only the retained prefix in that case.
             opened.prefetched = (initial, iterator if ready else None)
-            return opened, ready
+            return opened, ready, False
         except (APIError, httpx.TransportError, TimeoutError, ValueError, TypeError, AttributeError) as error:
             self.record_stream_interruption(opened.provider, error)
             log.info("provider=%s interrupted during startup: %s", opened.provider, type(error).__name__)
             await _close_provider_stream(opened.stream)
             opened_streams.remove(opened)
-            return None, False
+            return None, False, False
 
     def record_stream_interruption(self, provider: str, error: Exception) -> None:
         self.outcomes[provider] = _provider_error_reason(error)
@@ -1591,21 +1592,34 @@ class _ProviderRequests:
         try:
             try:
                 await asyncio.wait(tasks, timeout=delay)
+                initial_backup = None
                 if not first.done() and (backup := self._independent_fallback(primary)) is not None:
-                    tasks.append(asyncio.create_task(self._start_hedge_candidate(backup, opened_streams)))
+                    initial_backup = asyncio.create_task(self._start_hedge_candidate(backup, opened_streams))
+                    tasks.append(initial_backup)
                 pending = set(tasks)
                 while pending and winner is None:
                     done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    backup_rejected = False
                     # Iteration order breaks ties in favor of the first provider.
                     for task in tasks:
                         if task not in done:
                             continue
-                        candidate, ready = task.result()
+                        candidate, ready, rejected = task.result()
                         if ready:
                             winner = candidate
                             break
                         if candidate is not None and (task is first or repair_candidate is None):
                             repair_candidate = candidate
+                        if task is initial_backup:
+                            backup_rejected = rejected
+                    # The rejected backup has ended. Refill its slot once while
+                    # the still-running primary remains eligible to win.
+                    if winner is None and backup_rejected and not first.done():
+                        replacement = self._independent_fallback(primary)
+                        if replacement is not None:
+                            task = asyncio.create_task(self._start_hedge_candidate(replacement, opened_streams))
+                            tasks.append(task)
+                            pending.add(task)
                 if winner is None:
                     winner = repair_candidate
             finally:
