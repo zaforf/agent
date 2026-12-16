@@ -430,6 +430,13 @@
       gap: 8px;
       align-items: center;
     }
+    #send-status {
+      max-width: 720px;
+      margin: 0 auto;
+      color: var(--text-2);
+      font-size: 13px;
+    }
+    #send-status:not(:empty) { margin-bottom: 6px; }
 
     #input {
       flex: 1;
@@ -685,6 +692,7 @@
   </div>
   <div id="bar-wrap">
     <div id="thinking-ind"><span id="thinking-lbl"></span><span id="thinking-dots-txt"></span></div>
+    <div id="send-status" role="status"></div>
     <div id="bar">
       <button class="btn btn-icon" id="btn-sessions" onclick="togglePanel('sessions-panel','btn-sessions')" title="Sessions">☰</button>
       <button class="btn btn-icon" id="btn-attach" onclick="document.getElementById('file-input').click()" title="Attach file">+</button>
@@ -911,6 +919,7 @@
   const messagesEl = document.getElementById('messages');
   const input   = document.getElementById('input');
   const sendBtn = document.getElementById('send-btn');
+  const sendStatus = document.getElementById('send-status');
   const tokenText = document.getElementById('token-text');
   let stickToBottom = true;
   let mathRenderTimer = null;
@@ -1227,6 +1236,7 @@
       currentStreamController = null;
     }
     isStreaming = false;
+    sendStatus.textContent = '';
     sendBtn.textContent = 'Send';
     sendBtn.classList.remove('stop-state');
     _hideThinking();
@@ -1243,6 +1253,7 @@
   }
 
   async function newSession() {
+    sendStatus.textContent = '';
     sid = newSid();
     localStorage.setItem('sid', sid);
     await loadHistory();
@@ -1413,18 +1424,13 @@
       return;
     }
 
-    clearInput();
+    const submittedDraft = input.innerHTML;
+    sendStatus.textContent = '';
     _loopNeedsInput = false;
     isStreaming = true;
     sendBtn.textContent = 'Stop';
     sendBtn.classList.add('stop-state');
     _showThinking('');
-
-    const hint = feed.querySelector('.empty-hint');
-    if (hint) hint.remove();
-
-    addUserMsg(text, attachments.map(a => ({ type: a.type, filename: a.filename })));
-    stickToBottom = true;
 
     let agentMd       = null;   // md-content div for the current text segment
     let textBuffer    = '';     // full response text (all segments)
@@ -1461,10 +1467,6 @@
 
     let streamHadError = false;
     try {
-      // Yield so the browser can paint the user bubble before we open the
-      // network stream (otherwise some engines batch layout until after fetch
-      // work starts, which feels like the message appears with the first SSE).
-      await new Promise(requestAnimationFrame);
       const streamController = new AbortController();
       currentStreamController = streamController;
       const res = await fetch('/chat/stream', {
@@ -1473,7 +1475,7 @@
         signal: streamController.signal,
         body:    JSON.stringify({
           message:     text,
-          session_id:  sid,
+          session_id:  streamSid,
           attachments: attachments.map(a => ({
             type:     a.type,
             filename: a.filename,
@@ -1482,11 +1484,22 @@
         }),
       });
 
+      if (sid !== streamSid) return;
+      if (res.status === 409) {
+        _stopLoop();
+        sendStatus.textContent = 'A reply is already running in this session. Wait for it to finish, then send your draft again.';
+        return;
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
         return;
       }
+
+      if (input.innerHTML === submittedDraft) clearInput();
+      feed.querySelector('.empty-hint')?.remove();
+      addUserMsg(text, attachments.map(a => ({ type: a.type, filename: a.filename })));
+      stickToBottom = true;
 
       const reader  = res.body.getReader();
       const decoder = new TextDecoder();

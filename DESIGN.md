@@ -471,7 +471,9 @@ The UI renders from `turn_messages` on `done` for successful turns; canonical hi
 
 **Server-owned streaming (per session):**
 
-- **Multiple chats**: Any number of sessions may exist in parallel; each `session_id` has its own history and at most **one** active streamed turn at a time. A second `POST /chat/stream` for the same session while a turn is still running **attaches** to that turn’s event queue (duplicate generation is not started).
+- **Multiple chats**: Web sessions may run in parallel, with at most **one** active web producer per `session_id`.
+- **Reattach while active**: A second `POST /chat/stream` with the same message and the same ordered attachments (content, type, and filename) subscribes to the active turn. Each response replays events from the beginning, then follows new events in order through EOF. A different payload receives HTTP 409. The browser keeps the draft in the composer and asks the user to retry after the active turn ends.
+- **Replay lifetime**: The producer removes its session from the active registry when it terminates, including when no responses are connected. Existing response iterators can finish draining the turn's events and release the replay buffer as they close. SQLite-backed history remains the source for completed turns.
 - **Client disconnect**: Closing the tab or losing the SSE connection **cancels only the HTTP response handler** for that browser; the background producer keeps running until the turn finishes, errors, or is cancelled via `/chat/stream/cancel`.
 - **Persistence**: A completed, non-cancelled turn is written to SQLite (the pending row is finalized with `turn_messages`) even when no client was connected at completion time (disconnect-safe persistence). **Errored** streams still finalize the pending row with a synthetic user+assistant turn (partial visible output plus `**Error:** …`). Mid-stream partials alone are not stored until the turn ends (success or error).
 
@@ -479,7 +481,7 @@ Cancellation semantics:
 
 - `main.py` tracks one active streaming producer task per `session_id`.
 - `POST /chat/stream/cancel` calls `task.cancel()` for that session and returns `{cancelled: true}` when a live stream existed.
-- On cancellation, the SSE stream emits `{"type":"cancelled"}` and exits.
+- On cancellation, each attached SSE stream emits `{"type":"cancelled"}` and exits.
 - Cancelled streams are **not** persisted to SQLite/history (pending row removed). **Errored** streams **are** persisted: user message plus any streamed assistant text and an explicit error footer.
 
 ---

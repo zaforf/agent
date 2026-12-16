@@ -85,8 +85,46 @@ _background_tasks: set[asyncio.Task] = set()
 
 
 
+class _WebStreamEvents:
+    """Replayable SSE frames for one active web turn."""
+
+    def __init__(self):
+        self.frames: list[str] = []
+        self.changed = asyncio.Event()
+        self.closed = False
+
+    def publish(self, event: dict) -> None:
+        # Freeze the frame before any post-turn summary updates its messages.
+        self.frames.append(f"data: {json.dumps(event)}\n\n")
+        self.changed.set()
+
+    def close(self) -> None:
+        self.closed = True
+        self.changed.set()
+
+    async def subscribe(self):
+        cursor = 0
+        try:
+            yield "data: {\"type\":\"status\",\"stage\":\"started\"}\n\n"
+            while True:
+                if cursor < len(self.frames):
+                    frame = self.frames[cursor]
+                    cursor += 1
+                    yield frame
+                elif self.closed:
+                    return
+                else:
+                    # Producer and readers share an event loop. No suspension occurs
+                    # between checking the cursor, clearing the signal, and waiting.
+                    self.changed.clear()
+                    await self.changed.wait()
+        except asyncio.CancelledError:
+            # Disconnecting this reader leaves the producer and other readers running.
+            return
+
+
 class _StreamTurnState:
-    """Server-owned lifecycle for one streaming turn per session."""
+    """Server-owned lifecycle for a streaming turn."""
 
     def __init__(
         self,
@@ -96,6 +134,7 @@ class _StreamTurnState:
         pending_row_id: int,
         *,
         user_content: "str | list | None" = None,
+        web_events: _WebStreamEvents | None = None,
     ):
         self.session_id = session_id
         self.req_message = req_message
@@ -103,6 +142,7 @@ class _StreamTurnState:
         self.pending_row_id = pending_row_id
         self.user_content = user_content if user_content is not None else req_message
         self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        self.web_events = web_events
         self.turn_messages: list[dict] = []
         self.pending: list[tuple[dict, asyncio.Task]] = []
         self.full_response = ""
@@ -113,6 +153,12 @@ class _StreamTurnState:
         self.completed = False
         self.was_cancelled = False
         self.task: asyncio.Task | None = None
+
+    def publish(self, event: dict) -> None:
+        if self.web_events is None:
+            self.queue.put_nowait(event)
+        else:
+            self.web_events.publish(event)
 
 
 _active_stream_turns: dict[str, _StreamTurnState] = {}
@@ -189,7 +235,7 @@ async def _run_stream_turn(
     *,
     output_channel: str = "default",
 ) -> None:
-    """Background producer: runs agent stream, queues SSE events, persists on completion."""
+    """Run the agent, publish events, and persist on completion."""
     started = asyncio.get_running_loop().time()
     timing: dict = {
         "session_id": state.session_id,
@@ -237,14 +283,14 @@ async def _run_stream_turn(
                 tms = event.pop("turn_messages", None)
                 if isinstance(tms, list) and tms:
                     state.error_turn_messages = tms
-            await state.queue.put(event)
+            state.publish(event)
     except asyncio.CancelledError:
         state.was_cancelled = True
-        await state.queue.put({"type": "cancelled"})
+        state.publish({"type": "cancelled"})
         raise
     except Exception as e:
         state.abort_detail = str(e)
-        await state.queue.put({"type": "error", "detail": str(e)})
+        state.publish({"type": "error", "detail": str(e)})
     finally:
         with suppress(Exception):
             await _persist_stream_turn(state)
@@ -253,7 +299,8 @@ async def _run_stream_turn(
         timing["total_ms"] = timing["done_ms"]
         telemetry.record(timing)
         state.completed = True
-        await state.queue.put(None)
+        if state.web_events is None:
+            state.queue.put_nowait(None)
 
 def _get_history(session_id: str) -> list[dict]:
     if session_id not in _cache:
@@ -542,50 +589,53 @@ async def chat(req: ChatRequest):
 
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
-    history = _get_history(req.session_id)
     user_content = _build_user_content(req.message, req.attachments)
     display_files = [{"type": a.type, "filename": a.filename} for a in req.attachments]
 
-    # One active producer per session. A new request for same session while one
-    # is running attaches to existing stream events instead of starting duplicate generation.
     state = _active_stream_turns.get(req.session_id)
-    if state is None or state.completed:
+    if state is not None and not state.completed:
+        if (req.message, user_content, display_files) != (
+            state.req_message, state.user_content, state.display_files
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A turn is already running for this session. Wait for it to finish, then retry your message.",
+            )
+    else:
+        history = _get_history(req.session_id)
         # Immediate persistence to ensure durability.
         pending_row_id = db.create_pending_turn(req.session_id, req.message)
+        web_events = _WebStreamEvents()
         state = _StreamTurnState(
             req.session_id,
             req.message,
             display_files,
             pending_row_id,
             user_content=user_content,
+            web_events=web_events,
         )
+
+        def finish_stream(task: asyncio.Task) -> None:
+            if task.cancelled() and not state.completed:
+                # A task cancelled before its first step never runs its finally block.
+                with suppress(Exception):
+                    db.delete_pending_turn(state.pending_row_id)
+                web_events.publish({"type": "cancelled"})
+            if _active_stream_turns.get(state.session_id) is state:
+                _active_stream_turns.pop(state.session_id)
+            state.web_events = None
+            web_events.close()
+
         state.task = asyncio.create_task(_run_stream_turn(state, user_content, history))
         _active_stream_turns[req.session_id] = state
-
-    async def generate():
-        try:
-            # Let the UI confirm that the request is alive before waiting on
-            # memory retrieval or the provider's first token.
-            yield "data: {\"type\":\"status\",\"stage\":\"started\"}\n\n"
-            while True:
-                item = await state.queue.get()
-                if item is None:
-                    break
-                yield f"data: {json.dumps(item)}\n\n"
-        except asyncio.CancelledError:
-            # Client disconnected; generation continues server-side for durability.
-            return
-        finally:
-            # Cleanup finished states.
-            cur = _active_stream_turns.get(req.session_id)
-            if cur is state and state.completed:
-                _active_stream_turns.pop(req.session_id, None)
+        state.task.add_done_callback(finish_stream)
 
     # SSE must reach the browser incrementally.  These headers prevent reverse
     # proxies and response transformers from buffering or rewriting status and
     # token events into an apparently silent request.
+    assert state.web_events is not None
     return StreamingResponse(
-        generate(),
+        state.web_events.subscribe(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
