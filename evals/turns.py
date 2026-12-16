@@ -8,8 +8,11 @@ import math
 import time
 from contextlib import aclosing, suppress
 from datetime import date
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from evals import codex
 
 
 DEFAULT_TIMEOUT_SECONDS = 45
@@ -208,11 +211,16 @@ async def run_suite(
         "client": client,
         "model": selected["model"] if model is None else model,
     }
+    is_codex = provider_name == codex.PROVIDER
+    tool_names = [
+        schema["function"]["name"] for schema in agent.TOOL_SCHEMAS
+        if not is_codex or schema["function"]["name"] in codex.FIXTURE_NAMES
+    ]
     results = {
         "provider": selected["name"],
         "model": provider["model"],
-        "tool_names": [schema["function"]["name"] for schema in agent.TOOL_SCHEMAS],
-        "tool_schema_count": len(agent.TOOL_SCHEMAS),
+        "tool_names": tool_names,
+        "tool_schema_count": len(tool_names),
         "pause_seconds": pause_seconds,
         "timeout_seconds": timeout_seconds,
         "turns": [],
@@ -249,6 +257,9 @@ async def run_suite(
             completions.reset()
             events = agent.run_stream(prompt, history, stronger=selected["name"] == "gemini-stronger")
             row, turn_messages = await _measure(events, completions, timeout_seconds)
+            if is_codex:
+                await completions.completions.reset()
+                row["agent_completion_steps"] = row.pop("completion_calls")
             results["turns"].append({"id": name, "prompt": prompt, **row})
             if row["terminal"]["type"] != "done":
                 break
@@ -257,10 +268,21 @@ async def run_suite(
     return results
 
 
-async def _live(provider_name, *, model, case, pause_seconds, timeout_seconds):
+async def _live(provider_name, *, model, effort, case, pause_seconds, timeout_seconds):
     import agent
 
     try:
+        if provider_name == codex.PROVIDER:
+            with TemporaryDirectory(prefix="agent-codex-eval-") as cwd:
+                async with codex.open_rpc(cwd) as (rpc, workspace):
+                    completions = codex.CodexCompletions(rpc, workspace, effort)
+                    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+                    entry = {"name": provider_name, "model": model or codex.DEFAULT_MODEL, "client": client}
+                    with patch.object(agent, "_clients", [entry]):
+                        result = await run_suite(
+                            provider_name, case=case, pause_seconds=pause_seconds, timeout_seconds=timeout_seconds,
+                        )
+                    return {**result, "reasoning_effort": effort}
         return await run_suite(
             provider_name, model=model, case=case,
             pause_seconds=pause_seconds, timeout_seconds=timeout_seconds,
@@ -275,6 +297,8 @@ def main():
     parser.add_argument("--live", action="store_true", required=True, help="Opt in to provider inference")
     parser.add_argument("--provider", required=True, help="One configured provider name")
     parser.add_argument("--model", type=str.strip, help="Override the model on the selected provider")
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="low",
+                        help="Reasoning effort for codex-app-server")
     parser.add_argument("--case", choices=PROMPTS, help="Measure one turn with fixed prior history")
     parser.add_argument(
         "--pause-seconds", type=float, default=0, help="Wait between completed turns"
@@ -295,11 +319,13 @@ def main():
     logging.disable(logging.CRITICAL)
     try:
         result = asyncio.run(_live(
-            args.provider, model=args.model, case=args.case,
+            args.provider, model=args.model, effort=args.effort, case=args.case,
             pause_seconds=args.pause_seconds, timeout_seconds=args.timeout_seconds,
         ))
     except ValueError:
         parser.error("Check the selected provider and its configuration.")
+    except codex.CodexEvalError as exc:
+        parser.exit(1, f"{exc}\n")
     except Exception as exc:
         parser.exit(1, f"Eval setup failed ({type(exc).__name__}).\n")
 

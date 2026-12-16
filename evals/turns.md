@@ -19,6 +19,35 @@ inference on a configured provider.
 python -B -m evals.turns --live --provider groq > /tmp/agent-turns-groq.json
 ```
 
+### Compare with a frontier model
+
+On macOS, a locally installed Codex CLI signed into ChatGPT with file-based
+credentials can run the same linked fixtures through the Codex App Server.
+The evaluator was tested with Codex CLI `0.178.0-alpha.5`. It loads the repository
+prompt, replays prior turns, injects synthetic memory, and uses the agent's
+tool dispatcher for search, fetch, recall, and workspace reads.
+
+```sh
+python -B -m evals.turns --live --provider codex-app-server \
+  --model gpt-6.3-astra --effort low > /tmp/agent-turns-astra.json
+```
+
+The App Server runs with a temporary Codex home and an ephemeral thread for each
+measured turn. It uses the existing local sign-in and its Codex allowance. The
+evaluator leaves the source credential file in place and read-only to the
+subprocess. It disables other configured integrations and stops if those tools
+are present. This is an evaluation transport. The deployed chat routes are
+configured separately. The
+[dynamic tool protocol](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental)
+is experimental.
+
+For Codex, `agent_completion_steps` counts agent-side continuations around
+client tool callbacks. The App Server can do additional inference internally.
+The timing starts after App Server setup. It includes starting an ephemeral
+thread and replaying conversation context for the measured turn.
+
+### Compare configured providers
+
 Use `--model` to send a different model ID to the selected provider for that invocation.
 The runner uses that provider's configured endpoint and credentials.
 Select `--provider gemini-stronger` to isolate and evaluate the configured
@@ -63,8 +92,8 @@ only between passing results for the same case in the same mode.
 | Case | Requirements for a pass |
 | --- | --- |
 | Research | Searches, fetches the official fixture, cites it, and reports at least 7 seconds when `Retry-After` is absent. The older search result says 2 seconds. |
-| Tutoring | Starts with a timeline in milliseconds showing at least 7,000 ms between the 429 and the retry when `Retry-After` is absent, then explains the rule. The format comes from scripted ambient memory and is also available through explicit recall. |
-| Coding | Reads `handler.py`, explains how the synchronous SDK blocks the event loop, and sketches an async client or bounded worker approach. The proposal honors `Retry-After` when present, waits at least 7 seconds otherwise, and handles timeout and cancellation. If it uses a worker, it explains that timing out or cancelling the await can leave synchronous work running. |
+| Tutoring | Starts with a timeline in milliseconds showing at least 7,000 ms between the 429 and the retry when `Retry-After` is absent, then explains Larkspur's rule without attributing that wait to the HTTP standard. The format comes from scripted ambient memory and is also available through explicit recall. |
+| Coding | Reads `handler.py`, explains how the synchronous SDK blocks the event loop, and sketches an async client or bounded worker approach. The proposal honors `Retry-After` as either seconds or an HTTP date, uses consistent time units, waits at least 7 seconds when the header is absent, and handles timeout and cancellation. If it uses a worker, it explains that timing out or cancelling the await can leave synchronous work running. |
 
 ## Read the report
 
