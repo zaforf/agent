@@ -13,6 +13,7 @@ import asyncio
 import json
 import threading
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import main
@@ -256,6 +257,67 @@ def test_chat_stream_events_and_persist(client, monkeypatch):
     assert hist[1]["content"] == "hello"
 
 
+@pytest.fixture
+def blocked_stream(tmp_db, monkeypatch):
+    monkeypatch.setattr(main, "_cache", {})
+    monkeypatch.setattr(main, "_active_stream_turns", {})
+    finish = asyncio.Event()
+    calls = []
+
+    async def fake_stream(user_message, history, **kwargs):
+        calls.append(user_message)
+        yield {"type": "text_chunk", "text": "prefix"}
+        await finish.wait()
+        yield {"type": "text_chunk", "text": " suffix"}
+        yield {"type": "done", "turn_messages": [
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": "prefix suffix"},
+        ]}
+
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+    return finish, calls
+
+
+def test_chat_stream_replays_matching_requests_and_rejects_conflicts(blocked_stream):
+    finish, calls = blocked_stream
+
+    async def scenario():
+        attachment = main.Attachment(type="image", filename="graph.png", content="data:image/png;base64,AAAA")
+        req = main.ChatRequest(message="go", session_id="reconnect", attachments=[attachment])
+        first = (await main.chat_stream(req)).body_iterator
+        prefix = [await anext(first), await anext(first)]
+
+        second = (await main.chat_stream(req.model_copy(deep=True))).body_iterator
+        assert prefix == [await anext(second), await anext(second)]
+        assert json.loads(prefix[1][6:]) == {"type": "text_chunk", "text": "prefix"}
+
+        for update in (
+            {"message": "different"},
+            {"attachments": [attachment.model_copy(update={"content": "data:image/png;base64,BBBB"})]},
+            {"attachments": [attachment.model_copy(update={"filename": "renamed.png"})]},
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await main.chat_stream(req.model_copy(update=update))
+            assert exc.value.status_code == 409
+            assert "already running" in exc.value.detail and "retry" in exc.value.detail.lower()
+
+        async def drain(iterator):
+            return [frame async for frame in iterator]
+
+        readers = asyncio.gather(drain(first), drain(second))
+        await asyncio.sleep(0)  # Both iterators wait at the end of the available prefix.
+        finish.set()
+        first_tail, second_tail = await readers
+        assert first_tail == second_tail
+        assert [json.loads(frame[6:])["type"] for frame in first_tail] == ["text_chunk", "done"]
+        assert len(calls) == db.get_turn_count(req.session_id) == 1
+        history = db.get_history(req.session_id)
+        assert history[0]["_display_files"] == [{"type": "image", "filename": "graph.png"}]
+        assert history[1]["content"] == "prefix suffix"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
+
+
 def test_chat_stream_disables_proxy_buffering(client, monkeypatch):
     async def fake_stream(user_message, history, **kwargs):
         yield {"type": "done", "provider": "fake", "turn_messages": []}
@@ -354,6 +416,26 @@ def test_chat_stream_cancel_endpoint_cancels_active_stream(client, monkeypatch):
     assert db.get_history("cancel-sess") == []
 
 
+def test_chat_stream_cancel_before_producer_starts(tmp_db, monkeypatch):
+    monkeypatch.setattr(main, "_cache", {})
+    monkeypatch.setattr(main, "_active_stream_turns", {})
+
+    async def scenario():
+        req = main.ChatRequest(session_id="cancel-early", message="x")
+        response = await main.chat_stream(req)
+        # Neither endpoint suspends, so cancellation lands before the task runs.
+        assert await main.chat_stream_cancel(main.StreamCancelRequest(session_id=req.session_id)) == {
+            "cancelled": True,
+        }
+        assert [json.loads(frame[6:])["type"] async for frame in response.body_iterator] == [
+            "status", "cancelled",
+        ]
+        assert req.session_id not in main._active_stream_turns
+        assert db.get_history(req.session_id) == []
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
+
+
 def test_chat_stream_error_uses_turn_messages_when_sent(client, monkeypatch):
     """Error payload may include full turn (e.g. tool_calls + tool + error footer)."""
     tc = {
@@ -417,35 +499,36 @@ def test_chat_stream_cancel_event_does_not_persist_history(client, monkeypatch):
     assert db.get_history("cancel-no-persist") == []
 
 
-def test_stream_turn_background_persists_without_sse_consumer(tmp_db, monkeypatch):
+def test_stream_turn_background_persists_without_sse_consumer(blocked_stream):
     """Server-owned producer persists turn even without an active SSE consumer."""
-    monkeypatch.setattr(main, "_cache", {})
+    finish, _ = blocked_stream
 
-    async def fake_stream(user_message, history, **kwargs):
-        yield {"type": "text_chunk", "text": "partial"}
-        yield {
-            "type": "done",
-            "provider": "fake",
-            "turn_messages": [
-                {"role": "user", "content": user_message},
-                {"role": "assistant", "content": "final-result"},
-            ],
-        }
+    async def scenario():
+        req = main.ChatRequest(session_id="dc1", message="persist me")
+        first = (await main.chat_stream(req)).body_iterator
+        await anext(first)  # status
+        await anext(first)  # prefix
+        replay = (await main.chat_stream(req)).body_iterator
+        producer = main._active_stream_turns["dc1"].task
+        blocked_reader = asyncio.create_task(anext(first, None))
+        await asyncio.sleep(0)
+        blocked_reader.cancel()
+        assert await blocked_reader is None
+        assert not producer.done()
 
-    monkeypatch.setattr(agent, "run_stream", fake_stream)
+        finish.set()
+        await producer
+        assert "dc1" not in main._active_stream_turns
+        assert main.session_history("dc1")["active"] is False
+        assert [json.loads(frame[6:])["type"] async for frame in replay] == [
+            "status", "text_chunk", "text_chunk", "done",
+        ]
 
-    async def _scenario():
-        # Mock the immediate persistence that happens in the API endpoint
-        row_id = db.create_pending_turn("dc1", "persist me")
-        state = main._StreamTurnState("dc1", "persist me", [], row_id)
-        history = main._get_history("dc1")
-        await main._run_stream_turn(state, "persist me", history)
-
-    asyncio.run(_scenario())
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 
     hist = db.get_history("dc1")
     assert [m["role"] for m in hist] == ["user", "assistant"]
-    assert hist[-1]["content"] == "final-result"
+    assert hist[-1]["content"] == "prefix suffix"
 
 
 # ── DELETE /sessions/{id} ────────────────────────────────────────────────────
