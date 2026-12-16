@@ -492,6 +492,7 @@ Table: `messages` — one row per completed turn.
 | `POST` | `/chat` | Non-streaming chat. Returns `{response, session_id, provider}`. Used by tests; the UI streams exclusively. |
 | `POST` | `/chat/stream` | SSE streaming chat. Yields event objects (see §8.1). |
 | `POST` | `/chat/stream/recover` | Given `{session_id, failed_turn_id}`, stream a synthesis from the latest failed turn's saved tool results. Returns 409 for a busy session or an ineligible turn. |
+| `POST` | `/chat/stream/review` | Given `{session_id, turn_id}`, recheck the latest completed answer using the stronger route and saved context. Returns 409 for a busy session or an ineligible turn. |
 | `POST` | `/chat/stream/cancel` | Cancel an active stream for `session_id`. Returns `{cancelled: bool}`. |
 | `POST` | `/upload` | PDF text extraction (see §13). Returns `{filename, type, content}`. |
 | `GET` | `/sessions` | List all sessions with preview text, turn count (stored turns), and last timestamp. |
@@ -552,6 +553,8 @@ After a successful turn, `main.py` extends the per-session in-memory cache and f
 **Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message.
 
 **Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results, conversation context, and the failed turn's stronger selection. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. The completion event follows a successful SQLite write. If recovery fails, is stopped, or the reply cannot be saved, the server releases the reservation so the original failure can be retried. Older rows without the failure marker are displayed normally.
+
+**Recheck with stronger model:** History and successful ordinary stream completions include `reviewable_turn_id` for an eligible answer. This action is available on the latest completed ordinary turn, with or without tool results. It uses the configured stronger route and its usual fallbacks. It reviews the saved answer against the original request, attachments and any stored tool evidence, which can include history summaries. It skips ambient recall and sends no tools. If more verification is needed, the reply says what remains open. SQLite saves the recheck as a separate turn before the server confirms completion. Failure, cancellation, or a failed write releases the recheck reservation and keeps the original answer available.
 
 The UI renders from `turn_messages` on `done` for successful turns; canonical history is `GET /sessions/{id}/history`. After an SSE `error` event, the web client calls `loadHistory()` so the feed matches SQLite (partial streamed text + error line) without orphan optimistic-only bubbles.
 

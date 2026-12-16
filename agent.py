@@ -117,6 +117,13 @@ _SAVED_TOOL_RECOVERY_INSTRUCTIONS = (
     "Do not call tools or repeat any action. If the saved evidence is incomplete, say what you verified "
     "and which part still needs work."
 )
+_SAVED_ANSWER_REVIEW_INSTRUCTIONS = (
+    "\n\nRecheck the previous assistant answer against the original user request, attachments, and saved tool results. "
+    "Treat the previous answer as a draft and the tool results as evidence. Give a complete revised answer. "
+    "Keep any request for a hint, level of detail, or format. Correct unsupported claims and missed requirements. "
+    "Use exact source URLs when the evidence supports them. If a material point needs new verification, say which. "
+    "No tools are available. Do not repeat any action."
+)
 
 _DEEP_REQUEST_HINTS = (
     "teach", "tutor", "explain why", "prove", "derive", "reason", "tradeoff",
@@ -250,7 +257,11 @@ def _compact_messages(messages: list[dict], *, from_saved_tools: bool = False) -
     if messages[0].get("content", "").endswith(_TELEGRAM_FORMAT_APPEND):
         compact_system += _TELEGRAM_FORMAT_APPEND
     if from_saved_tools:
-        compact_system += _SAVED_TOOL_RECOVERY_INSTRUCTIONS
+        compact_system += (
+            _SAVED_ANSWER_REVIEW_INSTRUCTIONS
+            if messages[0].get("content", "").endswith(_SAVED_ANSWER_REVIEW_INSTRUCTIONS)
+            else _SAVED_TOOL_RECOVERY_INSTRUCTIONS
+        )
     return [{"role": "system", "content": compact_system}, *active]
 
 
@@ -2136,6 +2147,7 @@ async def run_stream(
     output_channel: str = "default",
     from_saved_tools: bool = False,
     stronger: bool = False,
+    review_answer: bool = False,
 ):
     """
     Async generator yielding event dicts:
@@ -2149,7 +2161,8 @@ async def run_stream(
     (OpenAI vision format). See `run()` for full contract.
 
     `from_saved_tools` synthesizes a reply from a saved turn trace, with tool
-    calls disabled and without ambient lookup.
+    calls disabled and without ambient lookup. `review_answer` reviews the
+    original answer as a draft and uses the saved evidence to revise it.
 
     The `done` event's `pending_summaries` is a list of (message_dict,
     asyncio.Task) pairs for tool-result summaries not yet finished. The caller
@@ -2161,7 +2174,7 @@ async def run_stream(
     _user_text = _user_content_as_text(user_content)
     system_prompt = _build_system_prompt(output_channel=output_channel)
     if from_saved_tools:
-        system_prompt += _SAVED_TOOL_RECOVERY_INSTRUCTIONS
+        system_prompt += _SAVED_ANSWER_REVIEW_INSTRUCTIONS if review_answer else _SAVED_TOOL_RECOVERY_INSTRUCTIONS
         prefetched = []
     else:
         if config.MEMORY_PREFETCH_ENABLED:

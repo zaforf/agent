@@ -49,7 +49,7 @@ def mock_chat(history, *, truncate_body=False):
             requests.put((self.path, payload))
             if self.path == "/chat/stream/cancel":
                 self.reply("application/json", b'{"cancelled":true}')
-            elif self.path in ("/chat/stream", "/chat/stream/recover"):
+            elif self.path in ("/chat/stream", "/chat/stream/recover", "/chat/stream/review"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 if truncate_body:
@@ -411,6 +411,107 @@ class ReasoningProgressTest(unittest.TestCase):
         self.assertEqual(requests.get(timeout=2), ("/chat/stream/cancel", {
             "session_id": recovery["session_id"],
         }))
+
+    def test_recheck_latest_reply_after_done_keeps_evidence_and_draft(self):
+        page, events, requests = self.open_chat(
+            messages=[
+                {"role": "user", "content": "Earlier question"},
+                {"role": "assistant", "content": "Earlier answer"},
+            ],
+            reviewable_turn_id=41,
+        )
+        recheck = page.get_by_role("button", name="Recheck with stronger model", exact=True)
+        expect(recheck).to_have_count(1)
+        history_loads = []
+        page.on("request", lambda request: history_loads.append(request.url) if request.url.endswith("/history") else None)
+        composer = page.get_by_role("textbox")
+        composer.fill("Latest question")
+        page.get_by_role("button", name="Send", exact=True).click()
+        path, ordinary = requests.get(timeout=2)
+        self.assertEqual(path, "/chat/stream")
+        expect(recheck).to_be_hidden()
+        events.put({"type": "tool_call", "tool_call_id": "lookup", "name": "search", "args": {}})
+        events.put({"type": "tool_result", "tool_call_id": "lookup", "name": "search", "result": "Saved evidence"})
+        events.put({"type": "text_chunk", "text": "Original answer"})
+        events.put({"type": "done", "provider": "ordinary", "reviewable_turn_id": 42})
+        events.put(None)
+        expect(recheck).to_have_count(1)
+        composer.fill("Unsubmitted follow-up")
+        page.locator("#file-input").set_input_files({
+            "name": "draft.txt", "mimeType": "text/plain", "buffer": b"Draft attachment",
+        })
+        expect(composer.locator(".file-chip")).to_have_text("draft.txt")
+        draft = composer.inner_html()
+
+        recheck.press("Enter")
+        self.assertEqual(requests.get(timeout=2), ("/chat/stream/review", {
+            "session_id": ordinary["session_id"], "turn_id": 42,
+        }))
+        self.expect_progress(page, events, status("fallback"), "switching provider")
+        events.put({"type": "text_chunk", "text": "Rechecked answer"})
+        events.put({"type": "done", "provider": "fallback-model"})
+        events.put(None)
+        expect(page.get_by_role("button", name="Send", exact=True)).to_be_enabled()
+        expect(page.locator("#messages .row.user")).to_have_text([
+            "Earlier question", "Latest question", "Recheck with stronger model",
+        ])
+        expect(page.locator("#messages .row.agent")).to_have_text([
+            "Earlier answer", "Original answer", "Rechecked answer",
+        ])
+        expect(page.locator("#messages .row.tool-result")).to_have_count(1)
+        expect(recheck).to_have_count(0)
+        self.assertEqual(composer.inner_html(), draft)
+        self.assertEqual(history_loads, [])
+
+    def test_stop_recheck_discards_only_review_rows(self):
+        page, events, requests = self.open_chat(
+            messages=[
+                {"role": "user", "content": "Latest question"},
+                {"role": "assistant", "content": "Original answer"},
+            ],
+            reviewable_turn_id=42,
+        )
+        composer = page.get_by_role("textbox")
+        composer.fill("Unsubmitted follow-up")
+        recheck = page.get_by_role("button", name="Recheck with stronger model", exact=True)
+        recheck.click()
+        _, review = requests.get(timeout=2)
+        events.put({"type": "text_chunk", "text": "Partial review"})
+        expect(page.get_by_text("Partial review", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Stop", exact=True).click()
+        self.assertEqual(requests.get(timeout=2), ("/chat/stream/cancel", {
+            "session_id": review["session_id"],
+        }))
+        events.put({"type": "cancelled"})
+        expect(page.get_by_role("status")).to_have_text("Recheck stopped.")
+        expect(recheck).to_be_visible()
+        expect(page.locator("#messages .row.user")).to_have_text(["Latest question"])
+        expect(page.locator("#messages .row.agent")).to_have_text(["Original answer"])
+        expect(composer).to_have_text("Unsubmitted follow-up")
+
+    def test_stale_recheck_refreshes_history_and_reports_unavailability(self):
+        page, _, _ = self.open_chat(
+            messages=[
+                {"role": "user", "content": "Latest question"},
+                {"role": "assistant", "content": "Original answer"},
+            ],
+            reviewable_turn_id=42,
+        )
+        composer = page.get_by_role("textbox")
+        composer.fill("Unsubmitted follow-up")
+        recheck = page.get_by_role("button", name="Recheck with stronger model", exact=True)
+        expect(recheck).to_be_visible()
+        page.route("**/chat/stream/review", lambda route: route.fulfill(status=409, json={}))
+        page.route("**/history", lambda route: route.fulfill(json={"messages": [
+            {"role": "user", "content": "Latest question"},
+            {"role": "assistant", "content": "Original answer"},
+        ]}))
+
+        recheck.click()
+        expect(page.get_by_role("status")).to_have_text("This reply is no longer available to recheck.")
+        expect(recheck).to_have_count(0)
+        expect(page.locator("#messages .row.agent")).to_have_text(["Original answer"])
+        expect(composer).to_have_text("Unsubmitted follow-up")
 
 
 if __name__ == "__main__":

@@ -1235,6 +1235,7 @@
   // ── History ───────────────────────────────────────────────
 
   let historyLoadId = 0;
+  const REVIEW_LABEL = 'Recheck with stronger model';
 
   async function updateTokenCount(isCurrentLoad = () => true) {
     const tokenSid = sid;
@@ -1250,18 +1251,18 @@
     }
   }
 
-  function addRecoveryAction(historySid, failedTurnId) {
+  function addSavedTurnAction(historySid, kind, turnId) {
     const row = document.createElement('div');
-    row.className = 'recovery-action';
+    row.className = 'saved-turn-action';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'btn btn-sm';
-    button.textContent = 'Finish from tool results';
+    button.textContent = kind === 'review' ? REVIEW_LABEL : 'Finish from tool results';
     button.addEventListener('click', () => {
       if (sid !== historySid || row.parentElement !== feed || row.hidden || isStreaming) return;
       _stopLoop();
       _stopRejoinPoll();
-      void streamChat(historySid, { failedTurnId, recoveryAction: row });
+      void streamChat(historySid, { savedTurnAction: { row, kind, turnId } });
     });
     row.appendChild(button);
     feed.appendChild(row);
@@ -1308,7 +1309,9 @@
         _showThinking('waiting for full response');
         _startRejoinPoll();
       } else if (Number.isFinite(data.recoverable_turn_id)) {
-        addRecoveryAction(historySid, data.recoverable_turn_id);
+        addSavedTurnAction(historySid, 'recover', data.recoverable_turn_id);
+      } else if (Number.isInteger(data.reviewable_turn_id)) {
+        addSavedTurnAction(historySid, 'review', data.reviewable_turn_id);
       }
       await scrollToLastAssistantAfterLayout(isCurrentLoad);
       if (isCurrentLoad()) highlightSession();
@@ -1646,10 +1649,13 @@
     return streamChat(streamSid, { text, attachments, submittedDraft: input.innerHTML, stronger });
   }
 
-  async function streamChat(streamSid, { text, attachments, submittedDraft, stronger, failedTurnId, recoveryAction }) {
+  async function streamChat(streamSid, { text, attachments, submittedDraft, stronger, savedTurnAction }) {
     const streamId = ++streamStartId;
-    const recovering = recoveryAction != null;
-    const action = recoveryAction || feed.querySelector('.recovery-action');
+    const fromSavedTurn = savedTurnAction != null;
+    const reviewing = savedTurnAction?.kind === 'review';
+    const action = savedTurnAction?.row || feed.querySelector('.saved-turn-action');
+    const actionName = reviewing ? 'Recheck' : 'Recovery';
+    const actionError = reviewing ? 'Could not recheck the latest reply' : 'Could not finish from saved tool results';
     if (action) action.hidden = true;
     sendStatus.textContent = '';
     _loopNeedsInput = false;
@@ -1707,16 +1713,17 @@
 
     let refreshHistory = false;
     let disconnected = false;
-    let recoverySucceeded = false;
-    let recoveryStatus = '';
+    let savedTurnSucceeded = false;
+    let savedTurnStatus = '';
+    let reviewableTurnId = null;
     try {
-      const res = await fetch(recovering ? '/chat/stream/recover' : '/chat/stream', {
+      const res = await fetch(fromSavedTurn ? `/chat/stream/${savedTurnAction.kind}` : '/chat/stream', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: streamController.signal,
-        body:    JSON.stringify(recovering ? {
-          session_id:     streamSid,
-          failed_turn_id: failedTurnId,
+        body:    JSON.stringify(fromSavedTurn ? {
+          session_id: streamSid,
+          [reviewing ? 'turn_id' : 'failed_turn_id']: savedTurnAction.turnId,
         } : {
           message:     text,
           session_id:  streamSid,
@@ -1730,12 +1737,13 @@
       });
 
       if (!ownsStream()) return;
-      if (recovering && !res.ok) {
+      if (fromSavedTurn && !res.ok) {
         const err = await res.json().catch(() => ({}));
-        recoveryStatus = typeof err?.detail === 'string' ? err.detail :
-          res.status === 409 ? 'This chat changed. Check the latest messages for saved tool results.' :
-          `Could not finish from saved tool results (${res.status}).`;
         refreshHistory = [404, 409, 410].includes(res.status);
+        const unavailable = reviewing ? 'This reply is no longer available to recheck.' :
+          'This chat changed. Check the latest messages for saved tool results.';
+        savedTurnStatus = typeof err?.detail === 'string' && err.detail.trim() ? err.detail :
+          (reviewing ? refreshHistory : res.status === 409) ? unavailable : `${actionError} (${res.status}).`;
         return;
       }
       if (res.status === 409) {
@@ -1760,8 +1768,8 @@
         return;
       }
 
-      if (recovering) {
-        addUserMsg('Finish from saved tool results');
+      if (fromSavedTurn) {
+        addUserMsg(reviewing ? REVIEW_LABEL : 'Finish from saved tool results');
       } else {
         if (input.innerHTML === submittedDraft) clearInput();
         action?.remove();
@@ -1776,12 +1784,12 @@
 
       while (true) {
         const { done, value } = await reader.read().catch(error => {
-          if (!stream.receivedTerminalEvent && (recovering || error?.name === 'AbortError')) throw error;
+          if (!stream.receivedTerminalEvent && (fromSavedTurn || error?.name === 'AbortError')) throw error;
           return { done: true };
         });
         if (!ownsStream()) break;
         if (done) {
-          disconnected = !recovering && !stream.receivedTerminalEvent;
+          disconnected = !fromSavedTurn && !stream.receivedTerminalEvent;
           break;
         }
 
@@ -1857,23 +1865,26 @@
             textBuffer  += event.text;
             _charQueue  += event.text;
             if (_charDrainId === null) _charDrainId = requestAnimationFrame(_drainCharQueue);
-            if (!recovering && _loopMode && textBuffer.includes(_LOOP_STOP_STRING)) {
+            if (!fromSavedTurn && _loopMode && textBuffer.includes(_LOOP_STOP_STRING)) {
               _loopNeedsInput = true;
             }
 
           } else if (event.type === 'done') {
             stream.receivedTerminalEvent = true;
-            if (recovering) recoverySucceeded = true;
+            if (fromSavedTurn) savedTurnSucceeded = true;
             _flushQueue();
             console.debug('[agent] done, provider:', event.provider,
               'response chars:', textBuffer.length);
-            if (!recovering && event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
+            if (!fromSavedTurn && event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
               // nuke_chat resets history server-side; refresh UI from canonical display history
               await loadHistory();
               if (!ownsStream()) break;
               if (document.getElementById('sessions-panel').classList.contains('open')) loadSessions();
               _hideThinking();
               continue;
+            }
+            if (!fromSavedTurn && Number.isInteger(event.reviewable_turn_id)) {
+              reviewableTurnId = event.reviewable_turn_id;
             }
             if (agentMd) {
               agentMd.innerHTML = renderMarkdown(bubbleBuffer);
@@ -1889,8 +1900,8 @@
             stream.receivedTerminalEvent = true;
             _stopLoop();
             _flushQueue();
-            if (recovering) {
-              recoveryStatus = 'Recovery stopped.';
+            if (fromSavedTurn) {
+              savedTurnStatus = `${actionName} stopped.`;
             } else {
               _paintPartialReply();
               const note = document.createElement('div');
@@ -1904,8 +1915,8 @@
           } else if (event.type === 'error') {
             stream.receivedTerminalEvent = true;
             console.error('[agent] error:', event.detail);
-            if (recovering) {
-              recoveryStatus = event.detail || 'Could not finish from saved tool results.';
+            if (fromSavedTurn) {
+              savedTurnStatus = event.detail || `${actionError}.`;
             } else {
               refreshHistory = true;
             }
@@ -1916,16 +1927,16 @@
           break;
         }
       }
-      if (recovering && !recoverySucceeded && !recoveryStatus) {
-        recoveryStatus = 'The recovery stream ended before an answer was ready.';
+      if (fromSavedTurn && !savedTurnSucceeded && !savedTurnStatus) {
+        savedTurnStatus = `The ${actionName.toLowerCase()} stream ended before an answer was ready.`;
         refreshHistory = true;
       }
 
     } catch (e) {
-      if (recovering) {
-        if (!recoverySucceeded && !recoveryStatus) {
+      if (fromSavedTurn) {
+        if (!savedTurnSucceeded && !savedTurnStatus) {
           const cancelled = e?.name === 'AbortError';
-          recoveryStatus = cancelled ? 'Recovery stopped.' : `Could not finish from saved tool results. ${e}`;
+          savedTurnStatus = cancelled ? `${actionName} stopped.` : `${actionError}. ${e}`;
           refreshHistory = !cancelled;
         }
       } else if (ownsStream() && !stream.cancelRequest && e?.name !== 'AbortError') {
@@ -1954,34 +1965,38 @@
       }
       if (stream.cancelRequest && !stream.receivedTerminalEvent) {
         refreshHistory = false;
-        if (recovering) {
-          recoveryStatus = 'Could not confirm that recovery stopped.';
+        if (fromSavedTurn) {
+          savedTurnStatus = `Could not confirm that ${actionName.toLowerCase()} stopped.`;
         } else {
           _paintPartialReply();
           sendStatus.textContent = 'Could not confirm that generation stopped.';
         }
       }
-      if (recovering) {
-        if (recoverySucceeded && !recoveryStatus) {
-          recoveryAction.remove();
+      if (fromSavedTurn) {
+        if (savedTurnSucceeded && !savedTurnStatus) {
+          action.remove();
         } else {
-          // Only the recovery attempt appended rows after the action.
-          while (recoveryAction.nextElementSibling) recoveryAction.nextElementSibling.remove();
-          sendStatus.textContent = recoveryStatus;
+          // Rows after the action belong to this attempt.
+          while (action.nextElementSibling) action.nextElementSibling.remove();
+          sendStatus.textContent = savedTurnStatus;
         }
         if (refreshHistory) {
           await loadHistory({ inBackground: true })
-            .catch(e => console.error('Recovery history refresh failed:', e));
+            .catch(e => console.error(`${actionName} history refresh failed:`, e));
         }
       } else if (refreshHistory) {
         await loadHistory();
+      } else if (reviewableTurnId !== null) {
+        addSavedTurnAction(streamSid, 'review', reviewableTurnId);
+      } else if (stream.receivedTerminalEvent) {
+        action?.remove();
       }
       if (sid !== streamSid || streamId !== streamStartId) return;
       if (action?.parentElement === feed) action.hidden = false;
       input.focus();
       updateTokenCount();
 
-      if (!recovering && _loopMode) {
+      if (!fromSavedTurn && _loopMode) {
         if (_loopNeedsInput) {
           _stopLoop();
           const banner = document.createElement('div');

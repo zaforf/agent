@@ -13,6 +13,8 @@ import asyncio
 import json
 import sqlite3
 import threading
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 from fastapi import HTTPException
@@ -387,6 +389,214 @@ def test_chat_passes_stronger_only_for_selected_turn(client, monkeypatch, path):
         {"role": "user", "content": "third"}, {"role": "assistant", "content": "ok"},
     ]
     assert [prior for prior, _ in calls] == [[], history[:2], history[:4]]
+
+
+def test_review_latest_answer_appends_turn_with_original_context(client, monkeypatch):
+    session_id = "review-latest"
+    history_path = f"/sessions/{session_id}/history"
+    earlier = [
+        {"role": "user", "content": "Where is campus support?"},
+        {"role": "assistant", "content": "Check the support directory."},
+    ]
+    earlier_id = db.append_turn(session_id, earlier[0]["content"], earlier)
+    lookup = {
+        "id": "search-1", "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query":"Canvas support"}'},
+    }
+    trace = [
+        {"role": "assistant", "content": None, "tool_calls": [lookup]},
+        {"role": "tool", "name": "web_search", "tool_call_id": lookup["id"], "content": "Saved directory entry."},
+    ]
+    answer = "The campus directory lists Canvas support."
+    reviewed_answer = "The directory entry supports the original answer."
+    review_label = "Recheck with stronger model"
+    calls = []
+
+    async def fake_stream(user_content, history, **kwargs):
+        calls.append((list(history), kwargs))
+        reviewing = kwargs.get("review_answer") is True
+        text = reviewed_answer if reviewing else answer
+        yield {"type": "text_chunk", "text": text}
+        yield {"type": "done", "provider": "fake", "turn_messages": [
+            {"role": "user", "content": user_content},
+            *([] if reviewing else trace),
+            {"role": "assistant", "content": text},
+        ]}
+
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+    message = "Verify where I can get Canvas support."
+    ordinary = client.post("/chat/stream", json={
+        "session_id": session_id, "message": message,
+        "attachments": [{"type": "text", "filename": "course.txt", "content": "Example University"}],
+    })
+    assert ordinary.status_code == 200, ordinary.text
+    first_events = [json.loads(line[6:]) for line in ordinary.text.splitlines() if line.startswith("data: ")]
+    assert first_events[-1]["type"] == "done"
+    assert first_events[-1]["turn_messages"][-1]["content"] == answer
+    saved = client.get(history_path).json()
+    turn_id = saved["reviewable_turn_id"]
+    assert first_events[-1]["reviewable_turn_id"] == turn_id
+    original = db.get_history(session_id)
+    assert original[:2] == earlier
+    assert original[2]["content"] == [
+        {"type": "text", "text": "[File: course.txt]\nExample University"},
+        {"type": "text", "text": message},
+    ]
+    assert original[3:-1] == trace
+    assert original[-1]["content"] == answer
+
+    route = "/chat/stream/review"
+    request = {"session_id": session_id, "turn_id": turn_id}
+    assert client.post(route, json={**request, "turn_id": earlier_id}).status_code == 409
+    review = client.post(route, json=request)
+    assert review.status_code == 200, review.text
+    events = [json.loads(line[6:]) for line in review.text.splitlines() if line.startswith("data: ")]
+    assert [event["type"] for event in events] == ["status", "text_chunk", "done"]
+    assert events[-1]["provider"] == "fake"
+    assert "reviewable_turn_id" not in events[-1]
+    assert [(row["role"], row["content"]) for row in events[-1]["turn_messages"]] == [
+        ("user", review_label), ("assistant", reviewed_answer),
+    ]
+    assert calls == [
+        (earlier, {"session_id": session_id}),
+        (original, {"session_id": session_id, "stronger": True, "from_saved_tools": True, "review_answer": True}),
+    ]
+    assert db.get_turn_count(session_id) == 3
+    assert db.get_history(session_id)[:len(original)] == original
+    updated = client.get(history_path).json()
+    assert "reviewable_turn_id" not in updated
+    assert updated["messages"][:-2] == saved["messages"]
+    assert updated["messages"][-2:] == [
+        {"role": "user", "content": review_label}, {"role": "assistant", "content": reviewed_answer},
+    ]
+    assert client.post(route, json=request).status_code == 409
+
+
+def test_review_uses_stronger_route_and_keeps_evidence_on_compact_retry(client, monkeypatch, providers):
+    from tests.conftest import text_chunk
+
+    session_id = "review-compact"
+    earlier = [
+        {"role": "user", "content": "An earlier question"},
+        {"role": "assistant", "content": "An earlier answer"},
+    ]
+    db.append_turn(session_id, earlier[0]["content"], earlier)
+    original = [
+        {"role": "user", "content": "Check the official retry rule."},
+        {"role": "assistant", "tool_calls": [{
+            "id": "fetch-1", "type": "function",
+            "function": {"name": "fetch_url", "arguments": '{"url":"https://example.test/policy"}'},
+        }]},
+        {"role": "tool", "name": "fetch_url", "tool_call_id": "fetch-1", "content": "Wait at least seven seconds."},
+        {"role": "assistant", "content": "Wait two seconds."},
+    ]
+    turn_id = db.append_turn(session_id, original[0]["content"], original)
+    too_large = BadRequestError(
+        "context length exceeded",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://provider.example/")),
+        body={},
+    )
+    ordinary, stronger = providers([[], [
+        too_large, [text_chunk("Wait at least seven seconds. Source: https://example.test/policy")],
+    ]], names=["gemini-gemma4-26b", "gemini-gemma4-31b"])
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-gemma4-31b")
+    monkeypatch.setattr(agent, "_prefetch_memories", AsyncMock(side_effect=AssertionError("Unexpected recall")))
+    monkeypatch.setattr(agent, "_run_tool_async", AsyncMock(side_effect=AssertionError("Unexpected tool")))
+
+    review = client.post("/chat/stream/review", json={"session_id": session_id, "turn_id": turn_id})
+
+    events = [json.loads(line[6:]) for line in review.text.splitlines() if line.startswith("data: ")]
+    assert review.status_code == 200
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "gemini-gemma4-31b"
+    assert not ordinary.calls
+    full, compact = stronger.calls
+    assert full["tools"] is compact["tools"] is None
+    assert full["messages"][1:] == earlier + original + [{"role": "user", "content": "Recheck with stronger model"}]
+    assert compact["messages"][1:] == full["messages"][3:]
+    assert "Recheck the previous assistant answer" in compact["messages"][0]["content"]
+    assert db.get_history(session_id)[:len(earlier + original)] == earlier + original
+
+
+@pytest.mark.parametrize(("user_message", "footer"), [
+    pytest.param("Question", {"content": "Partial answer\n\n**Stopped by user.**"}, id="stopped"),
+    pytest.param("Question", {"content": "**Error:** Quota exhausted.", "_failed": True}, id="failed"),
+    pytest.param(None, {"content": "Chat reset via nuke. Summary:\nEarlier context."}, id="nuke"),
+    pytest.param("Finish from saved tool results", {"content": "Recovered answer."}, id="recovery-action"),
+])
+def test_review_rejects_latest_ineligible_turn(client, monkeypatch, user_message, footer):
+    session_id = "review-ineligible"
+    earlier_id = db.append_turn(session_id, "Earlier question", [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer."},
+    ])
+    original = [{"role": "user", "content": user_message}] if user_message is not None else []
+    original.append({"role": "assistant", **footer})
+    turn_id = db.append_turn(session_id, user_message or footer["content"], original)
+
+    def unexpected_stream(*args, **kwargs):
+        raise AssertionError("An ineligible turn must not reach the agent.")
+
+    monkeypatch.setattr(agent, "run_stream", unexpected_stream)
+    history_path = f"/sessions/{session_id}/history"
+    saved = client.get(history_path).json()
+    assert "reviewable_turn_id" not in saved
+    for rejected_id in (turn_id, earlier_id):
+        response = client.post("/chat/stream/review", json={"session_id": session_id, "turn_id": rejected_id})
+        assert response.status_code == 409, response.text
+    assert client.get(history_path).json() == saved
+    assert db.get_turn_count(session_id) == 2
+
+
+@pytest.mark.parametrize("outcome", ["error", "cancelled"])
+def test_unsuccessful_review_keeps_original_answer_reviewable(tmp_db, monkeypatch, outcome):
+    session_id = "review-unsuccessful"
+    original = [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "content": "Original answer."},
+    ]
+    turn_id = db.append_turn(session_id, "Question", original)
+    history_path = f"/sessions/{session_id}/history"
+    request = {"session_id": session_id, "turn_id": turn_id}
+    route = "/chat/stream/review"
+    reviewing = asyncio.Event()
+
+    async def fake_stream(user_message, history, **kwargs):
+        yield {"type": "text_chunk", "text": "Partial review"}
+        if outcome == "error":
+            yield {"type": "error", "detail": "Quota exhausted."}
+        else:
+            reviewing.set()
+            await asyncio.Future()
+
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+    monkeypatch.setattr(main, "_active_stream_turns", {})
+    monkeypatch.setattr(main, "_cache", {})
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+            before = (await api.get(history_path)).json()
+            assert before["reviewable_turn_id"] == turn_id
+            task = asyncio.create_task(api.post(route, json=request))
+            if outcome == "cancelled":
+                await reviewing.wait()
+                busy = (await api.get(history_path)).json()
+                assert busy["active"] is True
+                assert "reviewable_turn_id" not in busy
+                assert (await api.post(route, json=request)).status_code == 409
+                stop = await api.post("/chat/stream/cancel", json={"session_id": session_id})
+                assert stop.json() == {"cancelled": True}
+            response = await task
+            assert response.status_code == 200, response.text
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+            assert [event["type"] for event in events] == ["status", "text_chunk", outcome]
+            assert not events[-1].get("retained")
+            assert (await api.get(history_path)).json() == before
+            assert db.get_history(session_id) == original
+            assert db.get_turn_count(session_id) == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=3))
 
 
 def test_recover_saved_tool_work_without_executing_tools(client, monkeypatch, providers):

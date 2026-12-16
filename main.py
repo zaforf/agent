@@ -147,6 +147,7 @@ class _StreamTurnState:
         request_attachments: list["Attachment"] | None = None,
         from_saved_tools: bool = False,
         stronger: bool = False,
+        review_answer: bool = False,
     ):
         self.session_id = session_id
         self.req_message = req_message
@@ -158,6 +159,7 @@ class _StreamTurnState:
         self.web_events = web_events
         self.from_saved_tools = from_saved_tools
         self.stronger = stronger
+        self.review_answer = review_answer
         self.turn_messages: list[dict] = []
         self.pending: list[tuple[dict, asyncio.Task]] = []
         self.full_response = ""
@@ -259,26 +261,28 @@ def _stopped_turn_messages(state: _StreamTurnState) -> list[dict]:
 async def _persist_stream_turn(state: _StreamTurnState, recovery_done: dict | None = None) -> None:
     """Persist or reset history after producer completion (disconnect-safe)."""
     if state.from_saved_tools:
+        action = "review" if state.review_answer else "recovery"
         if state.was_cancelled or state.abort_detail is not None or state.stream_error_detail is not None:
             recovery_done = None
         if recovery_done is not None and state.turn_messages:
             try:
                 saved = db.update_turn_messages(state.pending_row_id, state.turn_messages)
             except Exception:
-                log.exception("Could not persist recovered reply for session %s", state.session_id)
+                log.exception("Could not persist %s for session %s", action, state.session_id)
             else:
                 if saved:
                     _cache.pop(state.session_id, None)
                     state.publish(recovery_done)
                     return
 
-        # Release the reservation so the original failure can be retried.
+        # Release the reservation so the saved answer or failure remains available.
         try:
             db.delete_pending_turn(state.pending_row_id)
         except Exception:
-            log.exception("Could not release recovery reservation %s", state.pending_row_id)
+            log.exception("Could not release %s reservation %s", action, state.pending_row_id)
         if recovery_done is not None:
-            state.publish({"type": "error", "detail": "Could not save the recovered reply."})
+            detail = "Could not save the rechecked reply." if state.review_answer else "Could not save the recovered reply."
+            state.publish({"type": "error", "detail": detail})
         return
 
     if state.was_cancelled and not state.terminal_published:
@@ -368,6 +372,8 @@ async def _run_stream_turn(
             kwargs["from_saved_tools"] = True
         if state.stronger:
             kwargs["stronger"] = True
+        if state.review_answer:
+            kwargs["review_answer"] = True
         async for event in agent.run_stream(user_content, history, session_id=state.session_id, **kwargs):
             event_type = event.get("type")
             if timing["first_event_ms"] is None:
@@ -397,9 +403,16 @@ async def _run_stream_turn(
                 if state.nuke_summary is None:
                     _patch_display_files(state.turn_messages, state.display_files)
                 if state.from_saved_tools:
-                    # Publish completion only after SQLite accepts the recovered reply.
+                    if state.review_answer and state.turn_messages and state.turn_messages[0].get("role") == "user":
+                        state.turn_messages = [
+                            {**state.turn_messages[0], "_saved_work_action": True},
+                            *state.turn_messages[1:],
+                        ]
+                    # Publish completion only after SQLite accepts the new reply.
                     recovery_done = event
                     continue
+                if state.nuke_summary is None and db.can_review_turn(state.turn_messages):
+                    event["reviewable_turn_id"] = state.pending_row_id
             elif event.get("type") == "error":
                 state.stream_error_detail = str(event.get("detail") or "Unknown error")
                 tms = event.pop("turn_messages", None)
@@ -599,6 +612,11 @@ class StreamCancelRequest(BaseModel):
 class RecoverChatRequest(BaseModel):
     session_id: str
     failed_turn_id: int
+
+
+class ReviewChatRequest(BaseModel):
+    session_id: str
+    turn_id: int
 
 
 class MemoryPinRequest(BaseModel):
@@ -809,13 +827,14 @@ def _start_web_stream(
     recovery_row_id: int | None = None,
     request_attachments: list[Attachment] | None = None,
     stronger: bool = False,
+    review_answer: bool = False,
 ) -> _StreamTurnState:
     pending_row_id = recovery_row_id if recovery_row_id is not None else db.create_pending_turn(session_id, message)
     web_events = _WebStreamEvents()
     state = _StreamTurnState(
         session_id, message, display_files, pending_row_id,
         user_content=user_content, web_events=web_events, from_saved_tools=recovery_row_id is not None,
-        request_attachments=request_attachments, stronger=stronger,
+        request_attachments=request_attachments, stronger=stronger, review_answer=review_answer,
     )
 
     def finish_stream(task: asyncio.Task) -> None:
@@ -871,6 +890,24 @@ async def recover_chat_stream(req: RecoverChatRequest):
     return _web_stream_response(state)
 
 
+@app.post("/chat/stream/review")
+async def review_chat_stream(req: ReviewChatRequest):
+    state = _active_stream_turns.get(req.session_id)
+    if state is not None and not state.completed:
+        raise HTTPException(status_code=409, detail="A reply is already running in this session.")
+    message = "Recheck with stronger model"
+    reservation = db.reserve_review_turn(req.session_id, req.turn_id, message)
+    if reservation is None:
+        raise HTTPException(status_code=409, detail="This turn is no longer the latest reply available to recheck.")
+
+    pending_row_id, history = reservation
+    state = _start_web_stream(
+        req.session_id, message, message, [], history, recovery_row_id=pending_row_id,
+        stronger=True, review_answer=True,
+    )
+    return _web_stream_response(state)
+
+
 @app.post("/chat/stream/cancel")
 async def chat_stream_cancel(req: StreamCancelRequest):
     state = _active_stream_turns.get(req.session_id)
@@ -892,10 +929,9 @@ def session_history(session_id: str):
     # Return history and a signal if the session has an active producer.
     s = _active_stream_turns.get(session_id)
     is_active = s is not None and not s.completed
-    recoverable = None if is_active else db.get_recoverable_turn_id(session_id)
     response = {"messages": db.get_display_history(session_id), "active": is_active}
-    if recoverable is not None:
-        response["recoverable_turn_id"] = recoverable
+    if not is_active:
+        response.update(db.get_saved_turn_actions(session_id))
     return response
 
 
