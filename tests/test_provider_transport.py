@@ -199,13 +199,13 @@ def recorded_backoffs(monkeypatch):
     return delays
 
 
-def _sse_chunk(*, model="test", **delta):
+def _sse_chunk(*, model="test", finish_reason=None, **delta):
     payload = {
         "id": "test",
         "object": "chat.completion.chunk",
         "created": 0,
         "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
     return f"data: {json.dumps(payload)}\n\n".encode()
 
@@ -230,6 +230,109 @@ def _stream_turn(client, session_id, **turn):
     response = client.post("/chat/stream", json={"message": "hello", "session_id": session_id, **turn})
     assert response.status_code == 200
     return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+
+def _length_cutoff_response(stream, **message):
+    if stream:
+        if "tool_calls" in message:
+            message["tool_calls"] = [
+                {"index": index, **call} for index, call in enumerate(message["tool_calls"])
+            ]
+        output = _sse_chunk(**message) if message else b""
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=output + _sse_chunk(finish_reason="length") + b"data: [DONE]\n\n",
+        )
+    return httpx.Response(200, json={
+        "id": "test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", **message},
+            "finish_reason": "length",
+        }],
+    })
+
+
+def _assert_length_cutoff_detail(detail):
+    assert any(reason in detail.lower() for reason in ("output limit", "token limit", "length")), detail
+
+
+def test_chat_reports_length_cutoff_as_error(provider_client):
+    client, install = provider_client
+    install(lambda request: _length_cutoff_response(False, content="The answer begins with"), primary_only=True)
+
+    response = client.post("/chat", json={"message": "hello", "session_id": "length-cutoff"})
+
+    assert response.status_code == 500, response.text
+    _assert_length_cutoff_detail(response.json()["detail"])
+
+
+def test_stream_length_cutoff_preserves_partial_and_marks_history_failed(provider_client):
+    client, install = provider_client
+    partial = "The answer begins with"
+    install(lambda request: _length_cutoff_response(True, content=partial), primary_only=True)
+
+    events = _stream_turn(client, "length-cutoff")
+
+    assert "".join(event["text"] for event in events[:-1] if event["type"] == "text_chunk") == partial
+    assert events[-1]["type"] == "error", events[-1]
+    assert all(event["type"] != "done" for event in events)
+    detail = events[-1]["detail"]
+    _assert_length_cutoff_detail(detail)
+
+    history = db.get_history("length-cutoff")
+    assert any(message["role"] == "assistant" and partial in (message.get("content") or "") for message in history)
+    assert history[-1]["role"] == "assistant"
+    assert history[-1].get("_failed") is True
+    assert detail in history[-1]["content"]
+
+
+def test_stream_reports_length_cutoff_without_text_or_tool_deltas(provider_client):
+    client, install = provider_client
+    install(lambda request: _length_cutoff_response(True), primary_only=True)
+
+    events = _stream_turn(client, "length-cutoff-no-deltas")
+
+    assert [event["type"] for event in events if event["type"] != "status"] == ["error"]
+    _assert_length_cutoff_detail(events[-1]["detail"])
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_length_cutoff_does_not_dispatch_native_tool(provider_client, monkeypatch, stream):
+    client, install = provider_client
+    searches = []
+
+    def search(query):
+        searches.append(query)
+        return "Search result."
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    # Valid arguments make the finish reason the only reason to block dispatch.
+    tool_call = {
+        "id": "lookup-1", "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query":"Austin"}'},
+    }
+    responses = iter((_length_cutoff_response(stream, tool_calls=[tool_call]), _answer(stream)))
+    install(lambda request: next(responses), primary_only=True)
+
+    if stream:
+        events = _stream_turn(client, "length-cutoff-tool")
+    else:
+        response = client.post("/chat", json={"message": "hello", "session_id": "length-cutoff-tool"})
+
+    assert searches == []
+    if stream:
+        assert events[-1]["type"] == "error", events[-1]
+        assert not {"tool_call", "tool_result", "done"}.intersection(event["type"] for event in events)
+        detail = events[-1]["detail"]
+    else:
+        assert response.status_code == 500, response.text
+        detail = response.json()["detail"]
+    _assert_length_cutoff_detail(detail)
 
 
 def _exhaustion_detail(client, stream, session_id):

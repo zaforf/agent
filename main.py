@@ -188,16 +188,29 @@ def _synthetic_failed_turn_messages(
     return [user_msg, {"role": "assistant", "content": "\n\n".join(chunks)}]
 
 
-async def _persist_stream_turn(state: _StreamTurnState) -> None:
+async def _persist_stream_turn(state: _StreamTurnState, recovery_done: dict | None = None) -> None:
     """Persist or reset history after producer completion (disconnect-safe)."""
     if state.from_saved_tools:
-        # Keep the original failure eligible after an unsuccessful recovery.
-        # If the session was cleared during synthesis, there is no row to update.
-        if not state.was_cancelled and state.turn_messages:
-            if db.update_turn_messages(state.pending_row_id, state.turn_messages):
-                _cache.pop(state.session_id, None)
-        else:
+        if state.was_cancelled or state.abort_detail is not None or state.stream_error_detail is not None:
+            recovery_done = None
+        if recovery_done is not None and state.turn_messages:
+            try:
+                saved = db.update_turn_messages(state.pending_row_id, state.turn_messages)
+            except Exception:
+                log.exception("Could not persist recovered reply for session %s", state.session_id)
+            else:
+                if saved:
+                    _cache.pop(state.session_id, None)
+                    state.publish(recovery_done)
+                    return
+
+        # Release the reservation so the original failure can be retried.
+        try:
             db.delete_pending_turn(state.pending_row_id)
+        except Exception:
+            log.exception("Could not release recovery reservation %s", state.pending_row_id)
+        if recovery_done is not None:
+            state.publish({"type": "error", "detail": "Could not save the recovered reply."})
         return
 
     history = _get_history(state.session_id)
@@ -265,6 +278,7 @@ async def _run_stream_turn(
     def elapsed_ms() -> float:
         return round((asyncio.get_running_loop().time() - started) * 1000, 1)
 
+    recovery_done: dict | None = None
     try:
         run_stream_sig = inspect.signature(agent.run_stream)
         kwargs = {"output_channel": output_channel} if "output_channel" in run_stream_sig.parameters else {}
@@ -294,6 +308,10 @@ async def _run_stream_turn(
                 state.nuke_summary = _extract_nuke_summary(state.turn_messages)
                 if state.nuke_summary is None:
                     _patch_display_files(state.turn_messages, state.display_files)
+                if state.from_saved_tools:
+                    # Publish completion only after SQLite accepts the recovered reply.
+                    recovery_done = event
+                    continue
             elif event.get("type") == "error":
                 state.stream_error_detail = str(event.get("detail") or "Unknown error")
                 tms = event.pop("turn_messages", None)
@@ -309,7 +327,7 @@ async def _run_stream_turn(
         state.publish({"type": "error", "detail": str(e)})
     finally:
         with suppress(Exception):
-            await _persist_stream_turn(state)
+            await _persist_stream_turn(state, recovery_done)
         if timing["done_ms"] is None:
             timing["done_ms"] = elapsed_ms()
         timing["total_ms"] = timing["done_ms"]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 import httpx
 import pytest
@@ -342,6 +343,15 @@ def test_recover_saved_tool_work_without_executing_tools(client, monkeypatch, pr
     assert isinstance(failed_id, int)
     assert saved["messages"][-1]["steps"][-1]["result"] == evidence
 
+    history_at_done = []
+    publish = main._WebStreamEvents.publish
+
+    def record_history_on_done(events, event):
+        if event["type"] == "done":
+            history_at_done.append(db.get_history(session_id))
+        publish(events, event)
+
+    monkeypatch.setattr(main._WebStreamEvents, "publish", record_history_on_done)
     req = {"session_id": session_id, "failed_turn_id": failed_id}
     response = client.post("/chat/stream/recover", json=req)
     assert response.status_code == 200
@@ -364,6 +374,7 @@ def test_recover_saved_tool_work_without_executing_tools(client, monkeypatch, pr
     assert "recoverable_turn_id" not in updated
     assert updated["messages"][:-2] == saved["messages"]
     assert updated["messages"][-1]["content"] == f"Use {evidence.split()[-1]}"
+    assert history_at_done == [db.get_history(session_id)]
 
 
 def test_unsuccessful_recovery_keeps_original_evidence_recoverable(client, monkeypatch, providers):
@@ -389,8 +400,9 @@ def test_unsuccessful_recovery_keeps_original_evidence_recoverable(client, monke
     assert client.get(history_path).json() == original
 
 
-def test_recovery_excludes_concurrent_turns_and_releases_reservation_on_stop(blocked_stream):
-    session_id = "recover-stopped"
+@pytest.fixture
+def failed_recovery_turn(tmp_db):
+    session_id = "recover-saved"
     trace = [
         {"role": "user", "content": "find it"},
         {"role": "assistant", "tool_calls": [{
@@ -401,9 +413,58 @@ def test_recovery_excludes_concurrent_turns_and_releases_reservation_on_stop(blo
         {"role": "assistant", "content": "**Error:** initial quota", "_failed": True},
     ]
     failed_turn_id = db.append_turn(session_id, "find it", trace)
+    return main.RecoverChatRequest(session_id=session_id, failed_turn_id=failed_turn_id), trace
+
+
+@pytest.mark.parametrize("write_failure", ["exception", "not_updated"])
+def test_recovery_write_failure_releases_reservation_and_allows_retry(
+    client, monkeypatch, failed_recovery_turn, write_failure,
+):
+    request, trace = failed_recovery_turn
+    session_id = request.session_id
+    history_path = f"/sessions/{session_id}/history"
+    original = client.get(history_path).json()
+
+    async def fake_stream(user_message, history, **kwargs):
+        yield {"type": "text_chunk", "text": "Recovered reply"}
+        yield {"type": "done", "provider": "fake", "turn_messages": [
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": "Recovered reply"},
+        ]}
+
+    def fail_update(row_id, messages):
+        if write_failure == "exception":
+            raise sqlite3.OperationalError("write failed")
+        return False
+
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "update_turn_messages", fail_update)
+        response = client.post("/chat/stream/recover", json=request.model_dump())
+
+    assert response.status_code == 200
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert [event["type"] for event in events] == ["status", "text_chunk", "error"]
+    assert "save the recovered reply" in events[-1]["detail"]
+    assert db.get_history(session_id) == trace
+    assert client.get(history_path).json() == original
+    assert original["recoverable_turn_id"] == request.failed_turn_id
+
+    retry = client.post("/chat/stream/recover", json=request.model_dump())
+    assert retry.status_code == 200
+    assert '"type": "done"' in retry.text
+    assert db.get_turn_count(session_id) == 2
+    assert db.get_history(session_id)[-1]["content"] == "Recovered reply"
+    assert "recoverable_turn_id" not in client.get(history_path).json()
+
+
+def test_recovery_excludes_concurrent_turns_and_releases_reservation_on_stop(
+    blocked_stream, failed_recovery_turn,
+):
+    request, trace = failed_recovery_turn
+    session_id, failed_turn_id = request.session_id, request.failed_turn_id
 
     async def scenario():
-        request = main.RecoverChatRequest(session_id=session_id, failed_turn_id=failed_turn_id)
         stream = (await main.recover_chat_stream(request)).body_iterator
         await anext(stream)  # status
         await anext(stream)  # first text
@@ -419,6 +480,34 @@ def test_recovery_excludes_concurrent_turns_and_releases_reservation_on_stop(blo
         assert [json.loads(frame[6:])["type"] async for frame in stream] == ["cancelled"]
         assert main.session_history(session_id)["recoverable_turn_id"] == failed_turn_id
         assert db.get_history(session_id) == trace
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
+
+
+def test_recovery_can_be_cancelled_after_model_done_before_persistence(monkeypatch, failed_recovery_turn):
+    monkeypatch.setattr(main, "_active_stream_turns", {})
+    request, trace = failed_recovery_turn
+    closing = asyncio.Event()
+
+    async def fake_stream(user_message, history, **kwargs):
+        yield {"type": "done", "provider": "fake", "turn_messages": [
+            {"role": "user", "content": user_message},
+            {"role": "assistant", "content": "Recovered reply"},
+        ]}
+        closing.set()
+        await asyncio.Future()  # Simulate an awaited provider-stream close.
+
+    monkeypatch.setattr(agent, "run_stream", fake_stream)
+
+    async def scenario():
+        stream = (await main.recover_chat_stream(request)).body_iterator
+        await closing.wait()
+        assert await main.chat_stream_cancel(main.StreamCancelRequest(session_id=request.session_id)) == {
+            "cancelled": True,
+        }
+        assert [json.loads(frame[6:])["type"] async for frame in stream] == ["status", "cancelled"]
+        assert main.session_history(request.session_id)["recoverable_turn_id"] == request.failed_turn_id
+        assert db.get_history(request.session_id) == trace
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 

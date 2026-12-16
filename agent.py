@@ -189,9 +189,10 @@ def _compact_messages(messages: list[dict], *, from_saved_tools: bool = False) -
     """
     if not messages:
         return messages
-    # The final user message in recovery is the action label. Find the
-    # original request before it to keep the attachments and tool exchanges.
-    end = len(messages) - 1 if from_saved_tools else len(messages)
+    # Search before the trailing recovery instruction for the original request.
+    last = messages[-1]
+    is_repair = last.get("role") == "user" and last.get("content") == _REPAIR_USER
+    end = len(messages) - 1 if from_saved_tools or is_repair else len(messages)
     latest_user = next(
         (i for i in range(end - 1, -1, -1) if messages[i].get("role") == "user"),
         None,
@@ -307,6 +308,7 @@ _REPAIR_USER = (
     "closed reasoning blocks such as <thought>, <thinking>, or <redacted_reasoning> (or the reply was empty). "
     "Reply again with ONLY the answer the user should see — no reasoning tags."
 )
+REPLY_LENGTH_ERROR = "The model reached its output limit before completing the reply."
 
 
 def _turn_messages_for_stream_error(
@@ -862,8 +864,10 @@ async def _read_first_model_output(iterator, deadline) -> list:
             if _has_model_output(chunk):
                 initial.append(chunk)
                 break
-            if chunk.choices and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls):
-                initial.append(chunk)
+            if chunk.choices:
+                choice = chunk.choices[0]
+                if choice.delta.content or choice.delta.tool_calls or getattr(choice, "finish_reason", None):
+                    initial.append(chunk)
     return initial
 
 
@@ -1297,7 +1301,12 @@ async def _summarize_for_history(name: str, args: dict, user_message: str, conte
             )
     except Exception as e:
         log.warning("history-summary failed  %s: %s", name, e)
-    return content[:_HISTORY_SUMMARIZE_THRESHOLD]
+    truncated = content[:_HISTORY_SUMMARIZE_THRESHOLD]
+    if pagination_note and pagination_note not in truncated:
+        suffix = f"\n\n{pagination_note}"
+        if len(suffix) < _HISTORY_SUMMARIZE_THRESHOLD:
+            return content[:_HISTORY_SUMMARIZE_THRESHOLD - len(suffix)].rstrip() + suffix
+    return truncated
 
 
 # ── Non-blocking summary application ─────────────────────────────────────────
@@ -1389,10 +1398,13 @@ async def run(
             messages, quota_retry=quota_retry, preferred_provider=preferred_provider, **options,
         )
         quota_retry.reset_step()
-        session_log.log("THOUGHT", response.choices[0].message.content or "")
+        choice = response.choices[0]
+        session_log.log("THOUGHT", choice.message.content or "")
+        if getattr(choice, "finish_reason", None) == "length":
+            raise RuntimeError(REPLY_LENGTH_ERROR)
 
         provider_used = provider
-        msg     = response.choices[0].message
+        msg     = choice.message
         content = msg.content or ""
         if quota_retry.synthesizing and (getattr(msg, "tool_calls", None) or not _visible_after_think(content)):
             raise RuntimeError("The model could not finish from the tool evidence.")
@@ -1419,7 +1431,10 @@ async def run(
                     repair_messages, use_tools=False, preferred_provider=provider, **options,
                 )
                 provider_used = provider2
-                content2 = response2.choices[0].message.content or ""
+                repair_choice = response2.choices[0]
+                if getattr(repair_choice, "finish_reason", None) == "length":
+                    raise RuntimeError(REPLY_LENGTH_ERROR)
+                content2 = repair_choice.message.content or ""
                 # Never fall back to raw repair text; malformed/unclosed thought
                 # tags in repair output must not leak to users.
                 final = _visible_after_think(content2)
@@ -1526,7 +1541,8 @@ async def run_stream(
     while iteration < MAX_TOOL_ITERATIONS:
         provider = None
         stream = None
-        received_model_output = False
+        received_refusal = False
+        hit_length_limit = False
         try:
             raw_parts: list[str] = []
             visible_parts: list[str] = []
@@ -1575,9 +1591,12 @@ async def run_stream(
             async for chunk in _replay_first_model_output(initial, iterator):
                 if not chunk.choices:
                     continue
-                delta = chunk.choices[0].delta
-                if not received_model_output:
-                    received_model_output = _has_model_output(chunk)
+                choice = chunk.choices[0]
+                hit_length_limit |= getattr(choice, "finish_reason", None) == "length"
+                delta = choice.delta
+                received_refusal |= bool(getattr(delta, "refusal", None)) or (
+                    getattr(choice, "finish_reason", None) == "content_filter"
+                )
 
                 if delta.tool_calls:
                     if from_saved_tools:
@@ -1641,6 +1660,9 @@ async def run_stream(
                     elif stripper._state == "buffering":
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
 
+            if not hit_length_limit and not received_refusal and not raw_parts and not tool_calls_slots:
+                raise httpx.RemoteProtocolError("The stream ended before an answer or tool call.")
+
             requests = None
             quota_retry.reset_step()
             # Flush any partial thought buffer
@@ -1653,6 +1675,8 @@ async def run_stream(
             full_content    = "".join(raw_parts)
             session_log.log("THOUGHT", full_content)
             visible_content = "".join(visible_parts)
+            if hit_length_limit:
+                raise RuntimeError(REPLY_LENGTH_ERROR)
 
             if tool_calls_slots:
                 native_tc_list = []
@@ -1754,7 +1778,10 @@ async def run_stream(
                         repair_messages, use_tools=False, preferred_provider=provider, **options,
                     )
                     provider_used = provider2
-                    rtxt = _visible_after_think(response2.choices[0].message.content or "")
+                    repair_choice = response2.choices[0]
+                    if getattr(repair_choice, "finish_reason", None) == "length":
+                        raise RuntimeError(REPLY_LENGTH_ERROR)
+                    rtxt = _visible_after_think(repair_choice.message.content or "")
                     if not rtxt:
                         detail = "Empty response after repair."
                         yield {
@@ -1788,12 +1815,16 @@ async def run_stream(
             explanation, hint = _PROVIDER_OUTCOMES[reason]
             label = _PROVIDER_LABELS.get(provider, "The chat provider")
             detail = f"{label} {explanation}. {hint}"
-            # An interrupted stream can restart safely before receiving model output.
+            # Reasoning counts toward startup, but a stream with only hidden
+            # reasoning can still move to another provider after interruption.
             if (
                 provider
                 and requests is not None
                 and isinstance(e, (APIConnectionError, httpx.TransportError, TimeoutError))
-                and not received_model_output
+                and not received_refusal
+                and not hit_length_limit
+                and not tool_calls_slots
+                and not any(part.strip() for part in visible_parts)
                 and not quota_retry.synthesizing
             ):
                 requests.outcomes[provider] = reason

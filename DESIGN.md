@@ -45,7 +45,7 @@ If tools have returned in the current turn, all normal fallbacks fail, and a quo
 
 After an explicit Groq token-per-minute throttle on a tool step, if the other providers are exhausted and no short quota retry is available, the same one-attempt allowance can be used to finish from the collected evidence. The smaller request omits tool definitions and older turns. It keeps the current request, attachments, prefetched memory, and verbatim tool outputs, and presents those outputs as data for synthesis. The model can answer from that evidence or identify what it still needs. A tool request during synthesis fails before dispatch. The stored conversation continues to use the original tool calls and results.
 
-If the stream connection fails before any model text or tool-call fragments arrive, the agent cools down that provider and continues the remaining attempts for that model step with the same messages. This failover uses no additional tool iteration. A provider that times out during the SDK request or interrupts the stream is excluded from attempts for that model step even when the cooldown is zero. Once model text or tool-call fragments have arrived, the agent ends the stream with an error and preserves visible partial text and completed tool exchanges.
+If a stream closes without an answer or disconnects before visible text or tool-call fragments arrive, the agent cools down that provider and continues the remaining attempts for that model step with the same messages. Hidden reasoning can satisfy the startup deadline and still allow safe failover if the connection then drops. Failover uses no additional tool iteration. A provider that times out during the SDK request or interrupts the stream is excluded from attempts for that model step even when the cooldown is zero. After visible text or tool-call fragments arrive, an interruption ends the stream with an error and preserves visible partial text and completed tool exchanges.
 
 `AGENT_PROVIDER_MODE` defaults to **`responsive`**: every request tries Gemma 4 26B first, then Groq, Gemma 4 31B, and Cerebras. This is intentionally a simple, low-latency prototype policy with no prompt classification; provider fallback happens only on errors or cooldowns. Set it to **`quality`** to use the older conservative policy: deep/ambiguous requests retain the 31B-first chain, while only obvious fast/current/inspection requests use the explicit faster-first order. `AGENT_PROVIDER_ROUTING_ENABLED` controls that heuristic only in `quality` mode.
 
@@ -73,6 +73,8 @@ The **Gemma 26B summarizer** (`summarizer.summarize_gemma`) is not part of that 
 If no provider can complete a model step, the report lists each provider's outcome and offers up to two suggestions. It distinguishes quota or rate limits, oversized input, billing issues, unavailable providers, and timeouts. It marks providers skipped during cooldown separately and says when the step sent no requests. With no configured providers, it explains how to set up an API key. The report uses short provider names and leaves raw API diagnostics in server logs.
 
 Exhaustion during provider selection raises `ProviderExhausted`, a `RuntimeError` subclass. `POST /chat` returns HTTP 500 with the report in `detail`. Streaming sends the report in the existing `error` event and retains completed tool exchanges in history.
+
+An explicit completion token limit is reported as an incomplete reply. Streaming retains any visible partial text and completed tool exchanges. A tool batch cut off by the limit stays unexecuted. The synchronous endpoint returns HTTP 500 with the length-limit detail.
 
 **Provider used** is available in the API response, stream completion event, and latency samples. Chat bubbles omit the provider label.
 
@@ -407,7 +409,7 @@ The upshot: **the HTTP response returns the moment the model's final answer is r
 
 **§4.1 ordering guard.** `_apply_finished_summaries` runs only at **turn end** (not between tool rounds), and the summary task never mutates the dict directly. Every in-turn `_call` therefore already sent the raw tool content to the API before any swap. Pinned by `test_raw_tool_content_preserved_even_when_summary_wins_race` and `test_multi_iteration_tools_prior_results_stay_raw_until_turn_end`.
 
-**Pagination note preservation** applies to `fetch_url` notes containing `call fetch_url with offset=M`. The note is extracted before summarization and re-appended to the summary so the model can resume pagination from history.
+**Pagination note preservation** applies to `fetch_url` notes containing `call fetch_url with offset=M`. The note is retained in the summary or truncated fallback so the model can resume pagination from history.
 
 **Fallback**: If the summarizer raises or returns thinking-only (empty visible) output, the raw content is truncated to 8 000 characters instead. The DB row is never overwritten with an error — the raw-truncated form simply sticks.
 
@@ -500,7 +502,7 @@ After a successful turn, `main.py` extends the per-session in-memory cache and f
 
 **Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message. Intentional cancellation deletes the pending row.
 
-**Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results and conversation context. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. On success SQLite appends the recovery request and answer. If recovery fails or is stopped, the original failure stays eligible. Older rows without the failure marker are displayed normally.
+**Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results and conversation context. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. The completion event follows a successful SQLite write. If recovery fails, is stopped, or the reply cannot be saved, the server releases the reservation so the original failure can be retried. Older rows without the failure marker are displayed normally.
 
 The UI renders from `turn_messages` on `done` for successful turns; canonical history is `GET /sessions/{id}/history`. After an SSE `error` event, the web client calls `loadHistory()` so the feed matches SQLite (partial streamed text + error line) without orphan optimistic-only bubbles.
 

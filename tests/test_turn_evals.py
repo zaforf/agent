@@ -230,6 +230,20 @@ def test_turn_suite_preserves_partial_text_after_stream_failure(providers, monke
     assert "private-stream-error-body" not in json.dumps(result)
 
 
+def test_turn_suite_marks_length_limited_answers_incomplete(providers):
+    partial = text_chunk("The documented policy")
+    partial.choices[0].finish_reason = "length"
+    providers([[[partial]]], names=["selected"])
+
+    [failed] = asyncio.run(turns.run_suite("selected"))["turns"]
+
+    assert failed["terminal"] == {
+        "type": "error",
+        "reason": "The model reached its output limit before completing the reply.",
+    }
+    assert failed["answer"] == "The documented policy"
+
+
 @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
 def test_turn_suite_closes_received_sdk_stream(providers, monkeypatch, cancel):
     selected = providers([[]], names=["selected"])

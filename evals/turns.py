@@ -133,6 +133,8 @@ class _Completions:
 
 
 async def _measure(events, completions, timeout_seconds):
+    from agent import REPLY_LENGTH_ERROR
+
     start = time.perf_counter()
     first_tool = first_text = None
     calls = []
@@ -143,6 +145,7 @@ async def _measure(events, completions, timeout_seconds):
         "Empty response from model.",
         "Empty response after repair.",
         "Reached max tool iterations.",
+        REPLY_LENGTH_ERROR,
     }
     try:
         async with asyncio.timeout(timeout_seconds), aclosing(events):

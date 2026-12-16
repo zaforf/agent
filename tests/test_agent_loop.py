@@ -628,6 +628,47 @@ def test_stream_interrupt_before_output_falls_back(monkeypatch, tmp_system_promp
     assert good.calls == 1
 
 
+@pytest.mark.parametrize("close_reason", ["eof", "reasoning-disconnect"])
+def test_stream_without_answer_resumes_tool_results(monkeypatch, tmp_system_prompt, providers, close_reason):
+    from types import SimpleNamespace
+
+    import httpx
+
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    searched = []
+
+    def lookup(query):
+        searched.append(query)
+        return "source passage with the answer"
+
+    async def continue_primary(**kwargs):
+        if kwargs["messages"][-1]["role"] != "tool":
+            async def tool_stream():
+                yield tool_chunk(0, "lookup-1", "web_search", '{"query":"source"}')
+            return tool_stream()
+
+        async def interrupted_stream():
+            protocol_frame = text_chunk(None)
+            if close_reason == "reasoning-disconnect":
+                protocol_frame.choices[0].delta.reasoning_content = "Considering the source."
+            yield protocol_frame
+            if close_reason == "reasoning-disconnect":
+                raise httpx.ReadError("stream stopped before the answer")
+
+        return interrupted_stream()
+
+    primary, fallback = providers([[], [[text_chunk("verified answer")]]], names=["primary", "fallback"])
+    monkeypatch.setattr(primary, "create", continue_primary)
+    _install_fake_tool(monkeypatch, "web_search", lookup)
+
+    events = asyncio.run(_collect_stream("look it up"))
+
+    assert searched == ["source"]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "fallback"
+    assert fallback.calls[0]["messages"][-1]["content"] == "source passage with the answer"
+
+
 def test_all_providers_exhausted_raises_cleanly(monkeypatch, tmp_system_prompt, providers):
     """When every provider in the chain fails retryably, run() surfaces a
     RuntimeError. main.py converts this to HTTP 500 for the client.
