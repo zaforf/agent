@@ -191,7 +191,7 @@ def _prefer_turn_provider(clients: list[dict], name: str | None) -> list[dict]:
 def _compact_messages(messages: list[dict], *, from_saved_tools: bool = False) -> list[dict]:
     """Keep the active turn while reducing context for a provider input limit.
 
-    This is used only after a provider rejects the request as too large. The
+    This is used after a provider rejects the request as too large. The
     current user turn, an adjacent ambient-memory block, and all live tool
     results remain intact; older replay history is the expendable portion.
     """
@@ -215,6 +215,8 @@ def _compact_messages(messages: list[dict], *, from_saved_tools: bool = False) -
                 start -= 1
         active = messages[start:]
     compact_system = f"Today's date: {datetime.date.today():%A %Y-%m-%d}\n\n{_COMPACT_SYSTEM_PROMPT}"
+    if messages[0].get("content", "").endswith(_TELEGRAM_FORMAT_APPEND):
+        compact_system += _TELEGRAM_FORMAT_APPEND
     if from_saved_tools:
         compact_system += _SAVED_TOOL_RECOVERY_INSTRUCTIONS
     return [{"role": "system", "content": compact_system}, *active]
@@ -224,10 +226,21 @@ _INPUT_LIMIT_MARKERS = ("too large", "too long", "tokens per minute", "context l
 
 
 def _is_input_too_large(error: APIError) -> bool:
-    return getattr(error, "status_code", None) in (400, 413) and any(
-        marker in str(error).lower()
-        for marker in (*_INPUT_LIMIT_MARKERS, "prompt")
-    )
+    status = getattr(error, "status_code", None)
+    if status == 413:
+        return True
+    if status not in (400, 429):
+        return False
+    code = getattr(error, "code", None)
+    if code in ("context_length_exceeded", "request_too_large"):
+        return True
+    if code in ("insufficient_quota", "billing_hard_limit_reached"):
+        return False
+    detail = str(error).lower()
+    if re.search(r"\b(?:request|prompt|input)(?: is)? too (?:large|long)\b", detail):
+        return True
+    return status == 400 and any(marker in detail for marker in _INPUT_LIMIT_MARKERS)
+
 
 def _synthesis_messages(messages: list[dict]) -> list[dict]:
     """Prepare a tools-free request from the current turn's original evidence."""
@@ -800,16 +813,7 @@ def _provider_error_reason(error: APIError | httpx.TransportError | TimeoutError
         return "timeout"
     if isinstance(error, (APIConnectionError, httpx.TransportError)):
         return "connection"
-    if status == 413 or (
-        status == 400 and any(marker in str(error).lower() for marker in _INPUT_LIMIT_MARKERS)
-    ):
-        return "context"
-    # Explicit request-size failures can arrive as 429. The distinction is for
-    # the report only, so the usual 429 cooldown and fallback still apply.
-    if status in (400, 429) and (
-        getattr(error, "code", None) in ("context_length_exceeded", "request_too_large")
-        or re.search(r"\b(?:request|prompt|input)(?: is)? too (?:large|long)\b", str(error).lower())
-    ):
+    if _is_input_too_large(error):
         return "context"
     return {
         401: "unavailable", 402: "payment", 403: "unavailable", 404: "unavailable", 429: "quota",
@@ -968,7 +972,7 @@ class _ToolQuotaRetry:
         self.used = False
         self.waiting = False
         self.synthesizing = False
-        self.candidates: dict[str, tuple[float, float | None, dict, dict]] = {}
+        self.candidates: dict[str, tuple[float, float | None, dict, dict, bool]] = {}
         self.synthesis: tuple[float | None, dict, dict] | None = None
 
     def reset_step(self) -> None:
@@ -982,7 +986,7 @@ class _ToolQuotaRetry:
         current = _provider_cooldowns.get(name)
         return current == cooldown or current is None or current <= time.monotonic()
 
-    def record(self, entry: dict, kwargs: dict, error: RateLimitError, reason: str) -> None:
+    def record(self, entry: dict, kwargs: dict, error: RateLimitError, reason: str, *, compacted: bool = False) -> None:
         name = entry["name"]
         limit = config.PROVIDER_TOOL_RETRY_MAX_WAIT_S
         delay = _retry_after_seconds(error) if reason == "quota" and math.isfinite(limit) and limit > 0 else None
@@ -1008,21 +1012,22 @@ class _ToolQuotaRetry:
         ready_at = time.monotonic() + delay
         _cooldown_provider(name, delay, "rate_limit")
         cooldown = _provider_cooldowns.get(name)
-        self.candidates[name] = (ready_at, cooldown, entry, kwargs.copy())
+        self.candidates[name] = (ready_at, cooldown, entry, kwargs.copy(), compacted)
 
-    async def recover(self, outcomes: dict[str, str]) -> tuple:
+    async def recover(self, outcomes: dict[str, str], compacted_providers: set[str]) -> tuple | _ProviderStream:
         if self.used:
             raise ProviderExhausted(outcomes)
         candidates = [
             candidate for name, candidate in self.candidates.items() if self._eligible(name, candidate[1])
         ]
         if candidates:
-            ready_at, cooldown, entry, kwargs = min(candidates, key=lambda candidate: candidate[0])
+            ready_at, cooldown, entry, kwargs, compacted = min(candidates, key=lambda candidate: candidate[0])
             delay = max(0.0, ready_at - time.monotonic())
         elif self.synthesis and self._eligible(self.synthesis[1]["name"], self.synthesis[0]):
             cooldown, entry, kwargs = self.synthesis
             self.synthesizing = True
             delay = 0
+            compacted = False
         else:
             raise ProviderExhausted(outcomes)
         self.used = True
@@ -1039,11 +1044,12 @@ class _ToolQuotaRetry:
         log.info("Recovering model step: provider=%s synthesize=%s", name, self.synthesizing)
         try:
             if kwargs.get("stream"):
-                return await _open_provider_stream(entry, kwargs)
-            return await entry["client"].chat.completions.create(**kwargs), name
+                response = await _open_provider_stream(entry, kwargs)
+            else:
+                response = await entry["client"].chat.completions.create(**kwargs), name
         except (APIError, TimeoutError) as e:
             outcomes[name] = _provider_error_reason(e)
-            if isinstance(e, RateLimitError):
+            if isinstance(e, RateLimitError) and outcomes[name] != "context":
                 self.record(entry, kwargs, e, outcomes[name])
             elif isinstance(e, (APITimeoutError, TimeoutError)):
                 _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout")
@@ -1053,6 +1059,10 @@ class _ToolQuotaRetry:
         except Exception as e:
             outcomes[name] = "failed"
             log.warning("provider=%s failed to recover model step: %s", name, e)
+        else:
+            if compacted:
+                compacted_providers.add(name)
+            return response
         raise ProviderExhausted(outcomes)
 
 
@@ -1082,12 +1092,16 @@ class _ProviderRequests:
     def __init__(
         self, messages: list[dict], *, stream: bool, use_tools: bool, quota_retry: _ToolQuotaRetry,
         signatures: dict[int, tuple[str, str]] | None, preferred_provider: str | None,
-        stronger: bool = False, hedge_startup: bool = False,
+        stronger: bool = False, hedge_startup: bool = False, compacted_providers: set[str] | None = None,
     ):
         profile, clients = _ordered_clients(messages, stronger=stronger)
         self.log_prefix = "stream " if stream else ""
         log.info("%srequest profile=%s", self.log_prefix, profile)
-        self.pending = [_ProviderAttempt(entry) for entry in _prefer_turn_provider(clients, preferred_provider)]
+        self.compacted_providers = compacted_providers if compacted_providers is not None else set()
+        self.pending = [
+            _ProviderAttempt(entry, compacted=entry["name"] in self.compacted_providers)
+            for entry in _prefer_turn_provider(clients, preferred_provider)
+        ]
         self.messages = messages
         self.stream = stream
         self.use_tools = use_tools
@@ -1106,10 +1120,13 @@ class _ProviderRequests:
             _provider_available(attempt.entry["name"]) for attempt in self.pending
         )
 
-    def _kwargs(self, entry: dict) -> dict:
+    def _kwargs(self, entry: dict, *, compacted: bool = False) -> dict:
+        messages = self.messages
+        if compacted:
+            messages = _compact_messages(messages, from_saved_tools=self.stream and not self.use_tools)
         kwargs = {
             "model": entry["model"],
-            "messages": _messages_for_provider(self.messages, entry["name"], self.signatures),
+            "messages": _messages_for_provider(messages, entry["name"], self.signatures),
             "max_tokens": 8192,
         }
         if self.stream:
@@ -1134,7 +1151,7 @@ class _ProviderRequests:
                     self.outcomes[name] = "cooldown"
                     log.info("%sprovider=%s temporarily unavailable; skipping", self.log_prefix, name)
             else:
-                return await self.quota_retry.recover(self.outcomes)
+                return await self.quota_retry.recover(self.outcomes, self.compacted_providers)
 
             delay = attempt.ready_at - time.monotonic()
             if delay > 0:
@@ -1230,15 +1247,19 @@ class _ProviderRequests:
         self.pending.remove(attempt)
         entry = attempt.entry
         name = entry["name"]
-        kwargs = attempt.kwargs if attempt.kwargs is not None else self._kwargs(entry)
+        kwargs = attempt.kwargs if attempt.kwargs is not None else self._kwargs(entry, compacted=attempt.compacted)
         try:
             if self.stream:
-                return await _open_provider_stream(entry, kwargs)
-            return await entry["client"].chat.completions.create(**kwargs), name
+                response = await _open_provider_stream(entry, kwargs)
+            else:
+                response = await entry["client"].chat.completions.create(**kwargs), name
         except RateLimitError as e:
-            self.outcomes[name] = _provider_error_reason(e)
-            self.quota_retry.record(entry, kwargs, e, self.outcomes[name])
-            log.warning("%sprovider=%s rate limited; skipping to next provider: %s", self.log_prefix, name, e)
+            reason = self.outcomes[name] = _provider_error_reason(e)
+            if reason == "context":
+                self._retry_with_compact_context(attempt, kwargs, e)
+            else:
+                self.quota_retry.record(entry, kwargs, e, reason, compacted=attempt.compacted)
+                log.warning("%sprovider=%s rate limited; skipping to next provider: %s", self.log_prefix, name, e)
         except (APITimeoutError, TimeoutError) as e:
             self.outcomes[name] = "timeout"
             _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout")
@@ -1250,13 +1271,8 @@ class _ProviderRequests:
                 if attempt.number < 3:
                     ready_at = time.monotonic() + 2 ** (attempt.number - 1)
                     self.pending.append(_ProviderAttempt(entry, attempt.number + 1, ready_at, attempt.compacted, kwargs))
-            elif _is_input_too_large(e) and not attempt.compacted and attempt.number < 3:
-                kwargs["messages"] = _messages_for_provider(
-                    _compact_messages(self.messages, from_saved_tools=self.stream and not self.use_tools),
-                    name, self.signatures,
-                )
-                log.warning("%sprovider=%s input too large; retrying with active-turn context: %s", self.log_prefix, name, e)
-                self.pending.insert(0, _ProviderAttempt(entry, attempt.number + 1, compacted=True, kwargs=kwargs))
+            elif self.outcomes[name] == "context":
+                self._retry_with_compact_context(attempt, kwargs, e)
             else:
                 if getattr(e, "status_code", None) in (402, 403, 404):
                     _cooldown_provider(name, config.PROVIDER_API_ERROR_COOLDOWN_S, f"http_{e.status_code}")
@@ -1264,7 +1280,22 @@ class _ProviderRequests:
         except Exception as e:
             self.outcomes[name] = "failed"
             log.warning("%sprovider=%s attempt=%d unexpected error (skipping): %s", self.log_prefix, name, attempt.number, e)
+        else:
+            if attempt.compacted:
+                self.compacted_providers.add(name)
+            return response
         return None
+
+    def _retry_with_compact_context(self, attempt: _ProviderAttempt, kwargs: dict, error: APIError) -> None:
+        name = attempt.entry["name"]
+        log.warning("%sprovider=%s request exceeded its input limit: %s", self.log_prefix, name, error)
+        if attempt.compacted or attempt.number >= 3:
+            return
+        compact = self._kwargs(attempt.entry, compacted=True)
+        if compact["messages"] == kwargs["messages"]:
+            return
+        self.pending.insert(0, _ProviderAttempt(attempt.entry, attempt.number + 1, compacted=True, kwargs=compact))
+        log.info("%sprovider=%s input too large; retrying with active-turn context", self.log_prefix, name)
 
 
 async def _call(
@@ -1272,10 +1303,12 @@ async def _call(
     signatures: dict[int, tuple[str, str]] | None = None,
     preferred_provider: str | None = None,
     stronger: bool = False,
+    compacted_providers: set[str] | None = None,
 ) -> tuple:
     requests = _ProviderRequests(
         messages, stream=False, use_tools=use_tools, quota_retry=quota_retry or _ToolQuotaRetry(),
         signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
+        compacted_providers=compacted_providers,
     )
     return await requests.next_response()
 
@@ -1573,12 +1606,14 @@ async def run(
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
     web_reads: _WebReadCache = {}
+    compacted_providers: set[str] = set()
     preferred_provider = None
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         options = {"signatures": signatures} if signatures else {}
         response, provider = await _call(
-            messages, quota_retry=quota_retry, preferred_provider=preferred_provider, stronger=stronger, **options,
+            messages, quota_retry=quota_retry, preferred_provider=preferred_provider, stronger=stronger,
+            compacted_providers=compacted_providers, **options,
         )
         quota_retry.reset_step()
         choice = response.choices[0]
@@ -1613,7 +1648,8 @@ async def run(
                 repair_messages = messages + [{"role": "user", "content": _REPAIR_USER}]
                 options = {"signatures": signatures} if signatures else {}
                 response2, provider2 = await _call(
-                    repair_messages, use_tools=False, preferred_provider=provider, stronger=stronger, **options,
+                    repair_messages, use_tools=False, preferred_provider=provider, stronger=stronger,
+                    compacted_providers=compacted_providers, **options,
                 )
                 provider_used = provider2
                 repair_choice = response2.choices[0]
@@ -1722,6 +1758,7 @@ async def run_stream(
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
     web_reads: _WebReadCache = {}
+    compacted_providers: set[str] = set()
     preferred_provider = None
 
     iteration = 0
@@ -1744,6 +1781,7 @@ async def run_stream(
                     messages, stream=True, use_tools=not from_saved_tools, quota_retry=quota_retry,
                     signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
                     hedge_startup=iteration == 0 and not from_saved_tools,
+                    compacted_providers=compacted_providers,
                 )
             stream_task = asyncio.create_task(requests.next_response())
             wait_started = time.monotonic()
@@ -1973,7 +2011,8 @@ async def run_stream(
                     ]
                     options = {"signatures": signatures} if signatures else {}
                     response2, provider2 = await _call(
-                        repair_messages, use_tools=False, preferred_provider=provider, stronger=stronger, **options,
+                        repair_messages, use_tools=False, preferred_provider=provider, stronger=stronger,
+                        compacted_providers=compacted_providers, **options,
                     )
                     provider_used = provider2
                     repair_choice = response2.choices[0]

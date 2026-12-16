@@ -61,7 +61,7 @@ Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` to add a provider with a 
 
 The configured order starts each new user turn. After a model produces a tool step, its client gets first chance to continue that turn. Cooldowns still apply, and the remaining clients keep their configured fallback order. A model also gets first chance to repair its own thinking-only response.
 
-If a provider rejects a request specifically because its input is too large, the adapter retries that provider once with a compact system prompt and only the active user turn (plus ambient memory and live tool results). This preserves the current task while dropping older replay history; ordinary requests retain the full prompt and history.
+If a provider rejects a request because its input is too large, the adapter can retry that provider once with a compact system prompt and only the active user turn, including attachments, ambient memory, and verbatim tool results. An explicit size rejection can also arrive as HTTP 429. It follows the size recovery path without placing the provider in quota cooldown. After the provider accepts the smaller context, later model calls to that provider in the same turn use the same context policy with all newly completed tool results. Other providers and future user turns start with full context again. The model request changes without editing the stored transcript.
 
 | Priority | Name | Model | Notes |
 |---|---|---|---|
@@ -393,12 +393,14 @@ The **cache** is extended with `turn_messages` directly. SQLite stores `turn_mes
 
 ### 6.4 History sent to the model
 
-Every LLM call receives:
+By default, chat model calls receive:
 ```
 [system prompt] + [sanitized history] + [user message] + [tool results so far this turn]
 ```
 
 `_sanitize_history()` is whitelist-based — it keeps only API-safe keys (`role`, `content`, `tool_calls`, `name`, `tool_call_id`) and drops malformed messages. Anything else (stray UI fields, extensions) is silently discarded.
+
+The provider-specific input-limit recovery in §3 can omit older replay history while retaining the active turn intact.
 
 ### 6.5 Tool result summarization
 

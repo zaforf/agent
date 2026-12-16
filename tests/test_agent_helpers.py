@@ -164,7 +164,8 @@ def test_compact_messages_keeps_memory_and_active_turn():
     assert compacted[-1]["content"] == "tool result"
 
 
-def test_repair_call_context_retry_keeps_original_request_and_evidence(providers):
+@pytest.mark.parametrize("output_channel", ["default", "telegram"])
+def test_repair_call_context_retry_keeps_original_request_and_evidence(providers, output_channel):
     import httpx
     from openai import APIStatusError
 
@@ -191,7 +192,7 @@ def test_repair_call_context_retry_keeps_original_request_and_evidence(providers
         {"role": "user", "content": agent._REPAIR_USER},
     ]
     messages = [
-        {"role": "system", "content": "full system"},
+        {"role": "system", "content": agent._build_system_prompt(output_channel=output_channel)},
         {"role": "user", "content": "Old question"},
         {"role": "assistant", "content": "Old answer"},
         *active_turn,
@@ -203,6 +204,7 @@ def test_repair_call_context_retry_keeps_original_request_and_evidence(providers
     retry = provider.calls[1]
     assert retry["tools"] is None
     assert retry["messages"][0]["role"] == "system"
+    assert ("## Output (Telegram)" in retry["messages"][0]["content"]) == (output_channel == "telegram")
     assert retry["messages"][1:] == active_turn
 
 

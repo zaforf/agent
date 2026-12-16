@@ -411,8 +411,10 @@ def test_provider_exhaustion_reports_each_cause(provider_client, monkeypatch, ca
     install(handler, include_cerebras=True)
     detail = _exhaustion_detail(client, stream, "mixed-exhaustion")
     expected = ["primary.test"] * (2 if stream else 1)
-    expected += ["fallback.test"] * (2 if size_status == 413 else 1) + ["cerebras.test"]
+    expected += ["fallback.test", "fallback.test", "cerebras.test"]
     assert requests == expected
+    assert "gemini-gemma4-26b" in agent._provider_cooldowns
+    assert "groq" not in agent._provider_cooldowns
     assert "Gemma 26B reached a chat quota or rate limit" in detail
     assert "Groq rejected the request as too large" in detail
     assert "Cerebras reported a billing issue" in detail
@@ -591,6 +593,20 @@ def _quota_error(retry_after, message="quota", **error_fields):
     return httpx.Response(429, headers=headers, json={"error": {"message": message, **error_fields}})
 
 
+def _assert_compact_retry_keeps_tools(rejected, retry):
+    system = retry["messages"][0]
+    assert system["role"] == "system"
+    assert len(system["content"]) < len(rejected["messages"][0]["content"])
+    assert retry == {**rejected, "messages": [system, *rejected["messages"][1:]]}
+    assert retry["tools"] and retry["tool_choice"] == "auto"
+    assistant, tool = retry["messages"][-2:]
+    assert assistant["tool_calls"][0]["id"] == "lookup-Austin"
+    assert tool == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin",
+        "content": "Search results for Austin.",
+    }
+
+
 _GROQ_TPM = "Rate limit reached for model on tokens per minute (TPM): Limit 8000, Used 4383, Requested 5114"
 
 
@@ -605,6 +621,106 @@ def _assert_answer(client, stream, session_id, provider, **turn):
         assert response.status_code == 200, response.text
         assert response.json()["provider"] == provider
         assert response.json()["response"] == "Fallback answer."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    ("size_status", "size_error"),
+    [
+        (400, {"message": "Request too large for the model context length."}),
+        (413, {"message": "Request too large for the model context length."}),
+        (429, {"message": "Request rejected.", "code": "request_too_large"}),
+    ],
+    ids=["context-400", "context-413", "size-code-429"],
+)
+@pytest.mark.parametrize("use_fallback", [False, True], ids=["same-provider", "fallback"])
+def test_provider_reuses_accepted_compact_context_within_turn(
+    provider_client, monkeypatch, stream, size_status, size_error, use_fallback,
+):
+    client, install = provider_client
+    session_id = "reuse-provider-context-fit"
+    prior_history = [
+        {"role": "user", "content": "Which campus are we discussing?"},
+        {"role": "assistant", "content": "The Austin campus."},
+    ]
+    db.append_turn(session_id, prior_history[0]["content"], prior_history)
+    user_message = {"role": "user", "content": "Find the accessible entrance."}
+    next_message = {"role": "user", "content": "When does it close?"}
+    memory = "Prefers routes with ramps."
+    result = '  Réception: "South entrance"\nRoute: A\\B\n'
+    searches = []
+    requests = []
+
+    async def prefetch(text, history):
+        return [memory] if text == user_message["content"] else []
+
+    def search(query):
+        searches.append(query)
+        return result
+
+    def handler(request):
+        host = request.url.host
+        body = json.loads(request.content)
+        requests.append((host, body))
+        messages = body["messages"]
+        if host == "fallback.test" or messages[-1] == next_message:
+            return _answer(stream)
+        if prior_history[0] in messages:
+            return httpx.Response(size_status, json={"error": size_error})
+        if messages[-1] == user_message:
+            return _lookup(stream)
+        if use_fallback:
+            return httpx.Response(503, json={"error": {"message": "Temporarily unavailable"}})
+        return _answer(stream)
+
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler)
+
+    _assert_answer(
+        client, stream, session_id, "groq" if use_fallback else "gemini-gemma4-26b",
+        message=user_message["content"],
+    )
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message=next_message["content"])
+
+    full, compact, continuation = (body for _, body in requests[:3])
+    memory_message = full["messages"][-2]
+    assert memory_message["role"] == "user" and memory in memory_message["content"]
+    assert full["messages"][1:] == [*prior_history, memory_message, user_message]
+    assert compact["messages"][1:] == [memory_message, user_message]
+    assert searches == ["Austin"]
+
+    assistant, tool = continuation["messages"][-2:]
+    assert assistant["role"] == "assistant" and assistant["tool_calls"] == [{
+        "id": "lookup-Austin", "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query": "Austin"}'},
+    }]
+    assert tool == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": result,
+    }
+    if use_fallback:
+        fallback_host, fallback = requests[-2]
+        assert fallback_host == "fallback.test"
+        assert fallback["messages"] == [*full["messages"], assistant, tool]
+
+    replayed_assistant = assistant if assistant.get("content") is not None else {
+        "role": "assistant", "tool_calls": assistant["tool_calls"],
+    }
+    next_host, next_body = requests[-1]
+    assert next_host == "primary.test"
+    assert next_body["messages"] == [
+        full["messages"][0], *prior_history, user_message, replayed_assistant, tool,
+        {"role": "assistant", "content": "Fallback answer."}, next_message,
+    ]
+
+    assert continuation["messages"][1:-2] == compact["messages"][1:], (
+        "The first post-tool request must reuse the accepted history slice."
+    )
+    assert continuation == {**compact, "messages": [*compact["messages"], assistant, tool]}
+    assert [host for host, _ in requests] == [
+        "primary.test", "primary.test", "primary.test",
+        *(["fallback.test"] if use_fallback else []), "primary.test",
+    ]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
@@ -1077,6 +1193,57 @@ def test_short_quota_recovers_same_model_step(provider_client, quota_timeline, s
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_short_quota_recovery_remembers_compact_context(provider_client, quota_timeline, stream):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    request_bodies = []
+    session_id = "quota-resume-compact"
+    prior_history = [
+        {"role": "user", "content": "Which campuses are we comparing?"},
+        {"role": "assistant", "content": "Austin and Dallas."},
+    ]
+    user_message = {"role": "user", "content": "Find the accessible entrance at each campus."}
+    db.append_turn(session_id, prior_history[0]["content"], prior_history)
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        request_bodies.append(json.loads(request.content))
+        if len(request_bodies) == 1:
+            return _lookup(stream)
+        if len(request_bodies) == 2:
+            return _quota_error(None, "Request rejected.", code="request_too_large")
+        if len(request_bodies) == 3:
+            return _quota_error("2")
+        if len(request_bodies) == 4:
+            return _lookup(stream, "Dallas")
+        return _answer(stream)
+
+    install(handler, primary_only=True)
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message=user_message["content"])
+
+    primary_request = ("request", "primary.test")
+    assert timeline == [
+        primary_request, ("tool", "Austin"), primary_request, primary_request,
+        ("sleep", 2), primary_request, ("tool", "Dallas"), primary_request,
+    ]
+    initial, oversized, rate_limited, recovered, continuation = request_bodies
+    assert initial["messages"][1:] == [*prior_history, user_message]
+    austin_call, austin_result, dallas_call, dallas_result = continuation["messages"][-4:]
+    for query, call, result in [
+        ("Austin", austin_call, austin_result), ("Dallas", dallas_call, dallas_result),
+    ]:
+        assert call["role"] == "assistant" and call["tool_calls"][0]["id"] == f"lookup-{query}"
+        assert result == {
+            "role": "tool", "name": "web_search", "tool_call_id": f"lookup-{query}",
+            "content": f"Search results for {query}.",
+        }
+    assert oversized == {**initial, "messages": [*initial["messages"], austin_call, austin_result]}
+    assert rate_limited["messages"][1:] == [user_message, austin_call, austin_result]
+    assert recovered == rate_limited
+    assert continuation == {**recovered, "messages": [*recovered["messages"], dallas_call, dallas_result]}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
 def test_short_quota_prefers_immediate_fallback(provider_client, quota_timeline, stream):
     client, install = provider_client
     timeline, _ = quota_timeline
@@ -1109,6 +1276,7 @@ def test_short_quota_skips_ineligible_retry(
 ):
     client, install = provider_client
     timeline, _ = quota_timeline
+    rejected_requests = []
     if not current_tool:
         db.append_turn("quota-ineligible", "earlier question", [
             {"role": "user", "content": "earlier question"},
@@ -1124,13 +1292,18 @@ def test_short_quota_skips_ineligible_retry(
         timeline.append(("request", request.url.host))
         if current_tool and len(timeline) == 1:
             return _lookup(stream)
+        rejected_requests.append(json.loads(request.content))
         return _quota_error(retry_after, message)
 
     install(handler, primary_only=True)
     detail = _exhaustion_detail(client, stream, "quota-ineligible")
-    assert ("too large" if message == "prompt too large" else "quota or rate limit") in detail
+    size_rejection = message == "prompt too large"
+    assert ("too large" if size_rejection else "quota or rate limit") in detail
     expected = [("request", "primary.test"), ("tool", "Austin")] if current_tool else []
-    assert timeline == [*expected, ("request", "primary.test")]
+    assert timeline == expected + [("request", "primary.test")] * (2 if size_rejection else 1)
+    if size_rejection:
+        _assert_compact_retry_keeps_tools(*rejected_requests)
+        assert "gemini-gemma4-26b" not in agent._provider_cooldowns
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
@@ -1370,19 +1543,25 @@ def test_groq_tpm_synthesis_skips_ineligible_failures(
 ):
     client, install = provider_client
     timeline, _ = quota_timeline
+    rejected_requests = []
 
     def handler(request):
         timeline.append(("request", request.url.host))
         if current_tool and len(timeline) == 1:
             return _lookup(stream)
+        rejected_requests.append(json.loads(request.content))
         return _quota_error("12", message, code=code)
 
     install(handler)
     agent._provider_cooldowns["gemini-gemma4-26b"] = agent.time.monotonic() + 60
     detail = _exhaustion_detail(client, stream, "groq-tpm-ineligible")
-    assert ("too large" if code == "context_length_exceeded" else "quota or rate limit") in detail
+    size_rejection = code == "context_length_exceeded"
+    assert ("too large" if size_rejection else "quota or rate limit") in detail
     expected = [("request", "fallback.test"), ("tool", "Austin")] if current_tool else []
-    assert timeline == [*expected, ("request", "fallback.test")]
+    assert timeline == expected + [("request", "fallback.test")] * (2 if size_rejection else 1)
+    if size_rejection:
+        _assert_compact_retry_keeps_tools(*rejected_requests)
+        assert "groq" not in agent._provider_cooldowns
 
 
 def test_short_quota_recovers_after_fallback_stream_interrupts(provider_client, quota_timeline):
