@@ -1,0 +1,197 @@
+"""Exercise the turn eval through the real agent loop with fake completions."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+import agent
+from evals import turns
+from tests.conftest import text_chunk, tool_chunk
+
+
+def _call(name, **args):
+    return tool_chunk(0, f"call_{name}", name, json.dumps(args))
+
+
+def _usage(prompt_tokens):
+    return SimpleNamespace(choices=[], usage=SimpleNamespace(prompt_tokens=prompt_tokens))
+
+
+def test_turn_suite_replays_fixture_evidence_and_tutoring_memory(providers, monkeypatch):
+    source = "https://larkspur.example/docs/retries"
+    selected, other = providers([
+        [
+            [text_chunk("<think>private</think>"), _call("web_search", query="Larkspur retry"), _usage(10)],
+            [_call("fetch_url", url=source, prompt="Extract the exact retry rule."), _usage(20)],
+            [text_chunk(f"Wait at least 7 seconds. Source: {source}"), _usage(30)],
+            [_call("recall", query="tutoring preferences"), _usage(40)],
+            [text_chunk("At 0 ms the request fails; retry at 7,000 ms."), _usage(50)],
+            [_call("workspace_read", path="handler.py"), _usage(60)],
+            [text_chunk("A blocking SDK stalls the event loop. Bound the worker pool.")],
+        ],
+        [],
+    ], names=["selected", "other"])
+    original_clients = agent._clients
+    original_tools = agent.TOOL_FUNCTIONS
+
+    pauses = []
+    sleep = asyncio.sleep
+
+    async def record_pause(seconds):
+        if seconds == 2:
+            pauses.append(len(selected.calls))
+        else:
+            await sleep(seconds)
+
+    monkeypatch.setattr(turns.asyncio, "sleep", record_pause)
+    result = asyncio.run(turns.run_suite("selected", pause_seconds=2))
+
+    assert pauses == [3, 5]
+    assert result["tool_names"] == [schema["function"]["name"] for schema in agent.TOOL_SCHEMAS]
+    assert result["tool_schema_count"] == len(agent.TOOL_SCHEMAS)
+    assert result["provider"] == "selected"
+    assert result["model"] == "m-selected"
+    assert other.calls == []
+    assert agent._clients is original_clients
+    assert agent.TOOL_FUNCTIONS is original_tools
+    research, tutor, coding = result["turns"]
+    assert [row["id"] for row in result["turns"]] == ["research", "tutor", "coding"]
+    assert [row["terminal"]["type"] for row in result["turns"]] == ["done"] * 3
+    assert [[call["name"] for call in row["tool_calls"]] for row in result["turns"]] == [
+        ["web_search", "fetch_url"], ["recall"], ["workspace_read"],
+    ]
+    assert [row["input_tokens"] for row in result["turns"]] == [60, 90, None]
+    assert source in research["answer"]
+    assert "private" not in research["answer"]
+    assert "7,000 ms" in tutor["answer"]
+    assert "event loop" in coding["answer"]
+    assert all(
+        0 <= row["first_tool_ms"] <= row["first_text_ms"] <= row["total_ms"]
+        for row in result["turns"]
+    )
+
+    research_final = selected.calls[2]["messages"]
+    evidence = [msg["content"] for msg in research_final if msg["role"] == "tool"]
+    assert len(evidence) == 2
+    assert "7 seconds" in evidence[-1]
+    tutor_initial = selected.calls[3]["messages"]
+    assert research["answer"] in [msg.get("content") for msg in tutor_initial]
+    assert "timeline" in tutor_initial[-2]["content"]
+    coding_initial = selected.calls[5]["messages"]
+    assert tutor["answer"] in [msg.get("content") for msg in coding_initial]
+    assert not any((msg.get("content") or "").startswith("[Memory") for msg in coding_initial)
+    assert "async def handler" in selected.calls[6]["messages"][-1]["content"]
+    assert all(call["tools"] == agent.TOOL_SCHEMAS for call in selected.calls)
+
+
+@pytest.mark.parametrize("failure", [SyntaxError, TypeError])
+def test_turn_suite_blocks_unlisted_tools_and_reports_safe_failure(
+    providers, monkeypatch, caplog, failure
+):
+    executed = []
+
+    def forbidden(**kwargs):
+        executed.append(kwargs)
+        raise AssertionError("The eval reached a real tool")
+
+    monkeypatch.setattr(agent, "TOOL_FUNCTIONS", {
+        "shell_exec": forbidden,
+        "workspace_search_replace": forbidden,
+    })
+    selected, other = providers([
+        [
+            [_call("shell_exec", command="echo from the model")],
+            [_call("workspace_search_replace", path="handler.py", old_string="a", new_string="b")],
+            [_call("fetch_url", url="https://outside-fixtures.example", prompt="Read it.")],
+            [tool_chunk(0, "call_malformed", "fetch_url", "{")],
+            failure("private-provider-error-body"),
+        ],
+        [],
+    ], names=["selected", "other"])
+
+    result = asyncio.run(turns.run_suite("selected"))
+
+    [failed] = result["turns"]
+    assert failed["terminal"] == {"type": "error", "reason": failure.__name__}
+    assert failed["answer"] == ""
+    assert failed["input_tokens"] is None
+    assert 0 <= failed["first_tool_ms"] <= failed["total_ms"]
+    assert failed["first_text_ms"] is None
+    assert [call["allowed"] for call in failed["tool_calls"]] == [False, False, True, True]
+    assert executed == []
+    tool_results = [call["messages"][-1]["content"] for call in selected.calls[1:]]
+    assert tool_results[:3] == [
+        "Unknown tool: shell_exec",
+        "Unknown tool: workspace_search_replace",
+        "No fixture for that URL.",
+    ]
+    assert tool_results[3].startswith("Error in fetch_url:")
+    assert "private-provider-error-body" not in json.dumps(result)
+    assert "private-provider-error-body" not in caplog.text
+    assert other.calls == []
+
+
+def test_turn_suite_preserves_partial_text_after_stream_failure(providers, monkeypatch):
+    selected = providers([[]], names=["selected"])
+
+    async def fail_mid_stream(**kwargs):
+        async def chunks():
+            yield text_chunk("The documented policy")
+            raise RuntimeError("private-stream-error-body")
+
+        return chunks()
+
+    monkeypatch.setattr(selected, "create", fail_mid_stream)
+
+    result = asyncio.run(turns.run_suite("selected"))
+
+    [failed] = result["turns"]
+    assert failed["terminal"] == {"type": "error", "reason": "RuntimeError"}
+    assert failed["answer"] == "The documented policy"
+    assert failed["completion_calls"] == 1
+    assert failed["first_tool_ms"] is None
+    assert 0 <= failed["first_text_ms"] <= failed["total_ms"]
+    assert "private-stream-error-body" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+def test_turn_suite_closes_received_sdk_stream(providers, monkeypatch, cancel):
+    selected = providers([[]], names=["selected"])
+    closed = []
+
+    async def exercise():
+        entered = asyncio.Event()
+
+        class OpenStream:
+            async def __aiter__(self):
+                yield text_chunk("Answer in progress")
+                entered.set()
+                await asyncio.Future()
+
+            async def close(self):
+                closed.append(True)
+
+        async def create(**kwargs):
+            return OpenStream()
+
+        monkeypatch.setattr(selected, "create", create)
+        if cancel:
+            task = asyncio.create_task(turns.run_suite("selected"))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=1)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        else:
+            report = await turns.run_suite("selected", timeout_seconds=0.15)
+            [failed] = report["turns"]
+            assert failed["terminal"] == {"type": "error", "reason": "Turn timed out."}
+            assert failed["answer"] == "Answer in progress"
+            assert 0 <= failed["first_text_ms"] <= failed["total_ms"]
+
+    asyncio.run(exercise())
+
+    assert closed == [True]
