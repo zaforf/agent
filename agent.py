@@ -356,6 +356,43 @@ class _ToolBatchError(httpx.RemoteProtocolError):
     """The stream ended without a usable batch of function calls."""
 
 
+class _KiloToolText:
+    """Detect tool template text without treating it as a callable request."""
+
+    _OPENER = '<|open|>argument key="'
+    _TOKENS = re.compile(r"`+|" + re.escape(_OPENER))
+
+    def __init__(self):
+        self._pending = ""
+        self._code_ticks = 0
+        self.rejected = False
+
+    def feed(self, chunk: str, *, final: bool = False) -> str:
+        text = self._pending + chunk
+        self._pending = ""
+        for token in self._TOKENS.finditer(text):
+            if token[0][0] == "`":
+                # A delimiter can span deltas. Retain its run until the next
+                # character so a split fence or double-backtick span still works.
+                if token.end() == len(text) and not final:
+                    self._pending = token[0]
+                    return text[:token.start()]
+                count = len(token[0])
+                if not self._code_ticks:
+                    self._code_ticks = count
+                elif self._code_ticks == count:
+                    self._code_ticks = 0
+            elif not self._code_ticks:
+                self.rejected = True
+                return text[:token.start()]
+        if not final and not self._code_ticks:
+            start = text.rfind("<", max(0, len(text) - len(self._OPENER) + 1))
+            if start >= 0 and self._OPENER.startswith(text[start:]):
+                self._pending = text[start:]
+                return text[:start]
+        return text
+
+
 def _turn_messages_for_stream_error(
     messages: list[dict],
     turn_start: int,
@@ -943,7 +980,14 @@ async def _create_provider_completion(entry: dict, kwargs: dict):
         kwargs = {**kwargs, "extra_body": options}
         # The eligible GLM and Astra endpoints don't advertise this optional hint.
         kwargs.pop("parallel_tool_calls", None)
-    return await entry["client"].chat.completions.create(**kwargs)
+    response = await entry["client"].chat.completions.create(**kwargs)
+    if entry["name"] == "kilo-free" and not kwargs.get("stream") and response.choices:
+        content = _visible_after_think(response.choices[0].message.content or "")
+        tool_text = _KiloToolText()
+        tool_text.feed(content, final=True)
+        if tool_text.rejected:
+            raise _ToolBatchError("The provider sent tool syntax as answer text.")
+    return response
 
 
 async def _open_provider_stream(entry: dict, kwargs: dict) -> _ProviderStream:
@@ -1188,7 +1232,7 @@ class _ToolQuotaRetry:
                 response = await _open_provider_stream(entry, kwargs)
             else:
                 response = await _create_provider_completion(entry, kwargs), name
-        except (APIError, TimeoutError) as e:
+        except (APIError, TimeoutError, _ToolBatchError) as e:
             outcomes[name] = _provider_error_reason(e)
             if isinstance(e, RateLimitError) and outcomes[name] != "context":
                 self.record(entry, kwargs, e, outcomes[name])
@@ -1442,6 +1486,10 @@ class _ProviderRequests:
             self.outcomes[name] = "timeout"
             _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout")
             log.warning("%sprovider=%s request timed out: %s", self.log_prefix, name, e.__cause__ or e)
+        except _ToolBatchError as e:
+            self.outcomes[name] = _provider_error_reason(e)
+            _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "stream_interrupt")
+            log.warning("%sprovider=%s returned invalid tool output: %s", self.log_prefix, name, e)
         except APIError as e:
             self.outcomes[name] = _provider_error_reason(e)
             if _is_transient_provider_error(e):
@@ -2002,6 +2050,7 @@ async def run_stream(
             # The raw stream contains the thoughts; we capture them for the debug log.
             stripper        = _ThinkStripper()
             tool_mode       = False   # once True, suppress text forwarding
+            tool_text       = _KiloToolText() if provider == "kilo-free" else None
 
             if opened.prefetched is not None:
                 initial, iterator = opened.prefetched
@@ -2100,6 +2149,8 @@ async def run_stream(
                     raw_parts.append(delta.content)
                     prev_state = stripper._state
                     forwarded  = stripper.feed(delta.content)
+                    if tool_text is not None:
+                        forwarded = tool_text.feed(forwarded)
                     # Thinking block just closed → tell the UI to drop the stale count.
                     # The model may still be generating before streaming its first output
                     # token, so we keep the dots visible rather than hiding entirely.
@@ -2115,6 +2166,8 @@ async def run_stream(
                         if not visible_parts and progress.stage != "reasoning":
                             progress.update("reasoning")
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
+                    if tool_text is not None and tool_text.rejected:
+                        raise _ToolBatchError("The provider sent tool syntax as answer text.")
 
             specs: list[tuple[str, str, dict]] = []
             if not hit_length_limit and (tool_mode or finish_reason == "tool_calls"):
@@ -2141,6 +2194,8 @@ async def run_stream(
             quota_retry.reset_step()
             # Flush any partial thought buffer
             tail = stripper.finalize()
+            if tool_text is not None:
+                tail = tool_text.feed(tail, final=True)
             if tail and not tool_mode:
                 visible_parts.append(tail)
                 yield {"type": "text_chunk", "text": tail}

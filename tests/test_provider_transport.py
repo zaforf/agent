@@ -339,9 +339,9 @@ def _sse_chunk(*, model="test", finish_reason=None, **delta):
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-def _answer(stream=True, *, model="test", stream_finish_reason=None):
+def _answer(stream=True, *, model="test", stream_finish_reason=None, answer="Fallback answer."):
     if stream:
-        output = _sse_chunk(model=model, content="Fallback answer.")
+        output = _sse_chunk(model=model, content=answer)
         if stream_finish_reason is not None:
             output += _sse_chunk(model=model, finish_reason=stream_finish_reason)
         return httpx.Response(
@@ -354,7 +354,7 @@ def _answer(stream=True, *, model="test", stream_finish_reason=None):
         "object": "chat.completion",
         "created": 0,
         "model": model,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Fallback answer."}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
     })
 
 
@@ -2020,6 +2020,131 @@ def test_configured_kilo_free_continues_tool_turn_anonymously(
     monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "kilo-free")
     _, stronger_order = agent._ordered_clients([messages[-3]], stronger=True)
     assert stronger_order[0]["name"] == "kilo-free"
+
+
+_KILO_NEMOTRON_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+_KILO_TOOL_TEXT_DELTAS = (
+    "<|op",
+    "en|>argument ",
+    'key="query" type="string"<|sep|>campus entrances<|close|>argument'
+    "<|close|>call<|close|>tools<|close|>message<|sep|>",
+)
+
+
+@pytest.fixture
+def kilo_text_transport(provider_client, load_configured_providers, monkeypatch):
+    client, install = provider_client
+
+    async def unexpected_tool(name, args):
+        pytest.fail(f"Text-only completion dispatched {name}")
+
+    monkeypatch.setattr(agent, "_run_tool_async", unexpected_tool)
+
+    def serve(stream, deltas, *, kilo_model=_KILO_NEMOTRON_MODEL):
+        requests = []
+        source_model = kilo_model or _LOCAL_MODEL
+
+        def handler(request):
+            model = json.loads(request.content)["model"]
+            requests.append(model)
+            if model != source_model:
+                assert model == _LOCAL_MODEL
+                return _answer(stream, model=model, stream_finish_reason="stop")
+            if not stream:
+                return _answer(False, model=model, answer="".join(deltas))
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=b"".join(_sse_chunk(model=model, content=text) for text in deltas)
+                + _sse_chunk(model=model, finish_reason="stop") + b"data: [DONE]\n\n",
+            )
+
+        install(handler, providers=load_configured_providers(
+            **_LOCAL_ENV, GEMINI_API_KEY=None, GROQ_API_KEY=None, CEREBRAS_API_KEY=None,
+            KILO_FREE_MODEL=kilo_model,
+        ))
+        return client, requests
+
+    return serve
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_kilo_tool_text_before_answer_falls_back(kilo_text_transport, stream):
+    client, requests = kilo_text_transport(stream, _KILO_TOOL_TEXT_DELTAS)
+    session_id = "kilo-tool-text-fallback"
+
+    if stream:
+        events = _stream_turn(client, session_id)
+        assert "".join(e["text"] for e in events if e["type"] == "text_chunk") == "Fallback answer."
+        assert [e["type"] for e in events if e["type"] not in {"status", "text_chunk"}] == ["done"]
+        assert events[-1]["provider"] == "local"
+        assert "<|" not in json.dumps(events)
+    else:
+        _assert_answer(client, False, session_id, "local")
+
+    assert requests == [_KILO_NEMOTRON_MODEL, _LOCAL_MODEL]
+    assert db.get_history(session_id) == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "Fallback answer."},
+    ]
+
+
+@pytest.mark.parametrize(
+    "model, deltas",
+    [
+        pytest.param(_KILO_NEMOTRON_MODEL, _KILO_TOOL_TEXT_DELTAS, id="split-marker"),
+        pytest.param("kilo-auto/free", ("".join(_KILO_TOOL_TEXT_DELTAS),), id="auto-same-chunk"),
+    ],
+)
+def test_kilo_stream_tool_text_after_answer_preserves_prefix_and_errors(kilo_text_transport, model, deltas):
+    prefix = "The campus has two entrances."
+    first, *remaining = deltas
+    client, requests = kilo_text_transport(True, (prefix + first, *remaining), kilo_model=model)
+    session_id = "kilo-tool-text-partial"
+
+    events = _stream_turn(client, session_id)
+
+    assert "".join(e["text"] for e in events if e["type"] == "text_chunk") == prefix
+    assert [e["type"] for e in events if e["type"] not in {"status", "text_chunk"}] == ["error"]
+    assert "<|" not in json.dumps(events)
+    assert requests == [model]
+    history = db.get_history(session_id)
+    assert [message["role"] for message in history] == ["user", "assistant"]
+    assert history[-1].get("_failed") is True
+    assert history[-1]["content"].startswith(prefix)
+    assert "<|" not in json.dumps(history)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    "before, after, kilo",
+    [
+        (("The literal is `",), "`.", True),
+        (("The literal is `", "`"), "``.", True),
+        (("Example follows.\n``", "`text\n"), "\n```", True),
+        ((), "", False),
+    ],
+    ids=["inline", "double-inline", "fenced", "other-provider"],
+)
+def test_tool_text_in_backticks_or_from_another_provider_is_preserved(
+    kilo_text_transport, stream, before, after, kilo,
+):
+    deltas = (*before, *_KILO_TOOL_TEXT_DELTAS, after) if after else _KILO_TOOL_TEXT_DELTAS
+    client, requests = kilo_text_transport(stream, deltas, kilo_model=_KILO_NEMOTRON_MODEL if kilo else None)
+    session_id = "literal-tool-text"
+    answer = "".join(deltas)
+    provider = "kilo-free" if kilo else "local"
+
+    if stream:
+        events = _stream_turn(client, session_id)
+        assert "".join(e["text"] for e in events if e["type"] == "text_chunk") == answer
+        assert events[-1]["type"] == "done"
+        assert events[-1]["provider"] == provider
+    else:
+        _assert_answer(client, False, session_id, provider, answer=answer)
+
+    assert requests == [_KILO_NEMOTRON_MODEL if kilo else _LOCAL_MODEL]
+    assert db.get_history(session_id)[-1]["content"] == answer
 
 
 @pytest.mark.parametrize("finish_reason", [None, "stop"], ids=["eof", "stop"])
