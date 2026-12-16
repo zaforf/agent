@@ -506,6 +506,8 @@ After a successful turn, `main.py` extends the per-session in-memory cache and f
 
 The UI renders from `turn_messages` on `done` for successful turns; canonical history is `GET /sessions/{id}/history`. After an SSE `error` event, the web client calls `loadHistory()` so the feed matches SQLite (partial streamed text + error line) without orphan optimistic-only bubbles.
 
+The composer keeps its draft while history loads during a session switch. Submission becomes available after the history render, independently of the token-count request. A history response from an older session or stream cannot replace the current reply.
+
 **Server-owned streaming (per session):**
 
 - **Multiple chats**: Web sessions may run in parallel, with at most **one** active web producer per `session_id`.

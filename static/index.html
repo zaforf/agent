@@ -1000,10 +1000,11 @@
   });
 
   /** Run after history DOM + KaTeX so heights match rendered math (Bugbot: defer scroll past setTimeout math). */
-  function scrollToLastAssistantAfterLayout() {
+  function scrollToLastAssistantAfterLayout(isCurrentLoad) {
     return new Promise(resolve => {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
+          if (!isCurrentLoad()) { resolve(); return; }
           const assistants = feed.querySelectorAll('.row.agent');
           if (!assistants.length) {
             scrollFeed(true);
@@ -1139,12 +1140,12 @@
 
   let historyLoadId = 0;
 
-  async function updateTokenCount() {
+  async function updateTokenCount(isCurrentLoad = () => true) {
     const tokenSid = sid;
     try {
       const res = await fetch(`/tokens/${tokenSid}`);
       const data = await res.json();
-      if (sid !== tokenSid) return;
+      if (sid !== tokenSid || !isCurrentLoad()) return;
       const tokens = data.tokens || 0;
       const pct = Math.min(100, (tokens / 256000) * 100);
       tokenText.textContent = tokens.toLocaleString() + ' (' + pct.toFixed(1) + '%)';
@@ -1174,13 +1175,17 @@
     const historySid = sid;
     const loadId = ++historyLoadId;
     const streamId = streamStartId;
-    const isCurrentLoad = () => loadId === historyLoadId && historySid === sid;
-    if (!inBackground) messagesEl.style.visibility = 'hidden';
+    const ownsLoad = () => loadId === historyLoadId && historySid === sid;
+    const isCurrentLoad = () => ownsLoad() && streamId === streamStartId;
+    if (!inBackground) {
+      messagesEl.style.visibility = 'hidden';
+      sendBtn.disabled = !isStreaming;
+    }
     try {
       const res  = await fetch(`/sessions/${historySid}/history`);
       if (!res.ok) throw new Error(`History request failed (${res.status})`);
       const data = await res.json();
-      if (!isCurrentLoad() || (inBackground && streamId !== streamStartId)) return;
+      if (!isCurrentLoad()) return;
       feed.innerHTML = '';
       for (const msg of data.messages) {
         if (msg.role === 'user') {
@@ -1205,12 +1210,13 @@
       } else if (Number.isFinite(data.recoverable_turn_id)) {
         addRecoveryAction(historySid, data.recoverable_turn_id);
       }
-      await scrollToLastAssistantAfterLayout();
+      await scrollToLastAssistantAfterLayout(isCurrentLoad);
       if (isCurrentLoad()) highlightSession();
     } finally {
-      if (isCurrentLoad()) {
+      if (ownsLoad()) {
         messagesEl.style.visibility = '';
-        await updateTokenCount();
+        sendBtn.disabled = false;
+        if (isCurrentLoad()) await updateTokenCount(isCurrentLoad);
       }
     }
   }
@@ -1433,9 +1439,10 @@
   }
 
   async function send() {
+    if (isStreaming || sendBtn.disabled) return;
     const streamSid = sid;
     const { text, attachments } = getInputContent();
-    if ((!text && !attachments.length) || isStreaming) return;
+    if (!text && !attachments.length) return;
 
     // Handle /loop command.
     if (text.trim().toLowerCase().startsWith('/loop')) {
