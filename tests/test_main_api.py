@@ -39,6 +39,12 @@ def test_health(client):
     assert "web_search_configured" in body
 
 
+def test_chat_page_does_not_render_provider_badges(client):
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "via ${" not in page.text
+
+
 def test_sessions_empty(client):
     r = client.get("/sessions")
     assert r.status_code == 200

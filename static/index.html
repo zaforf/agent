@@ -316,8 +316,7 @@
     }
     .bubble.expanded .step-body { display: block; }
 
-    /* Fallback tag */
-    .fallback-tag {
+    .generation-note {
       font-size: 10.5px;
       color: var(--text-3);
       margin-bottom: 6px;
@@ -1041,17 +1040,11 @@
   }
 
   /** Create an agent bubble and return its md-content div for streaming into. */
-  function createAgentBubble(fallbackProvider, shouldScroll = true) {
+  function createAgentBubble(shouldScroll = true) {
     const row = document.createElement('div');
     row.className = 'row agent';
     const bub = document.createElement('div');
     bub.className = 'bubble';
-    if (fallbackProvider) {
-      const tag = document.createElement('div');
-      tag.className = 'fallback-tag';
-      tag.textContent = `via ${fallbackProvider}`;
-      bub.appendChild(tag);
-    }
     const md = document.createElement('div');
     md.className = 'md-content';
     bub.appendChild(md);
@@ -1063,7 +1056,7 @@
 
   /** Render a complete agent message. `syncMath`: history load renders KaTeX before scroll anchor runs. */
   function addAgentMsg(text, shouldScroll = true, syncMath = false) {
-    const md = createAgentBubble(null, shouldScroll);
+    const md = createAgentBubble(shouldScroll);
     md.innerHTML = renderMarkdown(text);
     if (syncMath) renderMath(md);
     else setTimeout(() => renderMath(md), 0);
@@ -1430,7 +1423,6 @@
     let textBuffer    = '';     // full response text (all segments)
     let bubbleBuffer  = '';     // text for the current bubble only
     let remembered    = false;
-    let providerUsed  = null;
 
     // Char-by-char animation state
     let _charQueue   = '';
@@ -1558,7 +1550,7 @@
 
           } else if (event.type === 'text_chunk') {
             _hideThinking();
-            if (!agentMd) agentMd = createAgentBubble(null);
+            if (!agentMd) agentMd = createAgentBubble();
             textBuffer  += event.text;
             _charQueue  += event.text;
             if (_charDrainId === null) _charDrainId = requestAnimationFrame(_drainCharQueue);
@@ -1567,9 +1559,8 @@
             }
 
           } else if (event.type === 'done') {
-            providerUsed = event.provider;
             _flushQueue();
-            console.debug('[agent] done, provider:', providerUsed,
+            console.debug('[agent] done, provider:', event.provider,
               'response chars:', textBuffer.length);
             if (event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
               // nuke_chat resets history server-side; refresh UI from canonical display history
@@ -1582,14 +1573,6 @@
               agentMd.innerHTML = renderMarkdown(bubbleBuffer);
               renderMath(agentMd);
               if (stickToBottom) requestAnimationFrame(() => scrollFeed(true));
-
-              const primary = 'gemini-gemma4-31b';
-              if (providerUsed && providerUsed !== primary) {
-                const tag = document.createElement('div');
-                tag.className = 'fallback-tag';
-                tag.textContent = `via ${providerUsed}`;
-                agentMd.parentElement.insertBefore(tag, agentMd);
-              }
             }
             if (remembered && document.getElementById('mem-panel').classList.contains('open'))
               loadMemories();
@@ -1600,7 +1583,7 @@
             _flushQueue();
             if (agentMd) {
               const note = document.createElement('div');
-              note.className = 'fallback-tag';
+              note.className = 'generation-note';
               note.textContent = 'generation stopped';
               agentMd.parentElement.insertBefore(note, agentMd);
             }
