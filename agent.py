@@ -1467,7 +1467,7 @@ async def run_stream(
             raise
         except (APIError, httpx.TransportError) as e:
             # Body reads run outside the SDK's request retry loop and can raise raw HTTPX errors.
-            log.warning("stream provider=%s interrupted: %s", provider, e)
+            log.warning("stream provider=%s interrupted: %s", provider, e.__cause__ or e)
             reason = _provider_error_reason(e)
             explanation, hint = _PROVIDER_OUTCOMES[reason]
             label = _PROVIDER_LABELS.get(provider, "The chat provider")
