@@ -19,7 +19,7 @@ def test_text_extractor_strips_script_and_style():
       <p>Visible paragraph.</p>
     </body></html>
     """
-    ex = fetch._TextExtractor()
+    ex = fetch._TextExtractor(httpx.URL("https://example.com"))
     ex.feed(html)
     text = ex.get_text()
     assert "var x" not in text
@@ -34,7 +34,7 @@ def test_text_extractor_strips_nav_header_footer():
     <footer>footer notice</footer>
     <p>Main content.</p>
     """
-    ex = fetch._TextExtractor()
+    ex = fetch._TextExtractor(httpx.URL("https://example.com"))
     ex.feed(html)
     text = ex.get_text()
     assert "nav links" not in text
@@ -45,7 +45,7 @@ def test_text_extractor_strips_nav_header_footer():
 
 def test_text_extractor_inserts_block_newlines():
     html = "<p>A</p><p>B</p>"
-    ex = fetch._TextExtractor()
+    ex = fetch._TextExtractor(httpx.URL("https://example.com"))
     ex.feed(html)
     text = ex.get_text()
     # There should be at least one newline between the two paragraphs.
@@ -53,18 +53,95 @@ def test_text_extractor_inserts_block_newlines():
     assert "\n" in text
 
 
-# ── Pagination math (raw mode) ───────────────────────────────────────────────
-
-class _FakeResp:
-    def __init__(self, text, content_type="text/html"):
-        self.text = text
-        self.headers = {"content-type": content_type}
-
+# ── Fetch modes ──────────────────────────────────────────────────────────────
 
 def _mock_fetch(monkeypatch, text, content_type="text/html"):
     def _fake(url, headers):
-        return _FakeResp(text, content_type)
+        return httpx.Response(
+            200, request=httpx.Request("GET", url), text=text, headers={"Content-Type": content_type},
+        )
     monkeypatch.setattr(fetch, "_fetch_with_retries", _fake)
+
+
+def test_raw_mode_retains_content_links_relative_to_redirect(monkeypatch):
+    html = """
+    <header><a href="/header">Header link</a></header>
+    <nav><a href="/navigation">Navigation link</a></nav>
+    <main>
+      <p><a href="../releases/v2#support"><strong>Release notes</strong></a></p>
+      <p><a href="//files.example.com/notes">Files</a></p>
+      <p><a href="http://docs.example.com/previous">Previous release</a></p>
+      <p><a href="?lang=en&amp;format=full">Full version</a></p>
+      <p><a href="#introduction">Introduction</a></p>
+      <p><a href="/products/widget/index#details">Details</a></p>
+      <p><a href="javascript:void(0)">Expand</a></p>
+      <p><a href="mailto:team@example.com">Email</a></p>
+      <p><a href="https://user@example.com/private">Account</a></p>
+      <p><a href="https://[invalid/path">Invalid destination</a></p>
+    </main>
+    <footer><a href="/footer">Footer link</a></footer>
+    """
+    start_url = "https://example.com/latest"
+    final_url = "https://docs.example.com/products/widget/index"
+    requested = []
+
+    def respond(request):
+        requested.append(str(request.url))
+        if str(request.url) == start_url:
+            return httpx.Response(302, headers={"Location": final_url})
+        assert str(request.url) == final_url
+        return httpx.Response(200, text=html, headers={"Content-Type": "text/html"})
+
+    client_class = httpx.Client
+    monkeypatch.setattr(
+        fetch.httpx, "Client",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    out = fetch.fetch_url(start_url, raw=True)
+
+    assert requested == [start_url, final_url]
+    assert "Release notes <https://docs.example.com/products/releases/v2#support>" in out
+    assert "Files <https://files.example.com/notes>" in out
+    assert "Previous release <http://docs.example.com/previous>" in out
+    assert f"Full version <{final_url}?lang=en&format=full>" in out
+    for label in ("Introduction", "Details", "Expand", "Email", "Account", "Invalid destination"):
+        assert label in out
+        assert f"{label} <" not in out
+    for excluded in ("Header link", "Navigation link", "Footer link", "/header", "/navigation", "/footer"):
+        assert excluded not in out
+
+
+def test_prompt_mode_sends_resolved_link_with_its_label(monkeypatch):
+    url = "https://example.com/docs/index"
+    _mock_fetch(monkeypatch, '<p>See <a href="release-notes">Release notes</a>.</p>')
+    sent = []
+
+    def summarize(system, prompt):
+        sent.append(prompt)
+        return "mock summary"
+
+    monkeypatch.setattr(fetch, "summarize_gemma", summarize)
+
+    assert fetch.fetch_url(url, prompt="Find the release notes URL.") == "mock summary"
+    assert sent == [
+        "Find the release notes URL.\n\n---\n\n"
+        "See Release notes <https://example.com/docs/release-notes>."
+    ]
+
+
+def test_raw_mode_bounds_link_annotations_without_dropping_text(monkeypatch):
+    long_href = "/overlong/" + "x" * 1_024
+    links = [f'<a href="{long_href}">Long link</a>']
+    links.extend(f'<a href="/item/{i}?q={"x" * 240}">Item {i}</a>' for i in range(24))
+    _mock_fetch(monkeypatch, " ".join(links) + " Final paragraph.")
+
+    out = fetch.fetch_url("https://example.com", raw=True)
+
+    assert out.startswith("Long link Item 0 <https://example.com/item/0?q=")
+    assert out.endswith("Item 23 Final paragraph.")
+    labels = ["Long link", *(f"Item {i}" for i in range(24)), "Final paragraph."]
+    assert len(out) <= len(" ".join(labels)) + 4_000
 
 
 def test_raw_mode_returns_chunk_with_pagination_note(monkeypatch):
@@ -95,16 +172,21 @@ def test_raw_mode_no_note_when_below_limit(monkeypatch):
 
 def test_summarizer_failure_falls_back_to_raw(monkeypatch):
     """When the summarizer blows up, fetch_url labels the raw fallback."""
-    text = "hello " * 100
-    _mock_fetch(monkeypatch, text, content_type="text/plain")
+    html = '<a href="/notes">Notes</a> ' + "hello " * 1_400 + "End of page."
+    _mock_fetch(monkeypatch, html)
 
     def _boom(text, prompt):
         raise RuntimeError("summarizer unavailable")
     monkeypatch.setattr(fetch, "_summarize_content", _boom)
 
-    out = fetch.fetch_url("https://example.com", prompt="extract something")
-    assert "hello" in out, "expected raw text fallback on summarizer failure"
+    url = "https://example.com"
+    out = fetch.fetch_url(url, prompt="extract something")
     assert "structured page summarization was unavailable" in out
+    first_page = fetch.fetch_url(url, raw=True)
+    assert first_page.startswith("Notes <https://example.com/notes> hello ")
+    assert out.split("\n\n", 1)[1] == first_page
+    assert "offset=8000" in first_page
+    assert fetch.fetch_url(url, raw=True, offset=8_000).endswith("End of page.")
 
 
 def test_empty_page_returns_no_content_marker(monkeypatch):
