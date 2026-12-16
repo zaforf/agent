@@ -193,7 +193,7 @@ The model can always paginate regardless of whether a pagination note is visible
 
 Retry behavior: up to 4 retries on timeout or connection errors with exponential backoff; up to 3 retries on HTTP 429 (rate limit) with `Retry-After` header respect.
 
-If the summarizer fails, the tool falls back to raw mode with an explicit note that the result may be incomplete and can require pagination; the failure is also logged.
+Interactive extraction makes one Gemma request with an 8-second network timeout per operation. On rate limiting, timeout, empty extraction, or another error, the tool returns raw text with a pagination note when needed. History and title summarization retain their separate background retry behavior.
 
 #### 5.2.2 `web_search(query, max_results=5)`
 
@@ -272,7 +272,7 @@ Accepts a bare video ID (e.g. `dQw4w9WgXcQ`) or any YouTube URL form (watch, you
 **Default (summarizer) mode** — when `prompt` is provided and `raw` is not set:
 1. Fetch the full plain-text transcript via `supadata.Supadata.transcript(url, text=True)`
 2. Truncate to 128,000 characters if needed
-3. Pass the transcript + prompt to `summarizer.summarize_gemma` (same Gemma 4 26B helper as `fetch_url`)
+3. Pass the transcript + prompt to `summarizer.extract_with_gemma` (same single-attempt Gemma 4 26B helper as `fetch_url`)
 4. Return the summarizer's focused response
 
 If the summarizer fails, falls back to raw mode with an explicit note that the transcript may be incomplete (and logs a warning).
