@@ -351,7 +351,7 @@ class _FakeSummarizerHttpResponse:
 
 
 class _FakeHttpxClient:
-    """Captures the `key` query param from POST (summarizer API key)."""
+    """Capture the URL and authentication placement without sending a request."""
 
     def __init__(self, captured: dict):
         self._captured = captured
@@ -362,8 +362,8 @@ class _FakeHttpxClient:
     def __exit__(self, *args):
         return None
 
-    def post(self, url, params=None, json=None):
-        self._captured["key"] = (params or {}).get("key")
+    def post(self, url, params=None, json=None, headers=None):
+        self._captured.update(url=url, params=params, headers=headers)
         return _FakeSummarizerHttpResponse()
 
 
@@ -375,4 +375,6 @@ def test_summarize_gemma_uses_gemini_api_key_free_resolved(monkeypatch):
 
     monkeypatch.setattr(httpx, "Client", lambda *a, **k: _FakeHttpxClient(captured))
     assert summarizer.summarize_gemma("s", "u") == "x"
-    assert captured["key"] == "kfree"
+    assert captured["headers"] == {"x-goog-api-key": "kfree"}
+    assert captured["params"] is None
+    assert "kfree" not in captured["url"]

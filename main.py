@@ -765,13 +765,12 @@ async def get_token_count(session_id: str):
                 }
             }
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.post(url, params={"key": api_key}, json=body)
-                if not resp.is_success:
-                    log.warning("countTokens failed (%s): %s", resp.status_code, resp.text)
-                    raise httpx.HTTPStatusError("countTokens error", request=resp.request, response=resp)
-                return {"tokens": resp.json()["totalTokens"]}
+                resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=body)
+                if resp.is_success:
+                    return {"tokens": resp.json()["totalTokens"]}
+                log.warning("countTokens returned HTTP %d; using heuristic", resp.status_code)
         except Exception as e:
-            log.warning("countTokens failed, using heuristic: %s", e)
+            log.warning("countTokens failed (%s); using heuristic", type(e).__name__)
     # Fallback: char heuristic
     total_chars = len(system_prompt)
     for msg in history:

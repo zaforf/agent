@@ -62,7 +62,7 @@ def _generate(
 
     with httpx.Client(timeout=timeout_s) as client:
         for attempt in range(attempts):
-            resp = client.post(_URL, params={"key": GEMINI_API_KEY_FREE_RESOLVED}, json=payload)
+            resp = client.post(_URL, headers={"x-goog-api-key": GEMINI_API_KEY_FREE_RESOLVED}, json=payload)
             if resp.status_code == 429 and attempt < attempts - 1:
                 time.sleep(2 ** attempt)
                 continue

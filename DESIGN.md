@@ -66,7 +66,7 @@ Exhaustion during provider selection raises `ProviderExhausted`, a `RuntimeError
 
 ### 3.1 Gemini Authentication
 
-All Gemini calls use Google's OpenAI-compatibility endpoint (`/v1beta/openai/`) via `AsyncOpenAI` with the API key as a Bearer token — same pattern as Cerebras and Groq. AI Studio keys (`AIza…`) authenticate this way.
+Gemini chat calls use Google's OpenAI-compatibility endpoint (`/v1beta/openai/`) via `AsyncOpenAI` and authenticate with a bearer token. The native Gemini summarizer and token-count requests send their keys in the `x-goog-api-key` header so URLs in request errors do not carry the key.
 
 > Historical note: an earlier `gemini_client.py` translated to/from the native `/v1beta/models/` REST API (`?key=` param) when AI Studio's `AQ.`-prefix keys could not authenticate via Bearer. That adapter has been removed; if a future key format breaks compat again, reintroduce a thin native client behind a flag rather than silently regressing.
 
