@@ -653,7 +653,7 @@ The streaming repair gate now keys on visible content (`visible_parts`), not raw
 
 ## 13. File Uploads
 
-Users can attach files to any message via drag-and-drop onto the chat area or the ⊕ button.
+Users can upload local files through the attachment button or by dragging them into chat. To include an existing server workspace file, use **Attach workspace file** and supply its path relative to the workspace root.
 
 ### 13.1 Supported types
 
@@ -662,8 +662,9 @@ Users can attach files to any message via drag-and-drop onto the chat area or th
 | Images (`image/*`) | `FileReader.readAsDataURL` in browser | No — base64 data URL held in JS state |
 | Text / code files (`text/*` or known extensions) | `FileReader.readAsText` in browser | No — UTF-8 text held in JS state |
 | PDFs (`application/pdf`) | `POST /upload` → `pypdf` extraction → text returned | Yes — pypdf runs server-side |
+| Workspace text | Server reads the selected path on Send | Read during the chat request |
 
-Size cap: **5 MB per file**. Rejected with HTTP 413 at the `/upload` endpoint; enforced client-side for browser-handled types.
+Local uploads have a 5 MB per-file limit. Workspace attachments require UTF-8 text within the workspace and allow up to 64 KiB per file and 128 KiB per request. A missing or invalid path, a non-text file, or a file over these limits returns HTTP 422 before the model is called.
 
 ### 13.2 API contract
 
@@ -675,13 +676,15 @@ Size cap: **5 MB per file**. Rejected with HTTP 413 at the `/upload` endpoint; e
   "session_id": "...",
   "attachments": [
     {"type": "text",  "filename": "foo.py",    "content": "def f(): pass"},
-    {"type": "image", "filename": "shot.png",  "content": "data:image/png;base64,..."}
+    {"type": "image", "filename": "shot.png",  "content": "data:image/png;base64,..."},
+    {"type": "workspace", "filename": "src/handler.py", "content": ""}
   ]
 }
 ```
 
 `main._build_user_content()` converts this to an OpenAI vision-format content list:
 - Text attachments → `{"type": "text", "text": "[File: <name>]\n<content>"}` (prepended before the message)
+- Workspace paths → the same text-part format with a snapshot read by the server. Requests use the workspace root regardless of the persistent shell's current directory. Reconnecting to an active stream with the same request replays that snapshot.
 - Image attachments → `{"type": "image_url", "image_url": {"url": "<data-url>"}}`
 - User's text message → `{"type": "text", "text": "<message>"}` (appended last)
 

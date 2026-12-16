@@ -456,8 +456,36 @@
       margin: 0 auto;
       color: var(--text-2);
       font-size: 13px;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
     }
     #send-status:not(:empty) { margin-bottom: 6px; }
+
+    #workspace-file-dialog {
+      margin: auto;
+      width: min(420px, calc(100% - 32px));
+      padding: 16px;
+      border: 1px solid var(--border-2);
+      border-radius: var(--radius);
+      background: var(--surface);
+      color: var(--text);
+    }
+    #workspace-file-dialog::backdrop { background: rgba(0,0,0,0.2); }
+    #workspace-file-title { font-size: 16px; margin-bottom: 8px; }
+    #workspace-file-path {
+      width: 100%;
+      margin-top: 4px;
+      padding: 6px 8px;
+      border: 1px solid var(--border-2);
+      border-radius: var(--radius);
+      font: inherit;
+    }
+    .workspace-file-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 12px;
+    }
 
     #input {
       flex: 1;
@@ -694,10 +722,11 @@
       #btn-stronger { margin-left: auto; }
       .token-counter { position: static; display: block; text-align: right; transform: none; }
     }
-    @media (max-width: 350px) {
-      #bar { column-gap: 4px; }
-      #bar .btn-icon:not(#btn-stronger) { width: 28px; }
-      #btn-stronger, #send-btn { padding-inline: 8px; }
+    @media (max-width: 390px) {
+      #bar { column-gap: 3px; }
+      #bar .btn-icon:not(#btn-stronger) { width: 26px; }
+      #btn-stronger, #send-btn { padding-inline: 6px; }
+      #btn-stronger { font-size: 12px; }
     }
   </style>
 </head>
@@ -731,6 +760,9 @@
       <button class="btn btn-icon" id="btn-attach" onclick="document.getElementById('file-input').click()" title="Attach file">+</button>
       <input type="file" id="file-input" style="display:none" multiple
              accept="image/*,.pdf,.txt,.md,.py,.js,.ts,.jsx,.tsx,.json,.csv,.html,.css,.yaml,.yml,.toml,.sh,.c,.cpp,.h,.java,.rs,.go">
+      <button class="btn btn-icon" id="btn-workspace-file" type="button" aria-haspopup="dialog"
+              aria-label="Attach workspace file" title="Attach workspace file"
+              onclick="document.getElementById('workspace-file-dialog').showModal()">📁</button>
       <div id="input" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="Message…"></div>
       <button class="btn btn-icon" id="btn-loop" onclick="_toggleLoop()" title="Loop mode">↻</button>
       <button class="btn btn-icon" id="btn-stronger" type="button" disabled
@@ -743,6 +775,19 @@
     <span class="token-counter" id="token-text">—</span>
   </div>
 </div>
+
+<dialog id="workspace-file-dialog" aria-labelledby="workspace-file-title">
+  <form method="dialog">
+    <h2 id="workspace-file-title">Attach workspace file</h2>
+    <label for="workspace-file-path">Text file path relative to the workspace root</label>
+    <input id="workspace-file-path" type="text" placeholder="src/main.py"
+           required pattern=".*\S.*" autofocus autocomplete="off" spellcheck="false">
+    <div class="workspace-file-actions">
+      <button class="btn" type="button" onclick="this.closest('dialog').close()">Cancel</button>
+      <button class="btn btn-send" type="submit">Attach</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- Memories panel -->
 <div id="mem-panel" class="side-panel" role="region" aria-labelledby="mem-title" inert>
@@ -1084,8 +1129,7 @@
       for (const att of displayAttachments) {
         const chip = document.createElement('span');
         chip.className = 'msg-file-chip';
-        const name = att.filename || 'file';
-        chip.textContent = name.length > 24 ? name.slice(0, 21) + '…' : name;
+        labelFileChip(chip, att.filename || 'file', att.type);
         filesDiv.appendChild(chip);
       }
       bub.appendChild(filesDiv);
@@ -1669,7 +1713,18 @@
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        if (ownsStream()) addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
+        if (!ownsStream()) return;
+        if (res.status === 422) {
+          _stopLoop();
+          const detail = err?.detail;
+          const message = Array.isArray(detail)
+            ? detail.map(issue => issue?.msg).filter(Boolean).join('\n')
+            : detail;
+          sendStatus.textContent = typeof message === 'string' && message.trim()
+            ? message : 'The server rejected this draft. Check the message and attachments.';
+        } else {
+          addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
+        }
         return;
       }
 
@@ -1914,27 +1969,38 @@
     return { text: textParts.join('').trim(), attachments };
   }
 
+  function labelFileChip(chip, filename, type) {
+    chip.textContent = filename.length > 24 ? filename.slice(0, 21) + '…' : filename;
+    if (type === 'workspace') {
+      chip.title = filename;
+      chip.setAttribute('role', 'img');
+      chip.setAttribute('aria-label', 'Workspace file: ' + filename);
+    }
+  }
+
   /** Insert a chip span at the current cursor position (or append). */
   function insertChip(fileId, filename) {
     const chip = document.createElement('span');
     chip.className       = 'file-chip';
     chip.contentEditable = 'false';
     chip.dataset.fileId  = fileId;
-    chip.textContent     = filename.length > 24 ? filename.slice(0, 21) + '…' : filename;
+    labelFileChip(chip, filename, attachedFiles.get(fileId)?.type);
 
     const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0 && input.contains(sel.anchorNode)) {
-      const range = sel.getRangeAt(0);
+    const range = sel?.rangeCount ? sel.getRangeAt(0) : document.createRange();
+    if (input.contains(range.commonAncestorContainer)) {
       range.deleteContents();
       range.insertNode(chip);
-      range.setStartAfter(chip);
-      range.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(range);
     } else {
       input.appendChild(chip);
     }
     input.focus();
+    if (sel) {
+      range.setStartAfter(chip);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
   }
 
   /** Collapse a large paste into a compact inline chip; store full text for serialization. */
@@ -2034,6 +2100,18 @@
     [...e.target.files].forEach(handleFileAttach);
     e.target.value = '';
   }
+
+  const workspaceFileDialog = document.getElementById('workspace-file-dialog');
+  const workspaceFileForm = workspaceFileDialog.querySelector('form');
+  workspaceFileDialog.addEventListener('close', () => workspaceFileForm.reset());
+  workspaceFileForm.addEventListener('submit', e => {
+    e.preventDefault();
+    const path = document.getElementById('workspace-file-path').value;
+    const fileId = Math.random().toString(36).slice(2);
+    attachedFiles.set(fileId, { type: 'workspace', filename: path, content: '' });
+    workspaceFileDialog.close();
+    insertChip(fileId, path);
+  });
 
   // ── Drag-and-drop ─────────────────────────────────────────
 
@@ -2172,7 +2250,7 @@
   }
 
   document.addEventListener('keydown', e => {
-    if (e.defaultPrevented || !_isAltOnlyShortcutEvent(e)) return;
+    if (e.defaultPrevented || workspaceFileDialog.open || !_isAltOnlyShortcutEvent(e)) return;
     _kbRepeat = e.repeat;
     const keyId = _shortcutKeyId(e);
     const handled = _runAltShortcutByKeyId(keyId);
@@ -2182,8 +2260,9 @@
     if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
   }, true);
 
-  // Tab focuses the input from outside the composer or memories panel.
+  // Leave Tab navigation inside the workspace file dialog to the browser.
   document.addEventListener('keydown', e => {
+    if (workspaceFileDialog.open) return;
     if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest('#bar, #mem-panel')) {
       e.preventDefault();
       input.focus();

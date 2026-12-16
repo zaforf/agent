@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import os
+import stat
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -17,6 +18,7 @@ import config
 import db
 import telemetry
 from summarizer import summarize_gemma
+from tools import shell
 from tools.memory import delete_memory
 from tools.memory_pins import (
     MemoryNotFound,
@@ -142,6 +144,7 @@ class _StreamTurnState:
         *,
         user_content: "str | list | None" = None,
         web_events: _WebStreamEvents | None = None,
+        request_attachments: list["Attachment"] | None = None,
         from_saved_tools: bool = False,
         stronger: bool = False,
     ):
@@ -150,6 +153,7 @@ class _StreamTurnState:
         self.display_files = display_files
         self.pending_row_id = pending_row_id
         self.user_content = user_content if user_content is not None else req_message
+        self.request_attachments = request_attachments
         self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
         self.web_events = web_events
         self.from_saved_tools = from_saved_tools
@@ -504,9 +508,9 @@ async def upload_file(file: UploadFile = File(...)):
 # ── Request / response models ─────────────────────────────────────────────────
 
 class Attachment(BaseModel):
-    type:     Literal["text", "image"]
+    type:     Literal["text", "image", "workspace"]
     filename: str
-    content:  str   # text string, or "data:<mime>;base64,..." for images
+    content:  str   # text, an image data URL, or empty for workspace files
 
 
 class ChatRequest(BaseModel):
@@ -570,6 +574,35 @@ def _apply_nuke(session_id: str, history: list[dict], summary: str) -> None:
     history.extend(clean_turn)
     db.append_turn(session_id, formatted, clean_turn)
 
+_WORKSPACE_FILE_MAX_BYTES = 64 * 1024
+_WORKSPACE_ATTACHMENTS_MAX_BYTES = 128 * 1024
+
+
+def _read_workspace_attachment(filename: str) -> bytes:
+    path = Path(filename)
+    if not path.parts or path.is_absolute() or ".." in path.parts or any(ord(char) < 32 for char in filename):
+        raise HTTPException(422, "Use a file path relative to the workspace root.")
+    try:
+        root = shell.WORKSPACE.resolve()
+        target = (root / path).resolve()
+        if not target.is_relative_to(root):
+            raise HTTPException(422, "The file must be inside the workspace.")
+        # Nonblocking open also avoids waiting on a pipe if a file is replaced
+        # between resolution and opening. Only read regular files.
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise HTTPException(422, f"Workspace path is not a regular file: {filename}")
+            data = file.read(_WORKSPACE_FILE_MAX_BYTES + 1)
+    except FileNotFoundError as error:
+        raise HTTPException(422, f"Workspace file not found: {filename}") from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise HTTPException(422, f"Could not read workspace file: {filename}") from error
+    if len(data) > _WORKSPACE_FILE_MAX_BYTES:
+        raise HTTPException(422, f"Workspace file exceeds 64 KiB: {filename}")
+    return data
+
+
 def _build_user_content(message: str, attachments: list[Attachment]) -> "str | list":
     """Return a plain string when there are no attachments (backward-compat).
 
@@ -579,14 +612,33 @@ def _build_user_content(message: str, attachments: list[Attachment]) -> "str | l
     if not attachments:
         return message
     parts: list[dict] = []
+    workspace_bytes = 0
     for att in attachments:
         if att.type == "text":
             parts.append({"type": "text", "text": f"[File: {att.filename}]\n{att.content}"})
         elif att.type == "image":
             parts.append({"type": "image_url", "image_url": {"url": att.content}})
+        elif att.type == "workspace":
+            data = _read_workspace_attachment(att.filename)
+            workspace_bytes += len(data)
+            if workspace_bytes > _WORKSPACE_ATTACHMENTS_MAX_BYTES:
+                raise HTTPException(422, "Workspace attachments exceed 128 KiB in total.")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise HTTPException(422, f"Workspace file must be UTF-8 text: {att.filename}") from error
+            if "\x00" in text:
+                raise HTTPException(422, f"Workspace file must be UTF-8 text: {att.filename}")
+            parts.append({"type": "text", "text": f"[File: {att.filename}]\n{text}"})
     if message:
         parts.append({"type": "text", "text": message})
     return parts
+
+
+async def _prepare_user_content(message: str, attachments: list[Attachment]) -> "str | list":
+    if any(attachment.type == "workspace" for attachment in attachments):
+        return await asyncio.to_thread(_build_user_content, message, attachments)
+    return _build_user_content(message, attachments)
 
 
 class ChatResponse(BaseModel):
@@ -611,8 +663,8 @@ async def complete_chat_turn(
     the web UI uses the default.
     """
     attachments = attachments or []
+    user_content = await _prepare_user_content(message, attachments)
     history = _get_history(session_id)
-    user_content = _build_user_content(message, attachments)
     display_files = [{"type": a.type, "filename": a.filename} for a in attachments]
     options = {"stronger": True} if stronger else {}
     response, provider, turn_messages, pending = await agent.run(
@@ -641,6 +693,8 @@ async def chat(req: ChatRequest):
         response, provider = await complete_chat_turn(
             req.message, req.session_id, attachments=req.attachments, stronger=req.stronger,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -651,22 +705,24 @@ async def chat(req: ChatRequest):
 
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest):
-    user_content = _build_user_content(req.message, req.attachments)
-    display_files = [{"type": a.type, "filename": a.filename} for a in req.attachments]
-
     state = _active_stream_turns.get(req.session_id)
+    if state is None or state.completed:
+        user_content = await _prepare_user_content(req.message, req.attachments)
+        # File I/O can allow another request to start a turn for this session.
+        state = _active_stream_turns.get(req.session_id)
     if state is not None and not state.completed:
-        if state.from_saved_tools or (req.message, user_content, display_files, req.stronger) != (
-            state.req_message, state.user_content, state.display_files, state.stronger,
+        if state.from_saved_tools or (req.message, req.attachments, req.stronger) != (
+            state.req_message, state.request_attachments, state.stronger,
         ):
             raise HTTPException(
                 status_code=409,
                 detail="A turn is already running for this session. Wait for it to finish, then retry your message.",
             )
     else:
+        display_files = [{"type": a.type, "filename": a.filename} for a in req.attachments]
         state = _start_web_stream(
             req.session_id, req.message, user_content, display_files, _get_history(req.session_id),
-            stronger=req.stronger,
+            request_attachments=req.attachments, stronger=req.stronger,
         )
     return _web_stream_response(state)
 
@@ -679,6 +735,7 @@ def _start_web_stream(
     history: list[dict],
     *,
     recovery_row_id: int | None = None,
+    request_attachments: list[Attachment] | None = None,
     stronger: bool = False,
 ) -> _StreamTurnState:
     pending_row_id = recovery_row_id if recovery_row_id is not None else db.create_pending_turn(session_id, message)
@@ -686,7 +743,7 @@ def _start_web_stream(
     state = _StreamTurnState(
         session_id, message, display_files, pending_row_id,
         user_content=user_content, web_events=web_events, from_saved_tools=recovery_row_id is not None,
-        stronger=stronger,
+        request_attachments=request_attachments, stronger=stronger,
     )
 
     def finish_stream(task: asyncio.Task) -> None:
