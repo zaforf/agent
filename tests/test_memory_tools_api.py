@@ -37,16 +37,6 @@ def test_list_memories_calls_get_all_with_filters():
     mock_mem.get_all.assert_called_once_with(filters={"user_id": memory.USER_ID})
 
 
-def test_get_all_api_calls_get_all_with_filters():
-    mock_mem = MagicMock()
-    mock_mem.get_all.return_value = {"results": []}
-
-    with patch.object(memory, "_get_memory", return_value=mock_mem):
-        memory.get_all()
-
-    mock_mem.get_all.assert_called_once_with(filters={"user_id": memory.USER_ID})
-
-
 def test_remember_persists_with_infer_false():
     """infer=False guarantees Qdrant write of the tool string; infer=True can no-op."""
     mock_mem = MagicMock()

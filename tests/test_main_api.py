@@ -80,6 +80,56 @@ def test_history_empty_for_unknown_session(client):
     assert r.json() == {"messages": [], "active": False}
 
 
+def test_memory_sidebar_lists_saved_items_and_changes_pin(client, monkeypatch):
+    memory_id = "3975e606-a414-4bc9-82bd-cf8598059dbc"
+    saved = {"id": memory_id, "memory": "I prefer to start proofs with a small example."}
+    changed = []
+
+    def set_pin(requested_id, pinned):
+        changed.append((requested_id, pinned))
+        saved["metadata"] = {"category": "preference", "ambient_pinned": pinned}
+
+    monkeypatch.setattr(main, "list_saved_memories", lambda: [saved], raising=False)
+    monkeypatch.setattr(main, "set_memory_pinned", set_pin, raising=False)
+
+    for pinned in (True, False):
+        response = client.patch(f"/memories/{memory_id}", json={"pinned": pinned})
+        assert response.status_code == 200
+        assert response.json() == {"pinned": pinned}
+        listed = client.get("/memories")
+        assert listed.status_code == 200
+        assert listed.json() == {"memories": [saved]}
+    assert changed == [(memory_id, True), (memory_id, False)]
+
+
+def test_memory_pin_requires_a_boolean(client, monkeypatch):
+    changed = []
+    monkeypatch.setattr(main, "set_memory_pinned", lambda *args: changed.append(args), raising=False)
+
+    response = client.patch("/memories/123", json={"pinned": "true"})
+
+    assert response.status_code == 422
+    assert not changed
+
+
+@pytest.mark.parametrize(("error", "status"), [
+    ("MemoryNotFound", 404), ("MemoryPinLimit", 409), ("ValueError", 422), ("MemoryStoreUnavailable", 503),
+])
+def test_memory_pin_failure_is_actionable(client, monkeypatch, error, status):
+    error_type = ValueError if error == "ValueError" else getattr(main, error)
+
+    def fail(*_):
+        raise error_type("fixture detail")
+
+    monkeypatch.setattr(main, "set_memory_pinned", fail)
+    response = client.patch("/memories/123", json={"pinned": True})
+
+    assert response.status_code == status
+    assert "detail" in response.json()
+    if status == 503:
+        assert "fixture detail" not in response.text
+
+
 # ── /chat (non-streaming) ────────────────────────────────────────────────────
 
 def test_chat_persists_turn_messages(client, monkeypatch):

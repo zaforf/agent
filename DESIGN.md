@@ -177,7 +177,9 @@ The model is instructed to use native API `tool_calls` only — no XML or fenced
 ### 5.1 Memory tools (`tools/memory.py`)
 
 Backed by Mem0 + Qdrant. Qdrant host/port are read from `QDRANT_HOST` / `QDRANT_PORT` env vars (defaulting to `localhost:6333`); prod typically sets `QDRANT_HOST=qdrant` inside docker-compose. `docker-compose.yml` is gitignored because dev/prod topologies differ. Embeddings use the **Gemini Embedding API** (`GEMINI_API_KEY`, model `GEMINI_EMBEDDING_MODEL` defaulting to `models/gemini-embedding-001`, `GEMINI_EMBEDDING_DIMS` default 768). Vectors are stored under collection `MEM0_QDRANT_COLLECTION` (default `agent_memories_gemini` — new name so a prior local 768-d HuggingFace index is not reused). Mem0 uses the **Gemini** LLM provider (`MEM0_LLM_MODEL`, default **Gemma 4 26B MoE** `gemma-4-26b-a4b-it`) for memory extraction/processing — same `GEMINI_API_KEY` as the agent. This avoids Groq free-tier **tokens-per-minute** failures when the extraction prompt is large. Override with `MEM0_LLM_MODEL` (e.g. `gemma-4-31b-it`) if needed. Memory tools run in a worker thread (`asyncio.to_thread`) like `fetch_url` / `web_search` so the async event loop is not blocked during embedding or Qdrant I/O.
-Ambient memory prefetch is enabled by default. Before the first model call of a turn, the agent searches memory using the text of the current request and up to 200 characters from the previous assistant response. For long requests, including file uploads, the lookup keeps the beginning and end of the request text within a 2,000-character limit so the question at the end still informs retrieval. The model receives the original request in full. Empty queries skip the lookup. The agent injects up to `MEMORY_PREFETCH_TOP_K` results above `MEMORY_PREFETCH_THRESHOLD`. The lookup is bounded by `MEMORY_PREFETCH_TIMEOUT_S` (default 1.5 seconds). On timeout or failure the turn continues without ambient memories. Set `MEMORY_PREFETCH_ENABLED=false` when deliberately testing zero-prefetch latency. Explicit memory tools remain available regardless of this setting.
+Ambient memory prefetch is enabled by default. Before the first model call of a turn, the agent searches memory using the text of the current request and up to 200 characters from the previous assistant response. For long requests, including file uploads, the lookup keeps the beginning and end of the request text within a 2,000-character limit so the question at the end still informs retrieval. The model receives the original request in full. Empty queries skip the lookup. The agent injects up to `MEMORY_PREFETCH_TOP_K` semantic results above `MEMORY_PREFETCH_THRESHOLD`. The outer lookup is bounded by `MEMORY_PREFETCH_TIMEOUT_S` (default 1.5 seconds). Set `MEMORY_PREFETCH_ENABLED=false` to skip both ambient reads. Explicit memory tools remain available regardless of this setting.
+
+The user can pin up to four saved memories of up to 500 characters each in the Memories panel. A pin changes metadata on the existing Qdrant record. The text and embedding stay intact. Ambient prefetch reads pinned text directly from Qdrant in parallel with semantic recall and includes it first, deduplicated against matches. The pin read has a 250 ms deadline within the overall prefetch budget. Either read can contribute results when the other fails or times out. This keeps pinned facts available when Gemini embeddings fail and Qdrant is reachable. Unpinning stops automatic inclusion and the memory remains eligible for normal recall. Deleting a memory removes its pin with the record. Pins apply across sessions and the assistant follows current corrections in the conversation.
 Explicit memory operations are bounded by `MEMORY_TOOL_TIMEOUT_S` and return a tool error on timeout; the underlying synchronous work may finish in its worker thread.
 
 All memories are stored under the single user ID `"user"`.
@@ -460,7 +462,8 @@ Table: `messages` — one row per completed turn.
 | `GET` | `/sessions` | List all sessions with preview text, turn count (stored turns), and last timestamp. |
 | `GET` | `/sessions/{id}/history` | Display-friendly history for the UI (`get_display_history()`). |
 | `DELETE` | `/sessions/{id}` | Delete a session from cache and SQLite. |
-| `GET` | `/memories` | List all Mem0 memories. |
+| `GET` | `/memories` | List saved memories, including `metadata.ambient_pinned` on pinned records. |
+| `PATCH` | `/memories/{id}` | Set a memory's pin with `{"pinned": true}` or `{"pinned": false}`. Returns the pin state. |
 | `DELETE` | `/memories/{id}` | Delete a memory by ID. |
 | `GET` | `/health` | Returns status plus configured provider/model metadata and whether web search has a key. It does not perform live provider calls. |
 | `GET` | `/latency` | Returns the most recent bounded stream timing samples (first event, first model-visible event, first text, memory completion, tools, provider, total). In-process only; not a metrics database. |
@@ -543,7 +546,7 @@ Single-page app (`static/index.html`). All state is managed client-side except c
 
 - **Left sidebar** (sessions panel): session list with preview text and timestamp; switch, create, delete sessions
 - **Center** (chat): message feed + input bar (see §13 for file attach)
-- **Right sidebar** (memories panel): list of all Mem0 memories with per-entry delete
+- **Right sidebar** (memories panel): list saved memories with per-entry pin, unpin, and delete controls
 
 The composer can send the current draft and attachments with the stronger model first. This applies to one submission. Enter and ordinary Send use the server's normal route.
 
@@ -584,7 +587,7 @@ Web shortcuts are implemented in `static/index.html`:
 
 - `Enter` — send from the input.
 - `Shift + Enter` — insert a newline.
-- `Tab` — focus the input from outside the composer. Within the composer, Tab moves between the controls.
+- `Tab` — focus the input from outside the composer and Memories panel. Inside either area, Tab moves between its controls.
 - `Alt/Option + N` — new session (`newSession()`), then focus input.
 - `Alt/Option + M` — delete the current session after confirmation.
 - `Alt/Option + H` — toggle the sessions panel.

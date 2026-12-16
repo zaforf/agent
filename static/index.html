@@ -171,29 +171,51 @@
     .sess-del:hover { color: var(--danger); }
 
     /* Memories */
+    .mem-help, .mem-error {
+      margin: 8px 14px 0;
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .mem-error { margin-top: 0; color: var(--danger); overflow-wrap: anywhere; }
+    .mem-error:not(:empty) { margin-top: 6px; }
     .mem-entry {
-      padding: 7px 10px;
+      padding: 6px 6px 6px 10px;
       display: flex;
       align-items: flex-start;
-      gap: 8px;
+      flex-shrink: 0;
+      gap: 4px;
       border-radius: 5px;
     }
     .mem-entry:hover { background: var(--panel); }
-    .mem-text { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text); line-height: 1.5; }
-    .mem-del {
-      background: none;
-      border: none;
-      color: transparent;
-      cursor: pointer;
-      font-size: 14px;
-      padding: 0;
-      line-height: 1;
-      flex-shrink: 0;
-      margin-top: 1px;
-      transition: color 0.1s;
+    .mem-text {
+      flex: 1;
+      min-width: 0;
+      padding: 3px 4px 3px 0;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
     }
-    .mem-entry:hover .mem-del { color: var(--text-3); }
-    .mem-del:hover { color: var(--danger) !important; }
+    .mem-pin, .mem-del {
+      background: none;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: var(--text-2);
+      cursor: pointer;
+      font: inherit;
+      flex-shrink: 0;
+      height: 26px;
+    }
+    .mem-pin { width: 52px; font-size: 11px; }
+    .mem-pin[aria-pressed="true"], .mem-pin:hover:not([aria-disabled="true"]) {
+      background: var(--panel);
+      border-color: var(--border-2);
+      color: var(--text);
+    }
+    .mem-del { width: 26px; font-size: 15px; }
+    .mem-del:hover:not([aria-disabled="true"]) { color: var(--danger); }
+    .mem-entry button:focus-visible { outline: 2px solid var(--accent); }
+    .mem-entry button[aria-disabled="true"] { opacity: 0.65; cursor: wait; }
 
     /* ── Chat column ─────────────────────────────────────── */
 
@@ -715,21 +737,24 @@
               onclick="send({ stronger: true })" aria-label="Send with stronger model"
               title="Send this message with the stronger model first">Stronger model</button>
       <button class="btn btn-send" id="send-btn" onclick="sendOrStop()">Send</button>
-      <button class="btn btn-icon" id="btn-mem" onclick="togglePanel('mem-panel','btn-mem')" title="Memories">◉</button>
+      <button class="btn btn-icon" id="btn-mem" onclick="togglePanel('mem-panel','btn-mem')"
+              title="Memories" aria-label="Memories" aria-controls="mem-panel" aria-expanded="false">◉</button>
     </div>
     <span class="token-counter" id="token-text">—</span>
   </div>
 </div>
 
 <!-- Memories panel -->
-<div id="mem-panel" class="side-panel">
+<div id="mem-panel" class="side-panel" role="region" aria-labelledby="mem-title" inert>
   <div class="panel-header">
-    <span class="panel-header-title">Memories</span>
+    <span id="mem-title" class="panel-header-title">Memories</span>
     <div style="display:flex;gap:6px;align-items:center">
-      <button class="btn btn-sm" onclick="loadMemories()">↺ Refresh</button>
-      <button class="btn btn-sm" onclick="closePanels()">✕</button>
+      <button id="mem-refresh" class="btn btn-sm" onclick="loadMemories(true)">↺ Refresh</button>
+      <button class="btn btn-sm" onclick="closePanels()" aria-label="Close memories">✕</button>
     </div>
   </div>
+  <p class="mem-help">Pin a memory to include it in every chat.</p>
+  <div id="mem-error" class="mem-error" role="alert"></div>
   <div id="mem-list" class="panel-body"></div>
 </div>
 
@@ -973,10 +998,15 @@
   }
 
   function closePanels() {
+    const memPanel = document.getElementById('mem-panel');
+    const memButton = document.getElementById('btn-mem');
+    if (memPanel.contains(document.activeElement)) memButton.focus();
+    memPanel.inert = true;
+    memPanel.classList.remove('open');
+    memButton.setAttribute('aria-expanded', 'false');
+    memButton.classList.remove('active');
     document.getElementById('sessions-panel').classList.remove('open');
-    document.getElementById('mem-panel').classList.remove('open');
     document.getElementById('btn-sessions').classList.remove('active');
-    document.getElementById('btn-mem').classList.remove('active');
     document.getElementById('panel-backdrop').classList.remove('open');
   }
 
@@ -989,7 +1019,12 @@
     if (btnId) document.getElementById(btnId).classList.add('active');
     document.getElementById('panel-backdrop').classList.add('open');
     if (id === 'sessions-panel') loadSessions();
-    if (id === 'mem-panel')      loadMemories();
+    if (id === 'mem-panel') {
+      panel.inert = false;
+      document.getElementById('btn-mem').setAttribute('aria-expanded', 'true');
+      document.getElementById('mem-refresh').focus();
+      loadMemories(true);
+    }
   }
 
   function isNearBottom(el) {
@@ -1313,32 +1348,102 @@
 
   // ── Memories ──────────────────────────────────────────────
 
-  async function loadMemories() {
+  const memoryChanges = new Set();
+  let memoryLoadVersion = 0;
+
+  function showMemoryPin(button, pinned) {
+    button.setAttribute('aria-pressed', String(pinned));
+    button.textContent = pinned ? 'Pinned' : 'Pin';
+    button.title = pinned ? 'Unpin from future chats' : 'Pin for future chats';
+  }
+
+  async function loadMemories(clearError = false) {
+    const version = ++memoryLoadVersion;
+    if (clearError) document.getElementById('mem-error').textContent = '';
+    // Let writes settle before reading a new snapshot, including on automatic refresh.
+    while (memoryChanges.size) await Promise.allSettled(memoryChanges);
+    if (version !== memoryLoadVersion) return;
+
     const list = document.getElementById('mem-list');
     list.innerHTML = '<div class="empty-hint">Loading…</div>';
-    const res  = await fetch('/memories');
-    const data = await res.json();
-    list.innerHTML = '';
-    if (!data.memories.length) {
-      list.innerHTML = '<div class="empty-hint">No memories yet.</div>';
-      return;
-    }
-    for (const m of data.memories) {
-      const el = document.createElement('div');
-      el.className = 'mem-entry';
-      el.innerHTML = `
-        <div class="mem-text">${esc(m.memory)}</div>
-        <button class="mem-del" onclick="deleteMem('${m.id}',this)">×</button>`;
-      list.appendChild(el);
+    try {
+      const res = await fetch('/memories');
+      if (!res.ok) throw new Error('Memory list request failed');
+      const { memories } = await res.json();
+      if (version !== memoryLoadVersion) return;
+      list.innerHTML = '';
+      if (!memories.length) {
+        list.innerHTML = '<div class="empty-hint">No memories yet.</div>';
+        return;
+      }
+      for (const [index, memory] of memories.entries()) {
+        const entry = document.createElement('div');
+        entry.className = 'mem-entry';
+        entry.innerHTML = `
+          <div class="mem-text"></div>
+          <button type="button" class="mem-pin" aria-label="Pin memory"></button>
+          <button type="button" class="mem-del" aria-label="Delete memory">×</button>`;
+        const [label, pin, remove] = entry.children;
+        label.textContent = memory.memory;
+        label.id = `mem-text-${index}`;
+        pin.setAttribute('aria-describedby', label.id);
+        remove.setAttribute('aria-describedby', label.id);
+        showMemoryPin(pin, memory.metadata?.ambient_pinned === true);
+        pin.onclick = () => changeMemory(memory.id, pin, remove, pin.getAttribute('aria-pressed') !== 'true');
+        remove.onclick = () => changeMemory(memory.id, pin, remove);
+        list.appendChild(entry);
+      }
+    } catch {
+      if (version !== memoryLoadVersion) return;
+      list.innerHTML = '';
+      document.getElementById('mem-error').textContent = 'Couldn’t load memories. Select Refresh to try again.';
     }
   }
 
-  async function deleteMem(id, btn) {
-    btn.disabled = true;
-    await fetch(`/memories/${id}`, { method: 'DELETE' });
-    btn.closest('.mem-entry').remove();
-    if (!document.getElementById('mem-list').querySelector('.mem-entry'))
-      document.getElementById('mem-list').innerHTML = '<div class="empty-hint">No memories yet.</div>';
+  async function changeMemory(id, pin, remove, pinned) {
+    if (pin.getAttribute('aria-disabled') === 'true') return;
+    const deleting = pinned === undefined;
+    const error = document.getElementById('mem-error');
+    const retry = deleting ? 'Couldn’t delete this memory. Try again.' : 'Couldn’t update this pin. Try again.';
+    error.textContent = '';
+    pin.setAttribute('aria-disabled', 'true');
+    remove.setAttribute('aria-disabled', 'true');
+
+    const change = fetch(`/memories/${encodeURIComponent(id)}`, deleting ? { method: 'DELETE' } : {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned }),
+    }).then(async res => ({ res, data: deleting ? null : await res.json().catch(() => null) }));
+    memoryChanges.add(change);
+    try {
+      const { res, data } = await change;
+      if (!res.ok) {
+        const detail = typeof data?.detail === 'string' ? data.detail.trim() : '';
+        const limit = pinned === true && res.status === 409;
+        error.textContent = limit
+          ? `${detail || 'Pin limit reached.'} Unpin another memory and try again.`
+          : detail || retry;
+      } else if (deleting) {
+        const list = document.getElementById('mem-list');
+        const entry = remove.closest('.mem-entry');
+        if (entry.contains(document.activeElement)) {
+          const neighbor = entry.nextElementSibling || entry.previousElementSibling;
+          (neighbor?.querySelector('.mem-del') || document.getElementById('mem-refresh')).focus();
+        }
+        entry.remove();
+        if (!list.querySelector('.mem-entry')) list.innerHTML = '<div class="empty-hint">No memories yet.</div>';
+      } else if (typeof data?.pinned === 'boolean') {
+        showMemoryPin(pin, data.pinned);
+      } else {
+        error.textContent = retry;
+      }
+    } catch {
+      error.textContent = retry;
+    } finally {
+      pin.removeAttribute('aria-disabled');
+      remove.removeAttribute('aria-disabled');
+      memoryChanges.delete(change);
+    }
   }
 
   // ── Thinking indicator ────────────────────────────────────
@@ -2073,9 +2178,9 @@
     if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
   }, true);
 
-  // Tab focuses the input from outside the composer.
+  // Tab focuses the input from outside the composer or memories panel.
   document.addEventListener('keydown', e => {
-    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest('#bar')) {
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest('#bar, #mem-panel')) {
       e.preventDefault();
       input.focus();
     }

@@ -37,7 +37,7 @@ def mem0_config_dict() -> dict:
     }
 
 
-USER_ID = "user"
+USER_ID = config.MEM0_USER_ID
 _memory = None
 _memory_lock = threading.Lock()
 
@@ -110,12 +110,6 @@ def recall_prefetch(query: str, *, top_k: int, threshold: float) -> list[str]:
     results = _get_memory().search(query, filters={"user_id": USER_ID}, top_k=top_k)
     entries = results.get("results", [])
     return [r["memory"] for r in entries if r.get("score", 0) >= threshold]
-
-
-# Exposed for API endpoints (not a tool)
-def get_all() -> list[dict]:
-    results = _get_memory().get_all(filters={"user_id": USER_ID})
-    return results.get("results", [])
 
 
 SCHEMAS = [

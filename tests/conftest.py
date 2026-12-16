@@ -215,6 +215,18 @@ def providers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stub_memory_pin_lookup(request, monkeypatch):
+    """Default chat tests do not connect to Qdrant."""
+    if request.node.get_closest_marker("live") or request.node.get_closest_marker("net"):
+        return
+    from tools import memory_pins
+
+    if request.module.__name__.endswith("test_memory_pins"):
+        return
+    monkeypatch.setattr(memory_pins, "load_pinned_memories", lambda: [])
+
+
+@pytest.fixture(autouse=True)
 def _stub_title_summarizer(monkeypatch):
     """Prevent session-title generation from making real Gemini API calls in unit tests."""
     try:

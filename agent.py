@@ -6,10 +6,11 @@ import logging
 import math
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from functools import partial
 from pathlib import Path
 import httpx
 from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, AsyncStream, RateLimitError
@@ -1306,17 +1307,26 @@ _TELEGRAM_FORMAT_APPEND = (
 # question. Keep its opening context and ending question for the memory query.
 _MEMORY_QUERY_MAX_USER_CHARS = 2_000
 _MEMORY_QUERY_HEAD_CHARS = 400
+_PIN_PREFETCH_TIMEOUT_S = 0.25
+
+
+async def _read_prefetch_memories(
+    source: str, read: Callable[[], list[str]], deadline: float,
+) -> list[str]:
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await asyncio.to_thread(read)
+    except TimeoutError:
+        log.warning("%s memory prefetch timed out", source)
+    except Exception as exc:
+        log.warning("%s memory prefetch failed (skipping): %s", source, type(exc).__name__)
+    return []
 
 
 async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
-    """Query the memory store before the first LLM call and return relevant strings.
-
-    Query = user message + last assistant snippet (for cross-domain coverage,
-    e.g. "algorithms homework" paired with a prior math/LaTeX turn pulls up
-    formatting preferences).  Returns [] on any failure so the turn is never
-    blocked.
-    """
-    if not config.MEMORY_PREFETCH_ENABLED:
+    """Fetch independent pin and semantic context before the first model call."""
+    timeout = config.MEMORY_PREFETCH_TIMEOUT_S
+    if not config.MEMORY_PREFETCH_ENABLED or timeout <= 0:
         return []
 
     from tools.memory import recall_prefetch
@@ -1343,25 +1353,19 @@ async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
         return []
     query = "\n".join(query_parts)
 
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(
-                recall_prefetch,
-                query,
-                top_k=config.MEMORY_PREFETCH_TOP_K,
-                threshold=config.MEMORY_PREFETCH_THRESHOLD,
-            ),
-            timeout=config.MEMORY_PREFETCH_TIMEOUT_S,
-        )
-    except asyncio.TimeoutError:
-        log.warning(
-            "memory prefetch exceeded %.1fs; continuing without ambient memory",
-            config.MEMORY_PREFETCH_TIMEOUT_S,
-        )
-        return []
-    except Exception as exc:
-        log.warning("memory prefetch failed (skipping): %s", exc)
-        return []
+    def load_pins() -> list[str]:
+        from tools.memory_pins import load_pinned_memories
+
+        return load_pinned_memories()
+
+    top_k = config.MEMORY_PREFETCH_TOP_K
+    recall = partial(recall_prefetch, query, top_k=top_k, threshold=config.MEMORY_PREFETCH_THRESHOLD)
+    start = asyncio.get_running_loop().time()
+    pinned, semantic = await asyncio.gather(
+        _read_prefetch_memories("pinned", load_pins, start + min(timeout, _PIN_PREFETCH_TIMEOUT_S)),
+        _read_prefetch_memories("semantic", recall, start + timeout),
+    )
+    return list(dict.fromkeys([*pinned, *semantic[:top_k]]))
 
 
 def _memories_user_block(memories: list[str]) -> dict:

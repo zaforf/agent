@@ -196,7 +196,7 @@ async def run_suite(
     provider_name, *, model=None, case=None, pause_seconds=0, timeout_seconds=DEFAULT_TIMEOUT_SECONDS
 ):
     import agent
-    from tools import memory
+    from tools import memory, memory_pins
 
     selected = next((entry for entry in agent._clients if entry["name"] == provider_name), None)
     if selected is None:
@@ -240,6 +240,7 @@ async def run_suite(
         patch.object(agent.config, "DEBUG_LOGGING", False),
         patch.object(agent.config, "MEMORY_PREFETCH_ENABLED", True),
         patch.object(memory, "recall_prefetch", _recall_prefetch),
+        patch.object(memory_pins, "load_pinned_memories", return_value=[]),
     ):
         for name, prompt in prompts.items():
             if results["turns"] and pause_seconds:

@@ -11,13 +11,20 @@ from typing import Literal
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 import agent
 import config
 import db
 import telemetry
 from summarizer import summarize_gemma
-from tools.memory import get_all as get_all_memories, delete_memory
+from tools.memory import delete_memory
+from tools.memory_pins import (
+    MemoryNotFound,
+    MemoryPinLimit,
+    MemoryStoreUnavailable,
+    list_saved_memories,
+    set_memory_pinned,
+)
 
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="asyncio.threads")
@@ -516,6 +523,10 @@ class RecoverChatRequest(BaseModel):
     failed_turn_id: int
 
 
+class MemoryPinRequest(BaseModel):
+    pinned: StrictBool
+
+
 def _patch_display_files(turn_messages: list[dict], display_files: list[dict]) -> None:
     """Attach display-only file metadata to the user message in turn_messages.
 
@@ -768,7 +779,25 @@ def list_sessions():
 
 @app.get("/memories")
 def list_memories_api():
-    return {"memories": get_all_memories()}
+    try:
+        return {"memories": list_saved_memories()}
+    except MemoryStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Could not load memories. Try again shortly.") from exc
+
+
+@app.patch("/memories/{memory_id}")
+def pin_memory_api(memory_id: str, req: MemoryPinRequest):
+    try:
+        set_memory_pinned(memory_id, req.pinned)
+    except MemoryNotFound as exc:
+        raise HTTPException(status_code=404, detail="Memory not found. Refresh memories and try again.") from exc
+    except MemoryPinLimit as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MemoryStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Could not update the pin. Try again shortly.") from exc
+    return {"pinned": req.pinned}
 
 
 @app.delete("/memories/{memory_id}")
