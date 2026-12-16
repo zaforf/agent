@@ -31,6 +31,8 @@ _LOCAL_MODEL = "test-local-model"
 _LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 _LOCAL_ENV = {"AGENT_LOCAL_MODEL": _LOCAL_MODEL, "AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}
 _GROQ_QWEN_MODEL = "qwen/qwen3.8-27b"
+_GROQ_PRIMARY_MODEL = "openai/gpt-oss-120b"
+_GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b"
 
 
 @pytest.fixture
@@ -52,6 +54,7 @@ def load_provider_config(monkeypatch):
             "AGENT_STRONGER_PROVIDER": None,
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
+            "GROQ_FALLBACK_MODEL": None,
             "GROQ_REASONING_EFFORT": None,
             "CEREBRAS_API_KEY": "test-cerebras",
             "CLOUDFLARE_ACCOUNT_ID": None,
@@ -85,6 +88,35 @@ def load_configured_providers(load_provider_config):
 @pytest.mark.parametrize("value, expected", [(None, 10), ("0", 0)], ids=["default", "disabled"])
 def test_config_provider_overload_defer(load_provider_config, value, expected):
     assert load_provider_config(PROVIDER_OVERLOAD_DEFER_S=value)["PROVIDER_OVERLOAD_DEFER_S"] == expected
+
+
+def test_config_loads_groq_fallback_with_shared_key_and_endpoint(load_configured_providers):
+    baseline = load_configured_providers(GROQ_MODEL=_GROQ_PRIMARY_MODEL)
+    providers = load_configured_providers(
+        GROQ_MODEL=_GROQ_PRIMARY_MODEL, GROQ_FALLBACK_MODEL=_GROQ_FALLBACK_MODEL,
+    )
+
+    assert [entry for entry in providers if entry["name"] != "groq-fallback"] == baseline
+    primary = next(entry for entry in providers if entry["name"] == "groq")
+    fallback, = [entry for entry in providers if entry["name"] == "groq-fallback"]
+    assert fallback["model"] == _GROQ_FALLBACK_MODEL
+    assert fallback["api_key"] == primary["api_key"] == "test-groq"
+    assert fallback["base_url"] == primary["base_url"] == "https://api.groq.com/openai/v1"
+
+
+@pytest.mark.parametrize(
+    "fallback_model, api_key",
+    [(None, "test-groq"), (_GROQ_PRIMARY_MODEL, "test-groq"), (_GROQ_FALLBACK_MODEL, None)],
+    ids=["unset", "duplicate", "no-key"],
+)
+def test_config_skips_unusable_groq_fallback(load_configured_providers, fallback_model, api_key):
+    providers = load_configured_providers(
+        GROQ_MODEL=None, GROQ_FALLBACK_MODEL=fallback_model, GROQ_API_KEY=api_key,
+    )
+
+    assert [(entry["name"], entry["model"]) for entry in providers if entry["name"].startswith("groq")] == [
+        ("groq", _GROQ_PRIMARY_MODEL),
+    ]
 
 
 def test_config_loads_gemini_chat_fallback_with_shared_compat_settings(load_configured_providers):
@@ -316,6 +348,43 @@ def test_configured_optional_provider_order(
     _, ordered = agent._ordered_clients([{"role": "user", "content": message}])
 
     assert [entry["name"] for entry in ordered] == expected + (["local"] if local_env else [])
+
+
+@pytest.mark.parametrize(
+    "mode, stronger, message, primary",
+    [
+        ("responsive", False, "Look up the current weather", "gemini-gemma4-26b"),
+        ("responsive", False, "Explain why this works", "gemini-gemma4-26b"),
+        ("responsive", True, "Look up the current weather", "gemini-gemma4-31b"),
+        ("quality", False, "Look up the current weather", "groq"),
+        ("quality", False, "Explain why this works", "gemini-gemma4-31b"),
+    ],
+    ids=["responsive-current", "responsive-deep", "stronger", "quality-fast", "quality-conservative"],
+)
+def test_configured_groq_fallback_follows_primary_groq(
+    provider_client, load_configured_providers, monkeypatch, mode, stronger, message, primary,
+):
+    _, install = provider_client
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-gemma4-31b")
+    install(
+        lambda request: pytest.fail(f"Unexpected request to {request.url}"),
+        providers=load_configured_providers(
+            **_CLOUDFLARE_ENV, GROQ_MODEL=_GROQ_PRIMARY_MODEL, GROQ_FALLBACK_MODEL=_GROQ_FALLBACK_MODEL,
+        ),
+    )
+
+    _, ordered = agent._ordered_clients([{"role": "user", "content": message}], stronger=stronger)
+
+    names = [entry["name"] for entry in ordered]
+    assert names[0] == primary
+    groq_index = names.index("groq")
+    assert names[groq_index:groq_index + 2] == ["groq", "groq-fallback"]
+
+
+def test_groq_fallback_shares_primary_startup_hedge_pool():
+    assert agent._HOSTED_PROVIDER_POOLS["groq-fallback"] == agent._HOSTED_PROVIDER_POOLS["groq"]
 
 
 @pytest.fixture
@@ -1721,6 +1790,60 @@ def test_configured_gemini_chat_fallback_resumes_tool_step_after_429s(
     }]
     assert tool_result == {
         "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin", "content": search_result,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_configured_groq_fallback_resumes_tool_step_after_model_429(
+    provider_client, load_provider_config, quota_timeline, monkeypatch, stream,
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    requests = []
+
+    def handler(request):
+        assert str(request.url) == "https://api.groq.com/openai/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer test-groq"
+        body = json.loads(request.content)
+        model = body["model"]
+        requests.append(body)
+        timeline.append(("request", model))
+        if model == _GROQ_PRIMARY_MODEL:
+            if len(requests) == 1:
+                return _lookup(stream)
+            return _quota_error(
+                "2", f"Rate limit reached for model `{model}` on tokens per minute (TPM).",
+                code="rate_limit_exceeded",
+            )
+        assert model == _GROQ_FALLBACK_MODEL
+        return _answer(stream, model=model)
+
+    settings = load_provider_config(
+        GEMINI_API_KEY=None, CEREBRAS_API_KEY=None, GROQ_MODEL=_GROQ_PRIMARY_MODEL,
+        GROQ_FALLBACK_MODEL=_GROQ_FALLBACK_MODEL, GROQ_REASONING_EFFORT="medium",
+    )
+    monkeypatch.setattr(agent.config, "GROQ_REASONING_EFFORT", settings["GROQ_REASONING_EFFORT"])
+    monkeypatch.setattr(main, "_spawn_title_update", lambda *_: None)
+    install(handler, providers=settings["PROVIDERS"])
+
+    _assert_answer(client, stream, "groq-fallback-tool-step", "groq-fallback")
+
+    assert timeline == [
+        ("request", _GROQ_PRIMARY_MODEL), ("tool", "Austin"),
+        ("request", _GROQ_PRIMARY_MODEL), ("request", _GROQ_FALLBACK_MODEL),
+    ]
+    initial, throttled, fallback = requests
+    assert [body.get("reasoning_effort") for body in requests] == ["medium"] * 3
+    assert fallback["tools"] == throttled["tools"] == initial["tools"]
+    assert fallback["tool_choice"] == "auto"
+    messages = fallback["messages"]
+    assert messages == throttled["messages"]
+    assistant_call, tool_result = messages[-2:]
+    assert assistant_call["role"] == "assistant"
+    assert assistant_call["tool_calls"] == [_native_call("lookup-Austin", "web_search", {"query": "Austin"})]
+    assert tool_result == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin",
+        "content": "Search results for Austin.",
     }
 
 

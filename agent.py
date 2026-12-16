@@ -53,6 +53,7 @@ _PROVIDER_LABELS = {
     "gemini-gemma4-26b": "Gemma 26B",
     "gemini-gemma4-31b": "Gemma 31B",
     "groq": "Groq",
+    "groq-fallback": "Groq fallback model",
     "cloudflare": "Cloudflare Workers AI",
     "cerebras": "Cerebras",
     "kilo-free": "Kilo Gateway",
@@ -184,7 +185,7 @@ def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[s
     ]
     if stronger or config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
-            "gemini-chat", "gemini-gemma4-26b", "groq", "cloudflare",
+            "gemini-chat", "gemini-gemma4-26b", "groq", "groq-fallback", "cloudflare",
             "gemini-chat-fallback", "gemini-gemma4-31b", "cerebras",
         )
         if stronger:
@@ -200,7 +201,10 @@ def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[s
     profile = _request_profile(messages)
     if profile != "fast":
         return profile, clients
-    preferred_order = ("gemini-chat", "groq", "cloudflare", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras")
+    preferred_order = (
+        "gemini-chat", "groq", "groq-fallback", "cloudflare",
+        "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras",
+    )
     by_name = {entry["name"]: entry for entry in clients}
     preferred = [by_name[name] for name in preferred_order if name in by_name]
     return profile, preferred + [
@@ -979,6 +983,7 @@ class _ProviderStream:
     prefetched: tuple[list[ChatCompletionChunk], AsyncIterator[ChatCompletionChunk] | None] | None = None
 
 
+_GROQ_PROVIDERS = frozenset({"groq", "groq-fallback"})
 _GROQ_REASONING_MODELS = frozenset({
     "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "meta-models/muse-spark-open",
 })
@@ -987,7 +992,7 @@ _GROQ_REASONING_MODELS = frozenset({
 async def _create_provider_completion(entry: dict, kwargs: dict):
     if entry["name"] == openai_responses.PROVIDER:
         return await openai_responses.create(entry["client"], effort=config.OPENAI_STRONGER_EFFORT, **kwargs)
-    if entry["name"] == "groq" and config.GROQ_REASONING_EFFORT and kwargs["model"] in _GROQ_REASONING_MODELS:
+    if entry["name"] in _GROQ_PROVIDERS and config.GROQ_REASONING_EFFORT and kwargs["model"] in _GROQ_REASONING_MODELS:
         kwargs = {**kwargs, "reasoning_effort": config.GROQ_REASONING_EFFORT}
         if kwargs["model"] == "qwen/qwen3.8-27b":
             # Parsed reasoning stays separate from answer text and works with tools.
@@ -1260,7 +1265,7 @@ class _ToolQuotaRetry:
             # A fresh smaller request may fit the remaining token allowance.
             detail = str(error).lower()
             if (
-                not self.used and after_tools and kwargs.get("tools") and name == "groq"
+                not self.used and after_tools and kwargs.get("tools") and name in _GROQ_PROVIDERS
                 and previous_cooldown <= now
                 and reason == "quota" and error.code not in ("insufficient_quota", "billing_hard_limit_reached")
                 and ("tokens per minute" in detail or "(tpm)" in detail)
@@ -1347,7 +1352,7 @@ _HOSTED_PROVIDER_POOLS = {
     "gemini-chat-fallback": "gemini",
     "gemini-gemma4-26b": "gemini",
     "gemini-gemma4-31b": "gemini",
-    "groq": "groq",
+    **dict.fromkeys(_GROQ_PROVIDERS, "groq"),
     "cloudflare": "cloudflare",
     "cerebras": "cerebras",
 }

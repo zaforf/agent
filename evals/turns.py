@@ -253,7 +253,7 @@ async def run_suite(
         "timeout_seconds": timeout_seconds,
         "turns": [],
     }
-    if provider_name == "groq" and provider["model"] in agent._GROQ_REASONING_MODELS:
+    if provider_name in agent._GROQ_PROVIDERS and provider["model"] in agent._GROQ_REASONING_MODELS:
         results["reasoning_effort"] = agent.config.GROQ_REASONING_EFFORT or "provider default"
     history = []
     prompts = PROMPTS

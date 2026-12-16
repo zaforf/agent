@@ -20,6 +20,7 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 # editing several modules independently.
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL", "").strip()
 GROQ_REASONING_EFFORT = os.environ.get("GROQ_REASONING_EFFORT", "").strip().lower()
 if GROQ_REASONING_EFFORT not in ("", "low", "medium", "high"):
     log.warning("Invalid GROQ_REASONING_EFFORT; using the model default")
@@ -86,6 +87,7 @@ else:
 #
 # All Gemini calls go through the OpenAI-compat endpoint via AsyncOpenAI.
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 DEBUG_LOGGING = os.environ.get("DEBUG_LOGGING", "false").lower() == "true"
 
@@ -173,10 +175,18 @@ PROVIDERS: list[dict] = [
     {
         "name":     "groq",
         "api_key":  GROQ_API_KEY,
-        "base_url": "https://api.groq.com/openai/v1",
+        "base_url": GROQ_BASE_URL,
         "model":    GROQ_MODEL,
     },
 ]
+if GROQ_API_KEY and GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL.strip():
+    PROVIDERS.append({
+        "name": "groq-fallback",
+        "api_key": GROQ_API_KEY,
+        "base_url": GROQ_BASE_URL,
+        "model": GROQ_FALLBACK_MODEL,
+    })
+
 if GEMINI_CHAT_MODEL:
     PROVIDERS.insert(0, {
         "name": "gemini-chat",

@@ -65,6 +65,7 @@ python -B -m evals.turns --live --provider groq \
 ```
 
 For supported Groq models, set `GROQ_REASONING_EFFORT` to compare the same tool turn across reasoning budgets. Hold the model, history, and tool fixtures fixed. The report includes the configured effort or `provider default`.
+If `GROQ_FALLBACK_MODEL` is configured, use `--provider groq-fallback` to measure that route in isolation.
 
 `--case research`, `--case tutor`, and `--case coding` each measure one turn. Research
 starts with empty history. Tutoring replays a short, fixed research exchange with the
