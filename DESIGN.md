@@ -154,6 +154,8 @@ Explicit memory operations are bounded by `MEMORY_TOOL_TIMEOUT_S` and return a t
 
 All memories are stored under the single user ID `"user"`.
 
+The production image installs and checks Mem0's English spaCy pipeline during the build. This keeps the first memory lookup from triggering a model download in the running server. For local memory testing, install the pipeline with `python -m spacy download en_core_web_sm` if it is missing.
+
 | Tool | Description |
 |---|---|
 | `remember(content, category)` | Store a durable fact. Categories: `user`, `preference`, `fact`, `project`. Prefer **atomic memories** (one distinct fact/preference per call) unless points are inseparable, to improve retrieval precision. Only for facts worth recalling in a future conversation. Implementation uses Mem0 **`infer=False`** so the exact string is embedded and written to Qdrant; Mem0’s default **`infer=True`** path uses an LLM to extract facts and can persist nothing if extraction fails, which made `recall` / `list_memories` look empty despite a “Stored” reply. |
