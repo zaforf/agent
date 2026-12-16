@@ -304,7 +304,9 @@ async def _run_stream_turn(
                 timing["first_event_ms"] = elapsed_ms()
             if event_type == "memory_prefetch" and timing["memory_ms"] is None:
                 timing["memory_ms"] = elapsed_ms()
-            if event_type in {"thinking_chars", "thinking_done", "text_chunk", "tool_call"}:
+            if event_type in {"thinking_chars", "thinking_done", "text_chunk", "tool_call"} or (
+                event_type == "status" and event.get("stage") == "reasoning"
+            ):
                 if timing["first_provider_event_ms"] is None:
                     timing["first_provider_event_ms"] = elapsed_ms()
             if event_type == "text_chunk" and timing["first_visible_ms"] is None:

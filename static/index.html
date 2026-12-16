@@ -1710,15 +1710,19 @@
             }
 
           } else if (event.type === 'thinking_done') {
-            _thinkLastUpdate = 0;  // reset throttle for next block; label stays until text_chunk
+            _thinkLastUpdate = 0;
+            _showThinking('preparing answer');
 
           } else if (event.type === 'status') {
-            const waitSeconds = Math.max(1, Math.round((event.elapsed_ms || 0) / 1000));
+            const waitSeconds = Math.floor((event.elapsed_ms || 0) / 1000);
+            const elapsed = waitSeconds > 0 ? ` · ${waitSeconds}s` : '';
             _showThinking(
               event.stage === 'started' ? 'starting' :
               event.stage === 'fallback' ? 'switching provider' :
               event.stage === 'quota_wait' ? 'waiting to retry the model' :
-              event.stage === 'waiting' ? `waiting · ${waitSeconds}s` : 'working'
+              event.stage === 'reasoning' ? `thinking${elapsed}` :
+              event.stage === 'answering' ? `preparing answer${elapsed}` :
+              event.stage === 'waiting' ? `waiting${elapsed}` : 'working'
             );
 
           } else if (event.type === 'memory_prefetch_started') {

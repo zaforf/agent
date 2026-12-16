@@ -693,6 +693,24 @@ def test_latency_endpoint_returns_bounded_samples(client):
     assert isinstance(r.json()["samples"], list)
 
 
+def test_latency_distinguishes_hidden_activity_from_first_visible_text(client, monkeypatch):
+    async def stream(user_message, history, **kwargs):
+        yield {"type": "status", "stage": "waiting", "elapsed_ms": 0}
+        yield {"type": "status", "stage": "reasoning", "elapsed_ms": 0}
+        await asyncio.sleep(0.01)
+        yield {"type": "text_chunk", "text": "Visible."}
+        yield {"type": "done", "provider": "fake", "turn_messages": [
+            {"role": "user", "content": user_message}, {"role": "assistant", "content": "Visible."},
+        ]}
+
+    monkeypatch.setattr(agent, "run_stream", stream)
+    response = client.post("/chat/stream", json={"message": "go", "session_id": "timing-native-reasoning"})
+    assert response.status_code == 200
+    sample = client.get("/latency?limit=1").json()["samples"][0]
+    assert sample["session_id"] == "timing-native-reasoning"
+    assert sample["first_event_ms"] <= sample["first_provider_event_ms"] < sample["first_visible_ms"]
+
+
 def test_chat_stream_handles_error_event(client, monkeypatch):
     async def fake_stream(user_message, history, **kwargs):
         yield {"type": "text_chunk", "text": "partial"}

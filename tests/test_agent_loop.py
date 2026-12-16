@@ -16,6 +16,7 @@ can be exercised in <100ms each, with no network. They cover:
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 import pytest
 
@@ -752,6 +753,12 @@ async def _collect_stream(user_msg, history=None):
     return events
 
 
+def _native_reasoning_chunk(field, text):
+    chunk = text_chunk(None)
+    setattr(chunk.choices[0].delta, field, text)
+    return chunk
+
+
 def test_streaming_emits_text_chunks_and_done(monkeypatch, tmp_system_prompt, providers):
     providers([[[text_chunk("hello "), text_chunk("world")]]])
     events = asyncio.run(_collect_stream("hi"))
@@ -780,6 +787,101 @@ def test_streaming_reports_provider_wait(monkeypatch, tmp_system_prompt, provide
     assert waiting
     assert waiting[0]["elapsed_ms"] >= 0
     assert events[-1]["type"] == "done"
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_streaming_native_reasoning_progress_repeats_until_visible_answer(
+    monkeypatch, tmp_system_prompt, providers, field,
+):
+    interval = 0.01
+    monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", interval)
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    provider = providers([[]])
+
+    async def collect():
+        release_answer = asyncio.Event()
+
+        async def stream():
+            yield _native_reasoning_chunk(field, "private reasoning before answer")
+            # Release on observed progress, with a deadline so missing updates fail below.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(release_answer.wait(), timeout=1)
+            yield text_chunk("Visible ")
+            yield _native_reasoning_chunk(field, "private reasoning after answer starts")
+            # Keep the stream open across several update intervals after visible text.
+            await asyncio.sleep(5 * interval)
+            yield text_chunk("answer.")
+
+        async def create(**kwargs):
+            return stream()
+
+        monkeypatch.setattr(provider, "create", create)
+        events = []
+        pulse_times = []
+        async for event in agent.run_stream("hi", []):
+            events.append(event)
+            if event["type"] == "status" and event.get("stage") == "reasoning":
+                pulse_times.append(asyncio.get_running_loop().time())
+                if len(pulse_times) == 3:
+                    release_answer.set()
+        return events, pulse_times
+
+    events, pulse_times = asyncio.run(collect())
+    visible = [i for i, event in enumerate(events) if event["type"] == "text_chunk"]
+    reasoning = [
+        i for i, event in enumerate(events)
+        if event["type"] == "status" and event.get("stage") == "reasoning"
+    ]
+    assert "".join(events[i]["text"] for i in visible) == "Visible answer."
+    assert events[-1]["type"] == "done"
+    assert "private reasoning" not in repr(events)
+    assert len(reasoning) >= 3, events
+    assert reasoning[-1] < visible[0], events
+    assert pulse_times[2] - pulse_times[0] >= interval
+    for i in reasoning:
+        if "elapsed_ms" in events[i]:
+            elapsed_ms = events[i]["elapsed_ms"]
+            assert type(elapsed_ms) is int and elapsed_ms >= 0
+
+
+def test_streaming_native_reasoning_read_timeout_still_falls_back(
+    monkeypatch, tmp_system_prompt, providers,
+):
+    import httpx
+
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0)
+    primary, fallback = providers(
+        [[], [[text_chunk("Fallback answer.")]]], names=["primary", "fallback"],
+    )
+    hidden = "private reasoning from timed-out provider"
+
+    async def interrupted_stream():
+        yield _native_reasoning_chunk("reasoning_content", hidden)
+        raise httpx.ReadTimeout("response body went idle before visible output")
+
+    async def create(**kwargs):
+        return interrupted_stream()
+
+    monkeypatch.setattr(primary, "create", create)
+    events = asyncio.run(_collect_stream("hi"))
+
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    assert events[-1]["type"] == "done"
+    assert events[-1]["provider"] == "fallback"
+    assert len(fallback.calls) == 1
+    assert hidden not in repr(fallback.calls[0]["messages"])
+    assert hidden not in repr(events)
+    fallback_index = next(
+        i for i, event in enumerate(events)
+        if event["type"] == "status" and event.get("stage") == "fallback"
+    )
+    visible_index = next(i for i, event in enumerate(events) if event["type"] == "text_chunk")
+    assert fallback_index < visible_index
+    assert any(
+        event["type"] == "status" and event.get("stage") == "reasoning"
+        for event in events[:fallback_index]
+    ), events
 
 
 def test_streaming_strips_thinking_tags_from_visible_text(monkeypatch, tmp_system_prompt, providers):
@@ -904,38 +1006,44 @@ def test_streaming_tool_call_name_not_duplicated_across_chunks(
 
 
 def test_streaming_thinking_done_event_emitted_on_block_close(monkeypatch, tmp_system_prompt, providers):
-    """thinking_done must fire when a thinking block closes, before visible output.
+    """Closing an inline block clears its count and reports finishing during the gap."""
+    monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.01)
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    provider = providers([[]])
 
-    Root cause of issue #46 bug 1: the model closes </thinking>, _drain()
-    transitions to scanning and returns "". Neither thinking_chars nor
-    text_chunk fires, so the counter freezes at its last value for the
-    entire model-generation gap before the first output token.
+    async def collect():
+        release_answer = asyncio.Event()
 
-    Fix: detect the buffering→scanning transition and emit thinking_done so
-    the UI can clear the stale count while keeping the dots animated.
-    """
-    chunks = [
-        text_chunk("<thinking>some thought"),  # enters buffering
-        text_chunk("</thinking>"),             # closes block — thinking_done must fire
-        text_chunk("visible answer"),          # visible text follows (gap simulated above)
-    ]
-    providers([[chunks]])
-    events = asyncio.run(_collect_stream("hi"))
-    types = [e["type"] for e in events]
+        async def stream():
+            yield text_chunk("<thinking>some thought")
+            yield text_chunk("</thinking>")
+            with suppress(TimeoutError):
+                await asyncio.wait_for(release_answer.wait(), timeout=1)
+            yield text_chunk("visible answer")
 
-    assert "thinking_done" in types, f"thinking_done not emitted: {types}"
+        async def create(**kwargs):
+            return stream()
 
-    # thinking_done must precede the first text_chunk (the gap scenario)
-    td_idx  = types.index("thinking_done")
-    tc_idx  = types.index("text_chunk")
-    assert td_idx < tc_idx, (
-        f"thinking_done ({td_idx}) must precede first text_chunk ({tc_idx})"
-    )
+        monkeypatch.setattr(provider, "create", create)
+        events = []
+        answering_updates = 0
+        async for event in agent.run_stream("hi", []):
+            events.append(event)
+            if event["type"] == "status" and event.get("stage") == "answering":
+                answering_updates += 1
+                if answering_updates == 2:
+                    release_answer.set()
+        return events
 
-    # Visible text must pass through intact
-    text = "".join(e["text"] for e in events if e["type"] == "text_chunk")
-    assert text == "visible answer"
-    assert "some thought" not in text
+    events = asyncio.run(collect())
+    types = [event["type"] for event in events]
+    assert types.index("thinking_done") < types.index("text_chunk"), events
+    assert "".join(event["text"] for event in events if event["type"] == "text_chunk") == "visible answer"
+    assert "some thought" not in repr(events)
+    assert sum(
+        event["type"] == "status" and event.get("stage") == "answering"
+        for event in events[types.index("thinking_done") + 1:types.index("text_chunk")]
+    ) >= 2, events
 
 
 def test_streaming_thinking_done_not_emitted_without_thinking_block(monkeypatch, tmp_system_prompt, providers):

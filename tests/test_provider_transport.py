@@ -2770,11 +2770,16 @@ def test_stop_during_startup_hedge_loser_close_closes_both_streams(provider_clie
     client.portal.call(scenario)
 
 
-@pytest.mark.parametrize("hedged", [False, True], ids=["single-stream", "startup-hedge"])
-def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_client, monkeypatch, hedged):
+@pytest.mark.parametrize(
+    ("hedged", "stage"),
+    [(False, "waiting"), (True, "waiting"), (False, "reasoning")],
+    ids=["single-stream", "startup-hedge", "native-reasoning"],
+)
+def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_client, monkeypatch, hedged, stage):
     client, install = provider_client
     requests = []
-    session_id = "stop-before-first-output"
+    session_id = "stop-before-visible-output"
+    hidden_reasoning = "Private fixture reasoning."
     monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 3, raising=False)
     monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.01)
     if hedged:
@@ -2782,31 +2787,41 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
     expected_hosts = ["primary.test", "fallback.test"] if hedged else ["primary.test"]
     body_waiting = {host: asyncio.Event() for host in expected_hosts}
     release_body = asyncio.Event()
-    closed = {host: asyncio.Event() for host in expected_hosts}
+    body_drained = set()
+    drained_at_close = {}
 
-    class MetadataStream(httpx.AsyncByteStream):
+    class StalledStream(httpx.AsyncByteStream):
         def __init__(self, host):
             self.host = host
 
         async def __aiter__(self):
             yield b": keep-alive\n\n"
             yield _sse_chunk(role="assistant")
+            if stage == "reasoning":
+                yield _sse_chunk(reasoning_content=hidden_reasoning)
             body_waiting[self.host].set()
-            await asyncio.wait_for(release_body.wait(), timeout=4)
+            try:
+                await asyncio.wait_for(release_body.wait(), timeout=4)
+            finally:
+                # Distinguish requesting cancellation from awaiting the read's cleanup.
+                await asyncio.sleep(0)
+                body_drained.add(self.host)
             yield b"data: [DONE]\n\n"
 
         async def aclose(self):
-            closed[self.host].set()
+            drained_at_close.setdefault(self.host, self.host in body_drained)
 
     def handler(request):
         host = request.url.host
         requests.append(host)
         if host in body_waiting:
-            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=MetadataStream(host))
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=StalledStream(host))
         return _answer()
 
     async def scenario():
-        waiting_events = []
+        elapsed_updates = []
+        # Native reasoning emits a status on entry, then periodic updates.
+        required_updates = 3 if stage == "reasoning" else 2
         progress = asyncio.Event()
 
         async def observe_app(scope, receive, send):
@@ -2814,9 +2829,9 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
                 body = message.get("body", b"")
                 if body_waiting["primary.test"].is_set() and body.startswith(b"data: "):
                     event = json.loads(body[6:])
-                    if event.get("stage") == "waiting":
-                        waiting_events.append(event)
-                        if len(waiting_events) == 2:
+                    if event["type"] == "status" and event.get("stage") == stage:
+                        elapsed_updates.append(event["elapsed_ms"])
+                        if len(elapsed_updates) == required_updates:
                             progress.set()
                 await send(message)
 
@@ -2828,12 +2843,16 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
             try:
                 ready = asyncio.gather(progress.wait(), *(event.wait() for event in body_waiting.values()))
                 await asyncio.wait_for(ready, timeout=1)
-                assert not any(event.is_set() for event in closed.values())
+                assert elapsed_updates == sorted(set(elapsed_updates))
+                assert not body_drained
+                assert not drained_at_close
                 cancel = await asyncio.wait_for(api.post("/chat/stream/cancel", json={"session_id": session_id}), timeout=1)
                 assert cancel.status_code == 200
                 assert cancel.json() == {"cancelled": True}
                 response = await asyncio.wait_for(turn, timeout=1)
-                assert all(event.is_set() for event in closed.values())
+                assert drained_at_close == dict.fromkeys(expected_hosts, True), (
+                    "Every provider must close after its pending body read drains."
+                )
             finally:
                 release_body.set()
                 if not turn.done():
@@ -2841,8 +2860,10 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
 
         assert response.status_code == 200
         events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
-        assert events[-1]["type"] == "cancelled"
-        assert not {"text_chunk", "tool_call", "tool_result", "done"}.intersection(event["type"] for event in events)
+        assert events[0] == {"type": "status", "stage": "started"}
+        assert events[-1] == {"type": "cancelled"}
+        assert all(event["type"] == "status" and event["stage"] != "fallback" for event in events[:-1])
+        assert hidden_reasoning not in response.text
         assert db.get_history(session_id) == []
 
     install(handler)

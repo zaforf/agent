@@ -925,15 +925,22 @@ async def _close_provider_stream(stream) -> None:
             await close()
 
 
+def _has_native_reasoning(delta) -> bool:
+    return any(
+        isinstance(value := getattr(delta, name, None), str) and bool(value.strip())
+        for name in ("reasoning", "reasoning_content")
+    )
+
+
 def _has_model_output(chunk) -> bool:
     if not chunk.choices:
         return False
     delta = chunk.choices[0].delta
-    for name in ("content", "refusal", "reasoning", "reasoning_content"):
+    for name in ("content", "refusal"):
         value = getattr(delta, name, None)
         if isinstance(value, str) and value.strip():
             return True
-    return any(
+    return _has_native_reasoning(delta) or any(
         (call.function is not None and (call.function.name or call.function.arguments))
         or _google_thought_signature(call)
         for call in delta.tool_calls or ()
@@ -967,6 +974,46 @@ async def _replay_first_model_output(initial, iterator):
         yield chunk
     async for chunk in iterator:
         yield chunk
+
+
+class _ModelProgress:
+    """Emit progress during a quiet gap without interrupting the pending read."""
+
+    def __init__(self, started: float):
+        self.started = started
+        self.stage = None
+        self.next_update = started
+
+    def update(self, stage: str) -> dict:
+        now = time.monotonic()
+        self.stage = stage
+        self.next_update = now + config.PROVIDER_WAIT_STATUS_INTERVAL_S
+        return {"type": "status", "stage": stage, "elapsed_ms": round((now - self.started) * 1000)}
+
+    async def read(self, iterator):
+        interval = config.PROVIDER_WAIT_STATUS_INTERVAL_S
+        while True:
+            if self.stage is None or not math.isfinite(interval) or interval <= 0:
+                chunk = await anext(iterator, None)
+            else:
+                if self.next_update <= time.monotonic():
+                    yield self.update(self.stage)
+                read = asyncio.create_task(anext(iterator, None))
+                try:
+                    while not read.done():
+                        timeout = max(0, self.next_update - time.monotonic())
+                        await asyncio.wait({read}, timeout=timeout)
+                        if not read.done():
+                            yield self.update(self.stage)
+                    chunk = read.result()
+                finally:
+                    if not read.done():
+                        read.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await read
+            if chunk is None:
+                return
+            yield chunk
 
 
 async def _provider_wait_updates(task: asyncio.Task, started: float, quota_retry: "_ToolQuotaRetry"):
@@ -1797,6 +1844,7 @@ async def run_stream(
     while iteration < MAX_TOOL_ITERATIONS:
         provider = None
         stream = None
+        progress_reader = None
         received_refusal = False
         hit_length_limit = False
         completed_tool_batch = False
@@ -1853,7 +1901,12 @@ async def run_stream(
                     with suppress(asyncio.CancelledError, Exception):
                         await first_output_task
 
-            async for chunk in _replay_first_model_output(initial, iterator):
+            progress = _ModelProgress(wait_started)
+            progress_reader = progress.read(_replay_first_model_output(initial, iterator))
+            async for chunk in progress_reader:
+                if isinstance(chunk, dict):
+                    yield chunk
+                    continue
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
@@ -1866,6 +1919,12 @@ async def run_stream(
                 received_refusal |= bool(getattr(delta, "refusal", None)) or (
                     finish_reason == "content_filter"
                 )
+
+                if (
+                    not visible_parts and not tool_mode and not delta.tool_calls
+                    and progress.stage != "reasoning" and _has_native_reasoning(delta)
+                ):
+                    yield progress.update("reasoning")
 
                 if delta.tool_calls:
                     if from_saved_tools:
@@ -1923,10 +1982,15 @@ async def run_stream(
                     # token, so we keep the dots visible rather than hiding entirely.
                     if prev_state == "buffering" and stripper._state == "scanning":
                         yield {"type": "thinking_done"}
+                        if not visible_parts and not forwarded:
+                            progress.update("answering")
                     if forwarded:
+                        progress.stage = None
                         visible_parts.append(forwarded)
                         yield {"type": "text_chunk", "text": forwarded}
                     elif stripper._state == "buffering":
+                        if not visible_parts and progress.stage != "reasoning":
+                            progress.update("reasoning")
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
 
             if not hit_length_limit and not received_refusal and not raw_parts and not tool_calls_slots:
@@ -2124,6 +2188,8 @@ async def run_stream(
             yield {"type": "error", "detail": str(e), "turn_messages": tm}
             return
         finally:
+            if progress_reader is not None:
+                await progress_reader.aclose()
             await _close_provider_stream(stream)
 
     await _apply_finished_summaries(pending_summaries)

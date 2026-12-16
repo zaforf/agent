@@ -164,7 +164,7 @@ In **streaming mode**, `_ThinkStripper` processes chunks in real-time:
 - Emits `thinking_done` when the `buffering → scanning` transition fires (i.e., the closing tag is received). This is necessary because the model may not emit any visible text token immediately after closing its thinking block — without `thinking_done` the counter would freeze at its last value during the generation gap. The UI reacts by clearing the count label while keeping the animated dots visible, so the indicator remains accurate until the first `text_chunk` arrives and `_hideThinking()` is called.
 - Note: `_ThinkStripper` handles `thought|think|thinking` tags only; `redacted_reasoning` and `redacted_thinking` are only handled post-stream by `_visible_after_think`. Streaming models that emit those longer forms may pass them through raw. (Known limitation.)
 
-Gemini's reasoning is exposed via the OpenAI-compat endpoint as inline `<thinking>` (or equivalent) text in the response, so the same stream stripper handles all providers uniformly.
+When a provider reports native reasoning separately from answer text, the agent surfaces a generic thinking status and keeps the reasoning hidden. After an inline thinking block closes, the UI shows that the answer is being prepared. The agent continues sending periodic progress while either phase waits for the first visible text or a tool call. These updates use the existing status interval and add no inference requests.
 
 ### 4.3 Repair call
 
@@ -476,7 +476,7 @@ Table: `messages` — one row per completed turn.
 | `PATCH` | `/memories/{id}` | Set a memory's pin with `{"pinned": true}` or `{"pinned": false}`. Returns the pin state. |
 | `DELETE` | `/memories/{id}` | Delete a memory by ID. |
 | `GET` | `/health` | Returns status plus configured provider/model metadata and whether web search has a key. It does not perform live provider calls. |
-| `GET` | `/latency` | Returns the most recent bounded stream timing samples (first event, first model-visible event, first text, memory completion, tools, provider, total). In-process only; not a metrics database. |
+| `GET` | `/latency` | Returns bounded stream timing samples for the first agent event, first observed model activity, first answer text, memory completion, tools, provider, and total time. Observed model activity can be hidden reasoning, a tool call, or text. Samples stay in process. |
 | `GET` | `/*` | Static files from `static/` (serves the web UI). |
 
 Both chat endpoints accept optional `stronger` (boolean, default `false`). The choice applies to the submitted turn.
@@ -512,9 +512,10 @@ until the response is complete.
 | `type` | Fields | Description |
 |---|---|---|
 | `text_chunk` | `text: str` | Incremental visible text from the model |
-| `status` | `stage: str`, optional `elapsed_ms: int` | `started` acknowledges the turn. `waiting` repeats while waiting for the provider to start generating. `fallback` indicates recovery after the stream closes or times out before model output. `quota_wait` means the agent is waiting for a short quota reset before reusing completed tool results. |
+| `status` | `stage: str`, optional `elapsed_ms: int` | `started` acknowledges the turn. `waiting` repeats while waiting for the provider to start generating. `reasoning` indicates hidden model work before visible output, and `answering` indicates that an inline thinking block closed and the answer is pending. `fallback` signals a provider switch after an interruption before visible text or tool fragments. `quota_wait` means the agent is waiting for a short quota reset before reusing completed tool results. |
 | `memory_prefetch_started` | *(none)* | Ambient memory retrieval has started |
 | `thinking_chars` | `count: int` | Number of thinking chars buffered so far (drives indicator) |
+| `thinking_done` | *(none)* | An inline thinking block closed |
 | `tool_call` | `name: str`, `args: dict` | A tool is about to be called |
 | `tool_result` | `name: str`, `result: str` | Tool execution completed |
 | `cancelled` | *(none)* | Stream was cancelled server-side (via `/chat/stream/cancel`) |
@@ -568,7 +569,7 @@ The composer can send the current draft and attachments with the stronger model 
 
 **Tool steps**: collapsible rows between bubbles. Collapsed: shows direction tag (`>`/`<`), tool name, and a short meta hint (first arg value or result character count). Expanded: shows full args/result (capped at 600 chars display).
 
-**Thinking indicator**: animated dots above the bottom bar while the model is generating (1 to 2 to 3 to 2 to 1 dots repeatedly). Shows "received N chars" when thinking blocks are being buffered.
+**Thinking indicator**: animated dots above the bottom bar. Displays waiting time, thinking progress, and provider switches. Shows "received N chars" while buffering an inline thinking block, then "preparing answer" until visible text or a tool call arrives.
 
 ### 9.3 Streaming rendering
 
