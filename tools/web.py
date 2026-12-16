@@ -2,8 +2,9 @@
 (Brave Search API for ranked links + snippets when the model has no URL yet).
 
 `fetch_url` passes extracted page text and a caller-supplied prompt to the
-Gemma 4 26B summarizer. Pass raw=True or a positive offset for raw text.
-Both modes use the same extracted text, including a bounded set of HTML link annotations.
+Gemma 4 26B summarizer. Set evidence=True to find verbatim passages locally.
+Pass raw=True or a positive offset for raw text. All modes use the same extracted
+text, including a bounded set of HTML link annotations.
 
 `web_search` is additive — it produces URLs + short snippets the model can
 then `fetch_url` for depth. Free tier of the Brave Search API; key optional.
@@ -12,6 +13,8 @@ import logging
 import re
 import time
 from collections import Counter
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -33,6 +36,7 @@ _SUMMARIZER_CHAR_LIMIT = 256_000   # chars fed to summarizer (well within model 
 _RAW_CHAR_LIMIT        = 8_000     # chars returned in raw/paginated mode
 _FETCH_RETRIES         = 4
 _FETCH_TIMEOUT_S       = 15
+_FETCH_BACKOFF_BUDGET_S = 20
 _EXCERPT_SCAN_LIMIT    = 512_000
 _EXCERPT_TOTAL_LIMIT   = 4_000
 _EXCERPT_MAX_COUNT     = 3
@@ -171,7 +175,7 @@ def _excerpt_span(text: str, anchor: int, match_end: int) -> tuple[int, int]:
     return start, end
 
 
-def _targeted_excerpts(text: str, prompt: str, source_url: str) -> str:
+def _targeted_excerpts(text: str, prompt: str, source_url: str, *, extraction_failed: bool = False) -> str:
     """Find a few short, non-overlapping slices of the already extracted text."""
     if len(text) <= _RAW_CHAR_LIMIT:
         return ""
@@ -206,10 +210,10 @@ def _targeted_excerpts(text: str, prompt: str, source_url: str) -> str:
         rarity = sum(1 / frequencies[word] for word in sorted(matched))
         candidates.append((len(matched), rarity, start, end))
 
+    note = "Structured page summarization was unavailable. " if extraction_failed else ""
     header = (
-        "[fetch_url note: structured page summarization was unavailable. "
-        "These verbatim excerpts may be incomplete. Use raw=true or pass an excerpt's "
-        "start as offset to inspect the source.]\n"
+        f"[fetch_url note: {note}These verbatim excerpts may be incomplete. "
+        "Use raw=true or pass an excerpt's start as offset to inspect the source.]\n"
         f"Source: {source_url}"
     )
     selected = []
@@ -226,42 +230,56 @@ def _targeted_excerpts(text: str, prompt: str, source_url: str) -> str:
     return header + "".join(excerpt for _, _, excerpt in sorted(selected)) if selected else ""
 
 
+def _fetch_retry_delay(response: httpx.Response, default: int) -> float:
+    if response.status_code not in (429, 503):
+        return default
+    value = response.headers.get("retry-after", "").strip()
+    if value.isascii() and value.isdecimal():
+        # Bound conversion even when an origin sends an oversized integer.
+        seconds = value.lstrip("0")
+        return int(seconds or "0") if len(seconds) <= 2 else _FETCH_BACKOFF_BUDGET_S + 1
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0.0, date.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return default
+
+
 def _fetch_with_retries(url: str, headers: dict) -> httpx.Response:
-    last_err = None
+    backoff_left = _FETCH_BACKOFF_BUDGET_S
     with httpx.Client(timeout=_FETCH_TIMEOUT_S, follow_redirects=True) as client:
         for attempt in range(_FETCH_RETRIES):
+            delay = 2 ** attempt
             try:
                 resp = client.get(url, headers=headers)
-                if resp.status_code == 429:
-                    retry_after = resp.headers.get("retry-after", "").strip()
-                    if retry_after.isdigit():
-                        wait_s = max(1, min(20, int(retry_after)))
-                    else:
-                        wait_s = min(20, 2 ** attempt)
-                    if attempt < _FETCH_RETRIES - 1:
-                        log.warning("fetch_url: 429 from %s, retry in %ss", url, wait_s)
-                        time.sleep(wait_s)
-                        continue
                 resp.raise_for_status()
                 return resp
-            except (httpx.TimeoutException, httpx.HTTPStatusError, httpx.RequestError) as e:
-                last_err = e
-                if attempt < _FETCH_RETRIES - 1:
-                    wait_s = min(10, 2 ** attempt)
-                    time.sleep(wait_s)
-                    continue
-                raise
-    raise RuntimeError(f"request failed: {last_err}")
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if attempt == _FETCH_RETRIES - 1 or not (status in (408, 425, 429) or 500 <= status < 600):
+                    raise
+                delay = _fetch_retry_delay(error.response, delay)
+                if delay > backoff_left:
+                    raise
+                log.info("fetch_url returned HTTP %d; retry in %.2fs", status, delay)
+            except httpx.TransportError as error:
+                if attempt == _FETCH_RETRIES - 1 or delay > backoff_left or isinstance(
+                    error, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+                ):
+                    raise
+            if delay > 0:
+                time.sleep(delay)
+                backoff_left -= delay
 
 
-def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) -> str:
+def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False, evidence: bool = False) -> str:
     """Fetch a URL and return its content.
 
-    With a prompt at offset=0 and raw=False, summarizes the extracted page text
-    according to the prompt.
-
-    With raw=True, no prompt, or a positive offset, returns up to
-    _RAW_CHAR_LIMIT chars starting from offset.
+    A positive offset or raw=True reads the page verbatim from that offset.
+    Evidence mode returns a short source or locally matched passages.
+    Otherwise a prompt requests structured extraction, and no prompt reads raw.
     """
     try:
         headers = {
@@ -286,9 +304,20 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
         if not text:
             return "(no readable content)"
 
-        # ── Summarizer mode ─────────────────────────────────────────────────
-        degraded_note = ""
-        if prompt and not raw and offset <= 0:
+        note = ""
+        if evidence and not raw and offset <= 0:
+            source_url = str(resp.url)
+            if len(text) <= _RAW_CHAR_LIMIT:
+                return f"Source: {source_url}\n\n{text}"
+            excerpts = _targeted_excerpts(text, prompt, source_url)
+            if excerpts:
+                return excerpts
+            note = (
+                "[fetch_url note: No matching evidence passage found. This is the first page of extracted text. "
+                "Continue with offset or use prompt mode for a broader extraction.]\n"
+                f"Source: {source_url}\n\n"
+            )
+        elif prompt and not raw and offset <= 0:
             try:
                 extraction = _summarize_content(text, prompt)
                 if isinstance(extraction, str) and _EXTRACTION_THOUGHT.sub("", extraction).strip():
@@ -296,10 +325,10 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
                 raise RuntimeError("summarizer: no visible extraction")
             except Exception as e:
                 log.warning("fetch_url: summarizer %s, falling back to source text", type(e).__name__)
-                excerpts = _targeted_excerpts(text, prompt, str(resp.url))
+                excerpts = _targeted_excerpts(text, prompt, str(resp.url), extraction_failed=True)
                 if excerpts:
                     return excerpts
-                degraded_note = (
+                note = (
                     "[fetch_url note: structured page summarization was unavailable; "
                     "this is raw paginated text and may not contain the requested fact yet. "
                     "Use offset pagination to inspect more of the source.]\n\n"
@@ -315,7 +344,7 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
                 chunk[:_RAW_CHAR_LIMIT]
                 + f"\n\n[… {remaining:,} more chars — call fetch_url with offset={next_offset} to continue in raw mode]"
             )
-        return degraded_note + chunk
+        return note + chunk
 
     except httpx.TimeoutException:
         return f"Error: request to {url} timed out ({_FETCH_TIMEOUT_S} s)"
@@ -413,17 +442,10 @@ SCHEMAS = [
         "function": {
             "name": "fetch_url",
             "description": (
-                "Fetch a URL and extract specific information from it. "
-                "Provide a prompt for structured extraction at offset=0. "
-                "If extraction fails, a long page may return brief verbatim excerpts with offsets. "
-                "Note: the summarizer may prioritize conciseness; use explicit constraints "
-                "(e.g. 'exhaustive', 'do not omit') when full detail is required. "
-                "HTML extraction includes HTTP(S) destinations beside their link text within a "
-                "size budget. Relative links resolve against the final page URL. "
-                "Ask for exact destination URLs to follow up. "
-                "The tool reads linked pages only when called with their URLs. "
-                "Use raw=true to inspect extracted text and links. "
-                "A positive offset continues raw pagination even with a prompt."
+                "Read one web page with its retained links. For specific facts or exact wording, "
+                "set evidence=true and name what to locate in prompt. For broad or exhaustive extraction "
+                "set prompt and leave evidence off. Use raw=true or a positive offset to read page text "
+                "in order. Call again with a link's URL to read that page."
             ),
             "parameters": {
                 "type": "object",
@@ -435,8 +457,15 @@ SCHEMAS = [
                     "prompt": {
                         "type": "string",
                         "description": (
-                            "What to extract or summarize when offset=0 and raw is false. "
-                            "E.g. 'List all albums in chronological order with type (EP/Studio/etc)'."
+                            "What to locate in evidence mode or extract in prompt mode. "
+                            "Name the entity and fact or specify the full scope to extract."
+                        ),
+                    },
+                    "evidence": {
+                        "type": "boolean",
+                        "description": (
+                            "Find verbatim passages without a summarizer. Short pages return in full. "
+                            "On longer pages, supply a specific prompt or use offset to read further."
                         ),
                     },
                     "raw": {

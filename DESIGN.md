@@ -193,11 +193,11 @@ If Qdrant is unreachable, memory tool calls fail with an exception caught by the
 
 Two tools live here: **`fetch_url`** for retrieving and reading a known URL, and **`web_search`** for discovering URLs when the model has none.
 
-#### 5.2.1 `fetch_url(url, prompt, offset, raw)`
+#### 5.2.1 `fetch_url(url, prompt, offset, raw, evidence)`
 
 Fetches a URL and returns its content. HTML extraction preserves usable HTTP(S) destinations alongside their link text. Relative links resolve against the final page URL after redirects. Extraction omits same-page fragment links, non-web links, and malformed or credential-bearing destinations. It skips destinations longer than 1,024 characters and adds at most 4,000 characters of link annotations per page. Reading a linked page requires a separate tool call.
 
-**Default (summarizer) mode** applies when `prompt` is provided at `offset=0` with `raw=False`:
+**Structured extraction** applies when `prompt` is provided at `offset=0` with `raw=False` and `evidence=False`:
 1. Fetch the URL with a browser-like User-Agent
 2. Parse HTML using `_TextExtractor`, preserving body text, block-level newlines, and link annotations while excluding `script`, `style`, `nav`, `header`, `footer`, `aside`, and `noscript` sections
 3. Truncate the extracted content to 256,000 characters if needed
@@ -206,7 +206,9 @@ Fetches a URL and returns its content. HTML extraction preserves usable HTTP(S) 
 
 The summarizer gives the model exactly what it asked for rather than a raw HTML dump. The prompt should describe what to extract (e.g., "list all albums in chronological order").
 
-**Raw/paginated mode** applies when `raw=True`, no prompt is provided, or `offset` is positive:
+**Evidence mode** applies with `evidence=True` at offset zero. Give it a focused prompt with the entity and fact to locate. It returns the complete extracted text if it fits in 8,000 characters. For longer pages it uses the same passage search described below, or returns the first raw chunk with an offset if no passage qualifies. It includes the final source URL and makes no summarizer call. Treat excerpts as partial coverage. Use raw pagination to check a qualification or structured extraction when a broad scan requires more of the page.
+
+**Raw/paginated mode** applies when `raw=True`, `offset` is positive, or neither a prompt nor evidence mode is supplied. An explicit raw request or positive offset takes precedence over evidence mode.
 - Returns up to 8,000 characters of extracted text, including any retained link annotations, starting from `offset`
 - Appends `[… N more chars — call fetch_url with offset=M to continue in raw mode]` when more text remains
 - After a raw result, including a fallback from failed extraction, pass the advertised offset to continue. The same prompt may be carried forward. Any positive offset skips Gemma extraction even when `raw=False`.
@@ -215,9 +217,9 @@ Prompt mode exposes the summarizer to up to 256,000 characters of extracted text
 
 The model can always paginate regardless of whether a pagination note is visible. The note exists only as a convenience hint; it is preserved through history summarization specifically so the model doesn't lose track of where it left off.
 
-Retry behavior: up to 4 retries on timeout or connection errors with exponential backoff; up to 3 retries on HTTP 429 (rate limit) with `Retry-After` header respect.
+Fetching allows up to four attempts for transient network errors, HTTP 408, 425, 429, and 5xx. Other HTTP errors return immediately, including access denials and missing pages. The default backoff is 1, 2, and 4 seconds. For HTTP 429 and 503, a valid `Retry-After` in seconds or HTTP-date sets the delay. Backoff has a total budget of 20 seconds per call. If another delay would exceed that budget, the tool returns the error so the agent can try another source.
 
-Interactive extraction makes one Gemma request with an 8-second network timeout. If extraction raises or yields no visible text, `fetch_url` uses the page text it already fetched. For pages longer than 8,000 extracted characters it takes up to 24 distinct terms from the first 4,000 characters of the explicit prompt, dropping short and common words and generic extraction instructions. It looks for whole terms in the first 512,000 extracted characters.
+Interactive extraction makes one Gemma request with an 8-second network timeout. If extraction raises or yields no visible text, `fetch_url` uses the page text it already fetched. For pages longer than 8,000 extracted characters, the excerpt search takes up to 24 distinct terms from the first 4,000 characters of the explicit prompt, dropping short and common words and generic extraction instructions. It looks for whole terms in the first 512,000 extracted characters.
 
 Passages with more distinct matching terms rank first, with rarer terms breaking ties. URL destinations are ignored for scoring so link paths cannot create matches. A passage with just one distinct term needs a prose-like line containing that term and at most 24 occurrences of the term in the search window. This reduces false matches from isolated menu labels and repeated page vocabulary.
 
