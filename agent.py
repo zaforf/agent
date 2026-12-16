@@ -766,6 +766,12 @@ _TELEGRAM_FORMAT_APPEND = (
 )
 
 
+# The flattened user turn can include whole uploads, followed by the actual
+# question. Keep its opening context and ending question for the memory query.
+_MEMORY_QUERY_MAX_USER_CHARS = 2_000
+_MEMORY_QUERY_HEAD_CHARS = 400
+
+
 async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
     """Query the memory store before the first LLM call and return relevant strings.
 
@@ -779,7 +785,15 @@ async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
 
     from tools.memory import recall_prefetch
 
-    query_parts = [user_text.strip()]
+    current_text = user_text.strip()
+    if len(current_text) > _MEMORY_QUERY_MAX_USER_CHARS:
+        tail_chars = _MEMORY_QUERY_MAX_USER_CHARS - _MEMORY_QUERY_HEAD_CHARS - 1
+        current_text = (
+            current_text[:_MEMORY_QUERY_HEAD_CHARS]
+            + "\n"
+            + current_text[-tail_chars:]
+        )
+    query_parts = [current_text] if current_text else []
     for msg in reversed(history):
         if msg.get("role") == "assistant":
             txt = msg.get("content") or ""
@@ -789,6 +803,8 @@ async def _prefetch_memories(user_text: str, history: list[dict]) -> list[str]:
             if snippet:
                 query_parts.append(snippet)
             break
+    if not query_parts:
+        return []
     query = "\n".join(query_parts)
 
     try:

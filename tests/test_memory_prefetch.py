@@ -72,6 +72,33 @@ def test_prefetch_skips_assistant_snippet_when_no_history(monkeypatch):
     assert captured["query"].strip() == "hello world"
 
 
+def test_prefetch_bounds_an_attachment_sized_query_and_keeps_the_question(monkeypatch):
+    captured = []
+    monkeypatch.setattr(
+        "tools.memory.recall_prefetch",
+        lambda query, **kwargs: captured.append(query) or ["A relevant fact"],
+    )
+    user_text = "[File: notes.txt]\n" + "irrelevant attachment content " * 20_000
+    user_text += "\nWhat do you remember about my preferred proof style?"
+    history = [{"role": "assistant", "content": "We were discussing induction."}]
+
+    result = asyncio.run(agent._prefetch_memories(user_text, history))
+
+    assert result == ["A relevant fact"]
+    assert len(captured[0].splitlines()[-1]) <= 200
+    assert len(captured[0]) <= 2_201
+    assert "What do you remember about my preferred proof style?" in captured[0]
+    assert "We were discussing induction." in captured[0]
+
+
+def test_prefetch_skips_an_empty_query(monkeypatch):
+    calls = []
+    monkeypatch.setattr("tools.memory.recall_prefetch", lambda *args, **kwargs: calls.append(args) or [])
+
+    assert asyncio.run(agent._prefetch_memories("  \n", [])) == []
+    assert calls == []
+
+
 def test_prefetch_silent_on_exception(monkeypatch):
     """A failing memory store must not raise — returns empty list."""
     def boom(query, *, top_k, threshold):
