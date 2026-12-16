@@ -930,6 +930,15 @@ def _retry_after_seconds(error: RateLimitError) -> float | None:
     return delay if math.isfinite(delay) and delay >= 0 else None
 
 
+def _groq_request_exceeds_remaining_tokens(error: RateLimitError) -> bool:
+    remaining = error.response.headers.get("x-ratelimit-remaining-tokens", "").strip()
+    message = error.body.get("message") if isinstance(error.body, dict) else None
+    if not re.fullmatch(r"[0-9]{1,12}", remaining) or not isinstance(message, str):
+        return False
+    requested = re.search(r"\brequested\s+([0-9]{1,12})(?=[.,](?:\s|$)|\s|$)", message, re.IGNORECASE)
+    return requested is not None and int(requested[1]) > int(remaining)
+
+
 def _google_thought_signature(tool_call) -> str | None:
     extra = getattr(tool_call, "extra_content", None)
     google = extra.get("google") if isinstance(extra, dict) else None
@@ -1235,7 +1244,7 @@ class _ToolQuotaRetry:
         self.waiting = False
         self.synthesizing = False
         self.candidates: dict[str, tuple[float, float | None, dict, dict, bool]] = {}
-        self.synthesis: tuple[float | None, dict, dict] | None = None
+        self.synthesis: tuple[float | None, dict, dict, bool] | None = None
         self.responses_replay: dict[int, list[dict]] = {}
         self.openrouter_reasoning: dict[int, dict] = {}
 
@@ -1260,22 +1269,27 @@ class _ToolQuotaRetry:
         _extend_provider_cooldown(name, reset_at, now, "rate_limit")
         cooldown = _provider_cooldowns.get(name)
         messages = kwargs["messages"]
-        after_tools = bool(messages and messages[-1]["role"] == "tool")
-        if self.used or delay is None or not math.isfinite(limit) or not 0 < limit or delay > limit or not after_tools:
-            # A fresh smaller request may fit the remaining token allowance.
+        if self.used or not messages or messages[-1]["role"] != "tool":
+            return
+
+        can_wait = delay is not None and math.isfinite(limit) and 0 < limit and delay <= limit
+        if (
+            kwargs.get("tools") and name in _GROQ_PROVIDERS and previous_cooldown <= now
+            and reason == "quota" and error.code not in ("insufficient_quota", "billing_hard_limit_reached")
+        ):
             detail = str(error).lower()
-            if (
-                not self.used and after_tools and kwargs.get("tools") and name in _GROQ_PROVIDERS
-                and previous_cooldown <= now
-                and reason == "quota" and error.code not in ("insufficient_quota", "billing_hard_limit_reached")
-                and ("tokens per minute" in detail or "(tpm)" in detail)
-            ):
-                synthesis = _synthesis_messages(messages)
-                if synthesis:
-                    request = {"model": kwargs["model"], "messages": synthesis, "max_tokens": kwargs["max_tokens"]}
-                    if kwargs.get("stream"):
-                        request["stream"] = True
-                    self.synthesis = (cooldown, entry, request)
+            if "tokens per minute" in detail or "(tpm)" in detail:
+                shortfall = _groq_request_exceeds_remaining_tokens(error)
+                if (not can_wait or shortfall) and (shortfall or self.synthesis is None or not self.synthesis[3]):
+                    synthesis = _synthesis_messages(messages)
+                    if synthesis:
+                        request = {"model": kwargs["model"], "messages": synthesis, "max_tokens": kwargs["max_tokens"]}
+                        if kwargs.get("stream"):
+                            request["stream"] = True
+                        self.synthesis = (cooldown, entry, request, shortfall)
+                        return
+
+        if not can_wait:
             return
 
         # The cooldown may already have been extended by an overlapping turn.
@@ -1291,14 +1305,20 @@ class _ToolQuotaRetry:
         candidates = [
             candidate for name, candidate in self.candidates.items() if self._eligible(name, candidate[1])
         ]
-        if candidates:
-            ready_at, cooldown, entry, kwargs, compacted = min(candidates, key=lambda candidate: candidate[0])
-            delay = max(0.0, ready_at - time.monotonic())
-        elif self.synthesis and self._eligible(self.synthesis[1]["name"], self.synthesis[0]):
-            cooldown, entry, kwargs = self.synthesis
+        full_retry = min(candidates, key=lambda candidate: candidate[0], default=None)
+        synthesis = self.synthesis
+        now = time.monotonic()
+        if (
+            synthesis and (full_retry is None or (synthesis[3] and full_retry[0] > now))
+            and self._eligible(synthesis[1]["name"], synthesis[0])
+        ):
+            cooldown, entry, kwargs, _ = synthesis
             self.synthesizing = True
             delay = 0
             compacted = False
+        elif full_retry:
+            ready_at, cooldown, entry, kwargs, compacted = full_retry
+            delay = max(0.0, ready_at - now)
         else:
             raise ProviderExhausted(outcomes)
         self.used = True

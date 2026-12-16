@@ -866,8 +866,10 @@ def _tool_call_response(
     })
 
 
-def _quota_error(retry_after, message="quota", **error_fields):
+def _quota_error(retry_after, message="quota", *, remaining_tokens=None, **error_fields):
     headers = {} if retry_after is None else {"Retry-After": retry_after}
+    if remaining_tokens is not None:
+        headers["x-ratelimit-remaining-tokens"] = remaining_tokens
     return httpx.Response(429, headers=headers, json={"error": {"message": message, **error_fields}})
 
 
@@ -1068,6 +1070,7 @@ def _assert_compact_retry_keeps_tools(rejected, retry):
 
 
 _GROQ_TPM = "Rate limit reached for model on tokens per minute (TPM): Limit 8000, Used 4383, Requested 5114"
+_GROQ_SHORT_TPM = "Rate limit reached on tokens per minute (TPM): Limit 8000, Used 5255, Requested 3130."
 
 
 def _assert_answer(client, stream, session_id, provider, *, answer="Fallback answer.", **turn):
@@ -2696,9 +2699,20 @@ def test_short_quota_retries_only_once_per_turn(provider_client, quota_timeline,
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
-@pytest.mark.parametrize("synthesis_response", ["answer", "tool-call", "another-429"])
+@pytest.mark.parametrize(
+    "synthesis_response, retry_after, max_wait",
+    [
+        ("answer", "12", 10),
+        ("tool-call", "12", 10),
+        ("another-429", "12", 10),
+        pytest.param("answer", "3", 10, id="short-tpm-answer"),
+        pytest.param("another-429", "3", 10, id="short-tpm-another-429"),
+        pytest.param("answer", "3", 0, id="wait-disabled"),
+    ],
+)
 def test_groq_tpm_synthesizes_with_completed_tool_evidence(
-    provider_client, quota_timeline, monkeypatch, stream, synthesis_response
+    provider_client, load_configured_providers, quota_timeline, monkeypatch,
+    stream, synthesis_response, retry_after, max_wait,
 ):
     client, install = provider_client
     timeline, _ = quota_timeline
@@ -2716,31 +2730,41 @@ def test_groq_tpm_synthesizes_with_completed_tool_evidence(
         {"type": "text", "text": question},
     ]}
     memory = "Prefers the accessible entrance."
-    raw_results = {
-        "Austin": '  Réception: "South entrance"\nRoute: A\\B\n',
-        "South entrance": "The ramp stays open until 8 p.m.\n",
-    }
+    source = "https://campus.test/entrances?access=step-free#south"
+    search_result = f'  Réception: "South entrance"\n{source}\n'
+    fetch_result = "  The ramp stays open until 8 p.m.\nRoute: A\\B\n"
+    raw_results = [search_result, fetch_result]
 
     async def prefetch(_, __):
         return [memory]
 
     def search(query):
         timeline.append(("tool", query))
-        return raw_results[query]
+        return search_result
+
+    def fetch(url):
+        timeline.append(("fetch", url))
+        return fetch_result
 
     def handler(request):
-        host = request.url.host
-        timeline.append(("request", host))
         body = json.loads(request.content)
+        model = body["model"]
+        timeline.append(("request", model))
         request_bodies.append(body)
         if len(request_bodies) == 1:
             return _lookup(stream)
         if len(request_bodies) == 2:
-            return _lookup(stream, "South entrance")
-        if host == "primary.test":
+            return _tool_call_response(
+                stream, call_id="fetch-entrance", name="fetch_url", arguments={"url": source},
+            )
+        if model == _GROQ_PRIMARY_MODEL:
+            if retry_after == "3":
+                return _quota_error("5")
             return httpx.Response(403, json={"error": {"message": "denied"}})
         if len(request_bodies) == 4:
-            return _quota_error("12", _GROQ_TPM)
+            if retry_after == "3":
+                return _quota_error(retry_after, _GROQ_SHORT_TPM, remaining_tokens="2745")
+            return _quota_error(retry_after, _GROQ_TPM)
         if synthesis_response == "tool-call":
             return _lookup(body.get("stream", False), "Must not dispatch")
         if synthesis_response == "another-429":
@@ -2749,8 +2773,13 @@ def test_groq_tpm_synthesizes_with_completed_tool_evidence(
 
     monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
     monkeypatch.setattr(agent.config, "AGENT_PARALLEL_TOOL_CALLS", True)
+    monkeypatch.setattr(agent.config, "PROVIDER_TOOL_RETRY_MAX_WAIT_S", max_wait)
     monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
-    install(handler)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "fetch_url", fetch)
+    install(handler, providers=load_configured_providers(
+        GEMINI_API_KEY=None, CEREBRAS_API_KEY=None,
+        GROQ_MODEL=_GROQ_PRIMARY_MODEL, GROQ_FALLBACK_MODEL=_GROQ_FALLBACK_MODEL,
+    ))
     if stream:
         events = _stream_turn(client, session_id, message=question, attachments=[attachment])
     else:
@@ -2759,9 +2788,10 @@ def test_groq_tpm_synthesizes_with_completed_tool_evidence(
         })
 
     assert timeline == [
-        ("request", "primary.test"), ("tool", "Austin"),
-        ("request", "primary.test"), ("tool", "South entrance"),
-        ("request", "primary.test"), ("request", "fallback.test"), ("request", "fallback.test"),
+        ("request", _GROQ_PRIMARY_MODEL), ("tool", "Austin"),
+        ("request", _GROQ_PRIMARY_MODEL), ("fetch", source),
+        ("request", _GROQ_PRIMARY_MODEL), ("request", _GROQ_FALLBACK_MODEL),
+        ("request", _GROQ_FALLBACK_MODEL),
     ]
     throttled, synthesis = request_bodies[-2:]
     normal_messages = throttled["messages"]
@@ -2775,32 +2805,33 @@ def test_groq_tpm_synthesizes_with_completed_tool_evidence(
     calls = [message["tool_calls"][0] for message in native_trace[::2]]
     results = native_trace[1::2]
     assert [call["id"] for call in calls] == [result["tool_call_id"] for result in results]
-    assert [result["content"] for result in results] == list(raw_results.values())
+    assert [result["content"] for result in results] == raw_results
 
     assert synthesis["model"] == throttled["model"]
     assert synthesis["max_tokens"] == throttled["max_tokens"] == 8192
     assert {"tools", "tool_choice", "parallel_tool_calls"}.isdisjoint(synthesis)
+    assert len(json.dumps(synthesis)) < len(json.dumps(throttled))
     messages = synthesis["messages"]
     assert messages[0]["role"] == "system"
     assert len(messages[0]["content"]) < len(normal_messages[0]["content"])
-    assert messages[1:-3] in ([], prior_history)
+    assert messages[1:-3] == []
     assert messages[-3:-1] == [memory_message, user_message]
     evidence = messages[-1]
     assert evidence["role"] == "user"
     header = "Completed tool evidence:\n"
     assert evidence["content"].startswith(header)
     assert json.loads(evidence["content"][len(header):]) == [
-        {"name": "web_search", "arguments": call["function"]["arguments"], "output": raw_result}
-        for call, raw_result in zip(calls, raw_results.values())
+        {"name": "web_search", "arguments": json.dumps({"query": "Austin"}), "output": search_result},
+        {"name": "fetch_url", "arguments": json.dumps({"url": source}), "output": fetch_result},
     ]
 
     if synthesis_response == "answer":
         if stream:
-            assert events[-1]["type"] == "done" and events[-1]["provider"] == "groq"
+            assert events[-1]["type"] == "done" and events[-1]["provider"] == "groq-fallback"
             assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
         else:
             assert response.status_code == 200, response.text
-            assert response.json()["provider"] == "groq"
+            assert response.json()["provider"] == "groq-fallback"
             assert response.json()["response"] == "Fallback answer."
     else:
         if stream:
@@ -2818,7 +2849,7 @@ def test_groq_tpm_synthesizes_with_completed_tool_evidence(
         assert [message["role"] for message in stored_trace] == ["assistant", "tool"] * 2
         assert [message["tool_calls"] for message in stored_trace[::2]] == [[call] for call in calls]
         assert [message["tool_call_id"] for message in stored_trace[1::2]] == [call["id"] for call in calls]
-        assert [message["content"] for message in stored_trace[1::2]] == list(raw_results.values())
+        assert [message["content"] for message in stored_trace[1::2]] == raw_results
         assert history[-1]["role"] == "assistant"
         assert "tool_calls" not in history[-1]
         if stream and events[-1]["type"] == "error":
@@ -2840,7 +2871,7 @@ def test_groq_tpm_prefers_normal_provider_fallback(provider_client, quota_timeli
         if host == "primary.test":
             return httpx.Response(403, json={"error": {"message": "denied"}})
         if host == "fallback.test":
-            return _quota_error("12", _GROQ_TPM)
+            return _quota_error("3", _GROQ_SHORT_TPM, remaining_tokens="2745")
         return _answer(stream)
 
     install(handler, include_cerebras=True)
@@ -2857,7 +2888,25 @@ def test_groq_tpm_prefers_normal_provider_fallback(provider_client, quota_timeli
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
-def test_groq_tpm_short_quota_retry_uses_shared_budget(provider_client, quota_timeline, stream):
+@pytest.mark.parametrize(
+    "message, remaining_tokens",
+    [
+        pytest.param(_GROQ_TPM, None, id="no-token-header"),
+        pytest.param(_GROQ_SHORT_TPM, "3130", id="sufficient-tokens"),
+        pytest.param(_GROQ_SHORT_TPM, "unavailable", id="invalid-token-header"),
+        pytest.param(
+            "Rate limit reached on tokens per minute (TPM): Requested unavailable.",
+            "2745", id="invalid-reported-cost",
+        ),
+        pytest.param(
+            "Rate limit reached on requests per minute (RPM): Requested 3130.",
+            "2745", id="requests-per-minute",
+        ),
+    ],
+)
+def test_groq_tpm_short_quota_retry_uses_shared_budget(
+    provider_client, quota_timeline, stream, message, remaining_tokens,
+):
     client, install = provider_client
     timeline, advance = quota_timeline
     request_bodies = []
@@ -2868,7 +2917,7 @@ def test_groq_tpm_short_quota_retry_uses_shared_budget(provider_client, quota_ti
         if len(request_bodies) == 1:
             return _lookup(stream)
         if len(request_bodies) == 2:
-            return _quota_error("2", _GROQ_TPM)
+            return _quota_error("2", message, remaining_tokens=remaining_tokens)
         if len(request_bodies) == 3:
             advance(61)
             return _lookup(stream, "Dallas")
@@ -2892,7 +2941,7 @@ def test_groq_tpm_short_quota_retry_uses_shared_budget(provider_client, quota_ti
         ("Rate limit reached for model on requests per minute (RPM)", "rate_limit_exceeded", True),
         (_GROQ_TPM, "insufficient_quota", True),
         (_GROQ_TPM, "context_length_exceeded", True),
-        (_GROQ_TPM, "rate_limit_exceeded", False),
+        (_GROQ_SHORT_TPM, "rate_limit_exceeded", False),
     ],
     ids=["ordinary-429", "permanent-quota", "context-error", "before-tool-batch"],
 )
@@ -2908,6 +2957,8 @@ def test_groq_tpm_synthesis_skips_ineligible_failures(
         if current_tool and len(timeline) == 1:
             return _lookup(stream)
         rejected_requests.append(json.loads(request.content))
+        if not current_tool:
+            return _quota_error("3", message, remaining_tokens="2745", code=code)
         return _quota_error("12", message, code=code)
 
     install(handler)
