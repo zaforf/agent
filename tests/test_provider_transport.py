@@ -508,7 +508,11 @@ def test_provider_exhaustion_reports_each_cause(provider_client, monkeypatch, ca
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},
-                content=_sse_chunk(tool_calls=tool_calls) + b"data: [DONE]\n\n",
+                content=(
+                    _sse_chunk(tool_calls=tool_calls)
+                    + _sse_chunk(finish_reason="tool_calls")
+                    + b"data: [DONE]\n\n"
+                ),
             )
         status, diagnostic = diagnostics[request.url.host]
         return httpx.Response(status, json={"error": {"message": diagnostic}})
@@ -755,7 +759,7 @@ def _lookup(stream, query="Austin"):
 
 
 def _tool_call_response(
-    stream, *, call_id, name, arguments, stream_finish_reason=None, extra_content=None, reasoning=None,
+    stream, *, call_id, name, arguments, stream_finish_reason="tool_calls", extra_content=None, reasoning=None,
 ):
     call = {
         "id": call_id, "type": "function",
@@ -790,6 +794,97 @@ def _tool_call_response(
 def _quota_error(retry_after, message="quota", **error_fields):
     headers = {} if retry_after is None else {"Retry-After": retry_after}
     return httpx.Response(429, headers=headers, json={"error": {"message": message, **error_fields}})
+
+
+@pytest.mark.parametrize(
+    "finish_reason, arguments, read_error",
+    [
+        pytest.param(None, '{"path":"second.txt"}', False, id="missing-finish"),
+        pytest.param("unknown", '{"path":"second.txt"}', False, id="unknown-finish"),
+        pytest.param("tool_calls", '{"path":', False, id="malformed-json"),
+        pytest.param("tool_calls", "[]", False, id="non-object-json"),
+        pytest.param(None, '{"path":', True, id="mid-batch-read-error"),
+    ],
+)
+def test_hosted_stream_discards_unusable_tool_batch_and_replays_completed_batch(
+    provider_client, monkeypatch, finish_reason, arguments, read_error,
+):
+    client, install = provider_client
+    requests = []
+    executed = []
+    result = "Synthetic memory list."
+
+    def list_memories():
+        executed.append("list_memories")
+        return result
+
+    def read(**kwargs):
+        executed.append(kwargs)
+        return "Synthetic file contents."
+
+    def handler(request):
+        host = request.url.host
+        requests.append((host, json.loads(request.content)["messages"]))
+        if host == "cerebras.test":
+            return _answer(stream_finish_reason="stop")
+        if len(requests) == 1:
+            calls = [{
+                "index": 0, "id": "completed", "type": "function",
+                "function": {"name": "list_memories", "arguments": ""},
+            }]
+            terminal = "stop"
+        elif len(requests) == 2:
+            calls = [
+                {"index": i, "id": f"discard-{i}", "type": "function",
+                 "function": {"name": "workspace_read", "arguments": raw}}
+                for i, raw in enumerate(('{"path":"first.txt"}', arguments))
+            ]
+            terminal = finish_reason
+        else:
+            return _quota_error(None)
+        output = _sse_chunk(tool_calls=calls)
+        if len(requests) == 2 and read_error:
+            class InterruptedStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield output
+                    raise httpx.ReadError("Connection reset during tool batch", request=request)
+
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=InterruptedStream(),
+            )
+        if terminal is not None:
+            output += _sse_chunk(finish_reason=terminal)
+        return httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, content=output + b"data: [DONE]\n\n",
+        )
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "list_memories", list_memories)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "workspace_read", read)
+    install(handler, include_cerebras=True)
+    agent._provider_cooldowns["gemini-gemma4-26b"] = agent.time.monotonic() + 60
+    session_id = "hosted-unusable-tool-batch"
+
+    events = _stream_turn(client, session_id)
+
+    assert executed == ["list_memories"]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "cerebras"
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    assert [event for event in events if event["type"] in {"tool_call", "tool_result"}] == [
+        {"type": "tool_call", "name": "list_memories", "args": {}},
+        {"type": "tool_result", "name": "list_memories", "result": result},
+    ]
+    assert [host for host, _ in requests] == ["fallback.test", "fallback.test", "cerebras.test"]
+    completed_messages = requests[0][1] + [
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "completed", "type": "function", "function": {"name": "list_memories", "arguments": "{}"},
+        }]},
+        {"role": "tool", "name": "list_memories", "tool_call_id": "completed", "content": result},
+    ]
+    assert requests[1][1] == requests[2][1] == completed_messages
+    assert db.get_history(session_id) == [
+        *completed_messages[1:], {"role": "assistant", "content": "Fallback answer."},
+    ]
 
 
 def _assert_compact_retry_keeps_tools(rejected, retry):
@@ -1092,9 +1187,13 @@ def test_stronger_send_keeps_evidence_through_fallback_and_only_affects_one_turn
     assert db.get_history(session_id)[0] == {"role": "user", "content": "Find campus hours."}
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    "stream, stream_finish_reason",
+    [(False, None), (True, "tool_calls"), (True, "stop")],
+    ids=["chat", "stream", "stream-stop"],
+)
 def test_gemini_stronger_uses_separate_auth_and_replays_its_signature(
-    provider_client, load_provider_config, monkeypatch, stream,
+    provider_client, load_provider_config, monkeypatch, stream, stream_finish_reason,
 ):
     client, install = provider_client
     settings = load_provider_config(GEMINI_STRONGER_MODEL=_GEMINI_STRONGER_MODEL, GEMINI_STRONGER_API_KEY="test-dedicated")
@@ -1111,9 +1210,10 @@ def test_gemini_stronger_uses_separate_auth_and_replays_its_signature(
         requests.append((request.headers["Authorization"], body))
         if body["model"] == _GEMINI_STRONGER_MODEL:
             if body["messages"][-1]["role"] == "user":
+                # Gemini's OpenAI-compatible stream can explicitly finish a valid tool batch with stop.
                 return _tool_call_response(
                     stream, call_id="signed-lookup", name="web_search", arguments={"query": "library hours"},
-                    stream_finish_reason="tool_calls", extra_content=signature,
+                    stream_finish_reason=stream_finish_reason, extra_content=signature,
                 )
             return _quota_error(None)
         return _answer(stream)
@@ -1922,8 +2022,9 @@ def test_configured_kilo_free_continues_tool_turn_anonymously(
     assert stronger_order[0]["name"] == "kilo-free"
 
 
-def test_local_tool_call_without_finish_reason_is_not_dispatched_at_eof(
-    provider_client, load_configured_providers, quota_timeline
+@pytest.mark.parametrize("finish_reason", [None, "stop"], ids=["eof", "stop"])
+def test_local_stream_requires_tool_calls_finish_before_dispatch(
+    provider_client, load_configured_providers, quota_timeline, finish_reason,
 ):
     client, install = provider_client
     timeline, _ = quota_timeline
@@ -1936,9 +2037,12 @@ def test_local_tool_call_without_finish_reason_is_not_dispatched_at_eof(
     def handler(request):
         requests.append(json.loads(request.content)["model"])
         if len(requests) == 1:
+            output = _sse_chunk(model=_LOCAL_MODEL, tool_calls=[tool_call])
+            if finish_reason is not None:
+                output += _sse_chunk(model=_LOCAL_MODEL, finish_reason=finish_reason) + b"data: [DONE]\n\n"
             return httpx.Response(
                 200, headers={"Content-Type": "text/event-stream"},
-                content=_sse_chunk(model=_LOCAL_MODEL, tool_calls=[tool_call]),
+                content=output,
             )
         return _answer(model=_LOCAL_MODEL, stream_finish_reason="stop")
 
@@ -2998,6 +3102,7 @@ def test_first_output_deadline_stops_at_meaningful_delta(provider_client, monkey
             await asyncio.sleep(0.09)
             if calls_tool:
                 yield _sse_chunk(tool_calls=[{"index": 0, "function": {"arguments": '"Austin"}'}}])
+                yield _sse_chunk(finish_reason="tool_calls")
             else:
                 yield _sse_chunk(content="answer." if "content" in first_delta else "Primary answer.")
             yield b"data: [DONE]\n\n"

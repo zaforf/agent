@@ -205,7 +205,7 @@ def test_turn_suite_blocks_unlisted_tools_and_reports_safe_failure(
             [_call("shell_exec", command="echo from the model")],
             [_call("workspace_search_replace", path="handler.py", old_string="a", new_string="b")],
             [_call("fetch_url", url="https://outside-fixtures.example", prompt="Read it.")],
-            [tool_chunk(0, "call_malformed", "fetch_url", "{")],
+            [tool_chunk(0, "call_missing_url", "fetch_url", '{"prompt":"Read it."}')],
             failure("private-provider-error-body"),
         ],
         [],
@@ -220,6 +220,7 @@ def test_turn_suite_blocks_unlisted_tools_and_reports_safe_failure(
     assert 0 <= failed["first_tool_ms"] <= failed["total_ms"]
     assert failed["first_text_ms"] is None
     assert [call["allowed"] for call in failed["tool_calls"]] == [False, False, True, True]
+    assert failed["tool_calls"][-1]["args"] == {"prompt": "Read it."}
     assert executed == []
     tool_results = [call["messages"][-1]["content"] for call in selected.calls[1:]]
     assert tool_results[:3] == [

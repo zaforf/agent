@@ -21,7 +21,7 @@ from contextlib import suppress
 import pytest
 
 import agent
-from tests.conftest import make_response, text_chunk, tool_chunk
+from tests.conftest import finish_chunk, make_response, text_chunk, tool_chunk
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -94,7 +94,8 @@ def test_gemini_replays_its_thought_signature_only_to_its_own_endpoint(
     if streaming:
         tool_reply = [ChatCompletionChunk.model_validate({
             "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "fixture",
-            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, **tool_call}]}}],
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "delta": {"tool_calls": [{"index": 0, **tool_call}]}}],
         })]
         final = [text_chunk("answer")]
     else:
@@ -646,6 +647,7 @@ def test_stream_without_answer_resumes_tool_results(monkeypatch, tmp_system_prom
         if kwargs["messages"][-1]["role"] != "tool":
             async def tool_stream():
                 yield tool_chunk(0, "lookup-1", "web_search", '{"query":"source"}')
+                yield finish_chunk()
             return tool_stream()
 
         async def interrupted_stream():

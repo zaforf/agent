@@ -69,6 +69,7 @@ _PROVIDER_OUTCOMES = {
     "cooldown": ("was skipped during cooldown", _RETRY_LATER),
     "timeout": ("timed out", _RETRY_LATER),
     "connection": ("lost its connection", _RETRY_LATER),
+    "tool_batch": ("returned an incomplete or invalid tool request", _RETRY_LATER),
     "failed": ("could not respond", _RETRY_LATER),
 }
 
@@ -349,6 +350,10 @@ _REPAIR_USER = (
 )
 REPLY_LENGTH_ERROR = "The model reached its output limit before completing the reply."
 _LOCAL_TOOL_BATCH_ERROR = "The local model ended before completing its tool calls."
+
+
+class _ToolBatchError(httpx.RemoteProtocolError):
+    """The stream ended without a usable batch of function calls."""
 
 
 def _turn_messages_for_stream_error(
@@ -829,6 +834,8 @@ def _provider_error_reason(error: APIError | httpx.TransportError | TimeoutError
     status = getattr(error, "status_code", None)
     if isinstance(error, (APITimeoutError, httpx.TimeoutException, TimeoutError)) or status in (408, 504):
         return "timeout"
+    if isinstance(error, _ToolBatchError):
+        return "tool_batch"
     if isinstance(error, (APIConnectionError, httpx.TransportError)):
         return "connection"
     if _is_input_too_large(error):
@@ -1955,7 +1962,7 @@ async def run_stream(
         progress_reader = None
         received_refusal = False
         hit_length_limit = False
-        completed_tool_batch = False
+        finish_reason = None
         try:
             raw_parts: list[str] = []
             visible_parts: list[str] = []
@@ -2020,11 +2027,12 @@ async def run_stream(
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
-                finish_reason = getattr(choice, "finish_reason", None)
-                hit_length_limit |= finish_reason == "length"
-                completed_tool_batch |= finish_reason == "tool_calls"
+                chunk_finish = getattr(choice, "finish_reason", None)
+                if chunk_finish is not None:
+                    finish_reason = chunk_finish
+                hit_length_limit |= chunk_finish == "length"
                 delta = choice.delta
-                if provider == openai_responses.PROVIDER and finish_reason == "tool_calls":
+                if provider == openai_responses.PROVIDER and chunk_finish == "tool_calls":
                     responses_output = getattr(delta, "responses_output", None)
                 if provider == "openrouter-stronger":
                     if details := getattr(delta, "reasoning_details", None):
@@ -2032,7 +2040,7 @@ async def run_stream(
                     if reasoning := getattr(delta, "reasoning", None):
                         openrouter_reasoning_text.append(reasoning)
                 received_refusal |= bool(getattr(delta, "refusal", None)) or (
-                    finish_reason == "content_filter"
+                    chunk_finish == "content_filter"
                 )
 
                 if (
@@ -2108,7 +2116,25 @@ async def run_stream(
                             progress.update("reasoning")
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
 
-            if not hit_length_limit and not received_refusal and not raw_parts and not tool_calls_slots:
+            specs: list[tuple[str, str, dict]] = []
+            if not hit_length_limit and (tool_mode or finish_reason == "tool_calls"):
+                if received_refusal:
+                    raise RuntimeError("The model declined the tool request.")
+                # Some hosted OpenAI-compatible endpoints end tool batches with
+                # stop. EOF or the SDK's [DONE] marker alone confirms neither.
+                finished_tools = finish_reason == "tool_calls" or (finish_reason == "stop" and provider != "local")
+                if not finished_tools or not tool_calls_slots:
+                    raise _ToolBatchError("The stream ended without a completed tool batch.")
+                for i, slot in enumerate(tool_calls_slots):
+                    try:
+                        args = json.loads(slot["arguments"] or "{}")
+                    except json.JSONDecodeError as exc:
+                        raise _ToolBatchError("Tool arguments are not valid JSON.") from exc
+                    if not slot["name"] or not isinstance(args, dict):
+                        raise _ToolBatchError("A tool call needs a name and a JSON object.")
+                    specs.append((slot["id"] or f"tc_{i}", slot["name"], args))
+
+            if not hit_length_limit and not received_refusal and not raw_parts and not specs:
                 raise httpx.RemoteProtocolError("The stream ended before an answer or tool call.")
 
             requests = None
@@ -2126,25 +2152,16 @@ async def run_stream(
             if hit_length_limit:
                 raise RuntimeError(REPLY_LENGTH_ERROR)
 
-            if tool_calls_slots:
-                if provider == "local" and not completed_tool_batch:
-                    raise RuntimeError(_LOCAL_TOOL_BATCH_ERROR)
+            if specs:
                 native_tc_list = []
-                for i, tc in enumerate(tool_calls_slots):
-                    tc_id = tc["id"] or f"tc_{i}"
-                    # Streamed argument chunks can be malformed/incomplete JSON.
-                    # Normalize once here so history replay stays provider-safe.
-                    try:
-                        args_obj = json.loads(tc["arguments"] or "{}")
-                    except json.JSONDecodeError:
-                        args_obj = {}
+                for (tc_id, name, args), slot in zip(specs, tool_calls_slots):
                     call = {
                         "id":   tc_id,
                         "type": "function",
-                        "function": {"name": tc["name"], "arguments": json.dumps(args_obj)},
+                        "function": {"name": name, "arguments": json.dumps(args)},
                     }
                     native_tc_list.append(call)
-                    if signature := tc.get("thought_signature"):
+                    if signature := slot.get("thought_signature"):
                         signatures[id(call)] = (provider, signature)
 
                 assistant_entry = {
@@ -2161,14 +2178,6 @@ async def run_stream(
                     quota_retry.openrouter_reasoning[id(assistant_entry)] = {
                         "reasoning": "".join(openrouter_reasoning_text),
                     }
-
-                specs: list[tuple[str, str, dict]] = []
-                for ntc in native_tc_list:
-                    try:
-                        args_obj = json.loads(ntc["function"]["arguments"] or "{}")
-                    except json.JSONDecodeError:
-                        args_obj = {}
-                    specs.append((ntc["id"], ntc["function"]["name"], args_obj))
 
                 for tc_id, name, args in specs:
                     log.info("tool-call  %s  %s", name, str(args)[:120])
@@ -2276,14 +2285,13 @@ async def run_stream(
             explanation, hint = _PROVIDER_OUTCOMES[reason]
             label = _PROVIDER_LABELS.get(provider, "The chat provider")
             detail = f"{label} {explanation}. {hint}"
-            # Reasoning counts toward startup, but a stream with only hidden
-            # reasoning can still move to another provider after interruption.
+            # An interruption before visible text or dispatch can use the same
+            # step's fallback with the original inputs and earlier tool results.
             if (
                 provider
                 and requests is not None
                 and not received_refusal
                 and not hit_length_limit
-                and not tool_calls_slots
                 and not any(part.strip() for part in visible_parts)
                 and not quota_retry.synthesizing
             ):
