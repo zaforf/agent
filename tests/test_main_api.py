@@ -12,9 +12,11 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from openai import BadRequestError
 
 import main
 import db
@@ -270,6 +272,130 @@ def blocked_stream(tmp_db, monkeypatch):
 
     monkeypatch.setattr(agent, "run_stream", fake_stream)
     return finish, calls
+
+
+def test_recover_saved_tool_work_without_executing_tools(client, monkeypatch, providers):
+    from tests.conftest import text_chunk, tool_chunk
+
+    queries = []
+    evidence = "Canvas support: https://support.example.edu/"
+
+    def search(query):
+        queries.append(query)
+        return evidence
+
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    recovered = text_chunk(f"Use {evidence.split()[-1]}")
+    too_large = BadRequestError(
+        "context length exceeded",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://provider.example/")),
+        body={},
+    )
+    provider = providers([[
+        [tool_chunk(0, "search-1", "web_search", '{"query":"Canvas"}')],
+        RuntimeError("quota interrupted the answer"),
+        too_large,
+        [recovered],
+    ]])
+    session_id = "recover-tools"
+    previous_turn = [
+        {"role": "user", "content": "An earlier request"},
+        {"role": "assistant", "content": "An earlier answer"},
+    ]
+    db.append_turn(session_id, "An earlier request", previous_turn)
+    history_path = f"/sessions/{session_id}/history"
+    user_message = "Find my Canvas support options"
+    failed = client.post("/chat/stream", json={
+        "session_id": session_id,
+        "message": user_message,
+        "attachments": [{"type": "text", "filename": "course.txt", "content": "Example University"}],
+    })
+    assert '"type": "error"' in failed.text
+    saved = client.get(history_path).json()
+    failed_id = saved["recoverable_turn_id"]
+    assert isinstance(failed_id, int)
+    assert saved["messages"][-1]["steps"][-1]["result"] == evidence
+
+    req = {"session_id": session_id, "failed_turn_id": failed_id}
+    response = client.post("/chat/stream/recover", json=req)
+    assert response.status_code == 200
+    assert '"type": "done"' in response.text
+    assert client.post("/chat/stream/recover", json=req).status_code == 409
+    assert queries == ["Canvas"]
+    assert len(provider.calls) == 4
+    assert any(m.get("content") == "An earlier request" for m in provider.calls[-2]["messages"])
+    completion = provider.calls[-1]
+    assert completion["tools"] is None and "parallel_tool_calls" not in completion
+    assert any(m.get("content") == [
+        {"type": "text", "text": "[File: course.txt]\nExample University"},
+        {"type": "text", "text": user_message},
+    ] for m in completion["messages"])
+    assert any(m.get("role") == "tool" and m["content"] == evidence for m in completion["messages"])
+    assert all(m.get("content") != "An earlier request" for m in completion["messages"])
+    assert "Finish the previous user request" in completion["messages"][0]["content"]
+    assert all("quota interrupted the answer" not in str(m.get("content")) for m in completion["messages"])
+    updated = client.get(history_path).json()
+    assert "recoverable_turn_id" not in updated
+    assert updated["messages"][:-2] == saved["messages"]
+    assert updated["messages"][-1]["content"] == f"Use {evidence.split()[-1]}"
+
+
+def test_unsuccessful_recovery_keeps_original_evidence_recoverable(client, monkeypatch, providers):
+    from tests.conftest import tool_chunk
+
+    calls = []
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", lambda query: calls.append(query) or "Evidence")
+    providers([[
+        [tool_chunk(0, "call-1", "web_search", '{"query":"Canvas"}')],
+        RuntimeError("initial quota"),
+        [tool_chunk(0, "unexpected", "web_search", '{"query":"duplicate"}')],
+    ]])
+    history_path = "/sessions/recover-still-limited/history"
+    client.post("/chat/stream", json={"session_id": "recover-still-limited", "message": "find it"})
+    original = client.get(history_path).json()
+    response = client.post("/chat/stream/recover", json={
+        "session_id": "recover-still-limited",
+        "failed_turn_id": original["recoverable_turn_id"],
+    })
+    assert '"type": "error"' in response.text
+    assert calls == ["Canvas"]
+    assert client.get(history_path).json() == original
+
+
+def test_recovery_excludes_concurrent_turns_and_releases_reservation_on_stop(blocked_stream):
+    session_id = "recover-stopped"
+    trace = [
+        {"role": "user", "content": "find it"},
+        {"role": "assistant", "tool_calls": [{
+            "id": "search", "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query":"Canvas"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "search", "content": "Saved evidence"},
+        {"role": "assistant", "content": "**Error:** initial quota", "_failed": True},
+    ]
+    failed_turn_id = db.append_turn(session_id, "find it", trace)
+
+    async def scenario():
+        request = main.RecoverChatRequest(session_id=session_id, failed_turn_id=failed_turn_id)
+        stream = (await main.recover_chat_stream(request)).body_iterator
+        await anext(stream)  # status
+        await anext(stream)  # first text
+        assert "recoverable_turn_id" not in main.session_history(session_id)
+        with pytest.raises(HTTPException) as duplicate:
+            await main.recover_chat_stream(request)
+        assert duplicate.value.status_code == 409
+        with pytest.raises(HTTPException) as new_turn:
+            await main.chat_stream(main.ChatRequest(session_id=session_id, message="another question"))
+        assert new_turn.value.status_code == 409
+
+        assert await main.chat_stream_cancel(main.StreamCancelRequest(session_id=session_id)) == {"cancelled": True}
+        assert [json.loads(frame[6:])["type"] async for frame in stream] == ["cancelled"]
+        assert main.session_history(session_id)["recoverable_turn_id"] == failed_turn_id
+        assert db.get_history(session_id) == trace
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 
 
 def test_chat_stream_replays_matching_requests_and_rejects_conflicts(blocked_stream):

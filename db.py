@@ -53,11 +53,15 @@ def init() -> None:
 def create_pending_turn(session_id: str, user_message: str) -> int:
     """Insert a user message immediately to ensure durability before the turn begins."""
     with _conn() as c:
-        cur = c.execute(
-            "INSERT INTO messages (session_id, role, content, turn_messages) VALUES (?, ?, ?, ?)",
-            (session_id, "user", user_message, None),
-        )
-        return cur.lastrowid
+        return _insert_pending_turn(c, session_id, user_message)
+
+
+def _insert_pending_turn(c: sqlite3.Connection, session_id: str, user_message: str) -> int:
+    cur = c.execute(
+        "INSERT INTO messages (session_id, role, content, turn_messages) VALUES (?, ?, ?, ?)",
+        (session_id, "user", user_message, None),
+    )
+    return cur.lastrowid
 
 
 def delete_pending_turn(row_id: int) -> None:
@@ -87,8 +91,10 @@ def append_turn(session_id: str, user_message: str, turn_messages: list[dict]) -
         return cur.lastrowid
 
 
-def update_turn_messages(row_id: int, turn_messages: list[dict]) -> None:
+def update_turn_messages(row_id: int, turn_messages: list[dict]) -> bool:
     """Overwrite the stored `turn_messages` blob for a single row.
+
+    Return whether the row was updated.
 
     Used by the post-turn summary finalizer in main.py: after a turn completes
     with unfinished summary tasks, the finalizer awaits them, patches the
@@ -96,20 +102,93 @@ def update_turn_messages(row_id: int, turn_messages: list[dict]) -> None:
     durable.
     """
     with _conn() as c:
-        c.execute(
+        cur = c.execute(
             "UPDATE messages SET turn_messages = ? WHERE id = ?",
             (json.dumps(turn_messages), row_id),
         )
+        return cur.rowcount == 1
+
+
+def get_recoverable_turn_id(session_id: str) -> int | None:
+    """Return the latest turn's ID if it has a marked failure and saved tool replies."""
+    with _conn() as c:
+        return _latest_recoverable_turn_id(c, session_id)
+
+
+def _latest_recoverable_turn_id(c: sqlite3.Connection, session_id: str) -> int | None:
+    row = c.execute(
+        "SELECT id, turn_messages FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if row is None or not isinstance(row["turn_messages"], str):
+        return None
+    try:
+        turn = json.loads(row["turn_messages"])
+    except (ValueError, RecursionError):
+        return None
+
+    match turn:
+        case [
+            {"role": "user", "content": str() | list()},
+            *steps,
+            {"role": "assistant", "content": str() as content, "_failed": True} as final,
+        ]:
+            if not content.strip() or final.get("tool_calls") not in (None, []):
+                return None
+        case _:
+            return None
+
+    pending_call_ids: set[str] = set()
+    has_tool_reply = False
+    for step in steps:
+        match step:
+            case {"role": "assistant", "tool_calls": [_, *_] as calls} if not pending_call_ids:
+                for call in calls:
+                    match call:
+                        case {
+                            "id": str() as call_id,
+                            "type": "function",
+                            "function": {"name": str() as name, "arguments": str()},
+                        } if call_id and name and call_id not in pending_call_ids:
+                            pending_call_ids.add(call_id)
+                        case _:
+                            return None
+            case {
+                "role": "tool", "content": str(), "tool_call_id": str() as call_id,
+            } if call_id in pending_call_ids:
+                pending_call_ids.remove(call_id)
+                has_tool_reply = True
+            case _:
+                return None
+    return row["id"] if has_tool_reply and not pending_call_ids else None
+
+
+def reserve_recovery_turn(
+    session_id: str, failed_turn_id: int, user_message: str,
+) -> tuple[int, list[dict]] | None:
+    """Reserve a pending turn and return its ID with the pre-insert history, including the footer."""
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        latest_id = _latest_recoverable_turn_id(c, session_id)
+        if latest_id is None or latest_id != failed_turn_id:
+            return None
+
+        history = _read_history(c, session_id)
+        pending_id = _insert_pending_turn(c, session_id, user_message)
+        return pending_id, history
 
 
 def get_history(session_id: str) -> list[dict]:
     """Flat message list for LLM context, concatenated across all turns."""
     with _conn() as c:
-        # Added id to SELECT to support the corruption warning log
-        rows = c.execute(
-            "SELECT id, role, content, turn_messages FROM messages WHERE session_id = ? ORDER BY id",
-            (session_id,),
-        ).fetchall()
+        return _read_history(c, session_id)
+
+
+def _read_history(c: sqlite3.Connection, session_id: str) -> list[dict]:
+    rows = c.execute(
+        "SELECT id, role, content, turn_messages FROM messages WHERE session_id = ? ORDER BY id",
+        (session_id,),
+    ).fetchall()
     result: list[dict] = []
     for r in rows:
         tm_raw = r["turn_messages"]
