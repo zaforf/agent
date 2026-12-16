@@ -56,7 +56,7 @@ The **Gemma 26B summarizer** (`summarizer.summarize_gemma`) is not part of that 
 
 If all providers are exhausted without success, the server raises `RuntimeError("All providers exhausted")`.
 
-**Provider used** is returned in the API response and shown in the UI as a "via X" tag when the primary is not used.
+**Provider used** is available in the API response, stream completion event, and latency samples. Chat bubbles omit the provider label.
 
 ### 3.1 Gemini Authentication
 
@@ -529,19 +529,24 @@ Session ID is stored in `localStorage` as `"sid"`. Survives page reloads and bro
 
 ### 9.6 Keyboard shortcuts
 
-Global shortcuts are implemented in `static/index.html` and intentionally work even when focus is in the contenteditable input:
+Web shortcuts are implemented in `static/index.html`:
 
+- `Enter` — send from the input.
+- `Shift + Enter` — insert a newline.
+- `Tab` — focus the input from elsewhere on the page.
 - `Alt/Option + N` — new session (`newSession()`), then focus input.
-- `Alt/Option + J` — toggle sessions panel.
-- `Alt/Option + K` — toggle memories panel.
-- `Alt/Option + L` — open file picker (`#file-input.click()`).
+- `Alt/Option + M` — delete the current session after confirmation.
+- `Alt/Option + H` — toggle the sessions panel.
+- `Alt/Option + L` — toggle the memories panel.
+- `Alt/Option + O` — open the file picker.
+- `Alt/Option + K` — scroll to the previous user message.
+- `Alt/Option + J` — scroll to the next user message.
 - `Alt/Option + 1..9` — switch to sessions index 1..9 from latest `/sessions` list.
 - `Alt/Option + 0` — switch to sessions index 10.
 
 Guardrails:
 - Browser-native `Cmd/Ctrl` shortcuts are untouched (`Cmd+N`, `Cmd+1`, etc.).
-- Shortcuts are ignored during IME composition and when `Ctrl` or `Cmd` is pressed.
-- Option shortcuts are bound in capture phase and call `preventDefault()` + `stopPropagation()` so handled shortcuts do not insert text in the contenteditable.
+- Option shortcuts work in the input and ignore key presses with `Ctrl` or `Cmd`. They intercept handled keys before the browser inserts text in the input.
 - Session switches (`switchSession`) await history load and then focus the input.
 
 ---
