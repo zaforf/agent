@@ -279,6 +279,24 @@ def test_config_skips_local_without_both_model_and_url(load_configured_providers
     assert "local" not in [entry["name"] for entry in providers]
 
 
+def test_agent_constructs_configured_sdk_client_with_phase_timeouts(monkeypatch):
+    """Exercise startup with the SDK's default HTTP client and a configured key."""
+    monkeypatch.setattr(agent.config, "PROVIDERS", [{
+        "name": "gemini-gemma4-26b", "model": "test", "api_key": "test",
+        "base_url": "https://primary.test/v1",
+    }])
+    monkeypatch.setattr(agent.config, "PROVIDER_IDLE_READ_TIMEOUT_S", 17.0)
+    [entry] = runpy.run_path(agent.__file__)["_clients"]
+    client = entry["client"]
+    try:
+        assert client.timeout.connect == 5.0
+        assert client.timeout.read == 17.0
+        assert client.timeout.write == client.timeout.pool == 30.0
+        assert client.max_retries == 0
+    finally:
+        asyncio.run(client.close())
+
+
 @pytest.fixture
 def provider_client(monkeypatch, tmp_db):
     sdk_client = openai.AsyncOpenAI

@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 import httpx
 from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, AsyncStream, Omit, RateLimitError
+from openai import Timeout as OpenAITimeout
 from openai.types.chat import ChatCompletionChunk
 import config
 import openai_responses
@@ -35,7 +36,7 @@ _clients: list[dict] = [
             api_key=p["api_key"],
             base_url=p["base_url"],
             max_retries=0,
-            timeout=httpx.Timeout(30.0, connect=5.0, read=config.PROVIDER_IDLE_READ_TIMEOUT_S),
+            timeout=OpenAITimeout(30.0, connect=5.0, read=config.PROVIDER_IDLE_READ_TIMEOUT_S),
         ),
     }
     for p in PROVIDERS if p["api_key"]
