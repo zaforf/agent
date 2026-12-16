@@ -1524,6 +1524,7 @@
             _showThinking(
               event.stage === 'started' ? 'starting' :
               event.stage === 'fallback' ? 'switching provider' :
+              event.stage === 'quota_wait' ? 'waiting to retry the model' :
               event.stage === 'waiting' ? `waiting · ${waitSeconds}s` : 'working'
             );
 

@@ -87,6 +87,8 @@ AGENT_PROVIDER_ROUTING_ENABLED = os.environ.get("AGENT_PROVIDER_ROUTING_ENABLED"
 # Avoid rediscovering a provider-wide quota/payment failure on every turn.
 # This is a temporary circuit breaker, not a permanent provider disablement.
 PROVIDER_RATE_LIMIT_COOLDOWN_S = float(os.environ.get("PROVIDER_RATE_LIMIT_COOLDOWN_S", "60"))
+# Recover a turn with completed tool work when a provider advertises a short reset.
+PROVIDER_TOOL_RETRY_MAX_WAIT_S = float(os.environ.get("PROVIDER_TOOL_RETRY_MAX_WAIT_S", "10"))
 PROVIDER_API_ERROR_COOLDOWN_S = float(os.environ.get("PROVIDER_API_ERROR_COOLDOWN_S", "300"))
 PROVIDER_STREAM_INTERRUPT_COOLDOWN_S = float(
     os.environ.get("PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", "10")
