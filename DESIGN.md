@@ -193,7 +193,13 @@ The model can always paginate regardless of whether a pagination note is visible
 
 Retry behavior: up to 4 retries on timeout or connection errors with exponential backoff; up to 3 retries on HTTP 429 (rate limit) with `Retry-After` header respect.
 
-Interactive extraction makes one Gemma request with an 8-second network timeout per operation. On rate limiting, timeout, empty extraction, or another error, the tool returns raw text with a pagination note when needed. History and title summarization retain their separate background retry behavior.
+Interactive extraction makes one Gemma request with an 8-second network timeout. If extraction raises or yields no visible text, `fetch_url` uses the page text it already fetched. For pages longer than 8,000 extracted characters it looks for up to 24 whole terms from the explicit prompt, dropping common words and generic extraction instructions. The search is limited to the first 512,000 extracted characters.
+
+Passages with more distinct matching terms rank first, with rarer terms breaking ties. URL destinations are ignored for scoring so link paths cannot create matches. A passage with just one distinct term needs a prose-like line containing that term and at most 24 occurrences of the term in the search window. This reduces false matches from isolated menu labels and repeated page vocabulary.
+
+The tool returns up to three non-overlapping excerpts and caps the entire response at 4,000 characters. Each excerpt is a verbatim slice of the same text used for raw pagination, with any retained links in that slice. Excerpts prefer line boundaries and leave room for a following paragraph that may qualify the match. The result labels the excerpts, gives the final source URL, and reports zero-based, end-exclusive character ranges. Pass an excerpt's start as `offset` to inspect the surrounding source in raw mode.
+
+This lexical search can miss synonyms, inflections, and evidence outside the search window. Excerpts may be incomplete. Short pages and long pages without a qualifying match use the raw fallback and its pagination note when needed. History and title summarization retain their separate background retry behavior.
 
 #### 5.2.2 `web_search(query, max_results=5)`
 
@@ -657,7 +663,7 @@ Graceful degradation is tested explicitly — the agent must never crash when an
 | Every provider in the chain fails | `RuntimeError("All providers exhausted")` — `main.py` converts to HTTP 500 | `test_all_providers_exhausted_raises_cleanly` |
 | Tool callable raises an exception | Catch and inject `"Error in {tool}: {msg}"` as the tool message; loop continues so the model can react | `test_tool_exception_returned_as_error_string` |
 | Model hallucinates an unknown tool name | Inject `"Unknown tool: {name}"` as the tool message; loop continues | `test_unknown_tool_name_returns_error_string` |
-| `fetch_url` summarizer LLM fails | Fall back to raw paginated text (DESIGN §5.2) | `test_summarizer_failure_falls_back_to_raw` |
+| `fetch_url` summarizer LLM fails or produces no visible text | Return verbatim excerpts when a long page has a qualifying match, otherwise raw paginated text (DESIGN §5.2) | `test_failed_extraction_returns_deep_verbatim_excerpts`, `test_summarizer_failure_falls_back_to_raw` |
 | `youtube_transcript` summarizer LLM fails | Fall back to raw paginated text (DESIGN §5.5) | `test_summarizer_failure_falls_back_to_raw` (youtube) |
 | History summarizer LLM fails | Truncate raw output to 8 000 chars and store that (DESIGN §6.5) | `test_summarize_for_history_truncates_when_llm_raises` |
 | History summarizer returns thinking-only (empty visible) | Same fallback — truncate raw to 8 000 chars | `test_summarize_for_history_truncates_when_summary_is_empty` |
