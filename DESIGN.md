@@ -420,6 +420,7 @@ Table: `messages` — one row per completed turn.
 |---|---|---|
 | `POST` | `/chat` | Non-streaming chat. Returns `{response, session_id, provider}`. Used by tests; the UI streams exclusively. |
 | `POST` | `/chat/stream` | SSE streaming chat. Yields event objects (see §8.1). |
+| `POST` | `/chat/stream/recover` | Given `{session_id, failed_turn_id}`, stream a synthesis from the latest failed turn's saved tool results. Returns 409 for a busy session or an ineligible turn. |
 | `POST` | `/chat/stream/cancel` | Cancel an active stream for `session_id`. Returns `{cancelled: bool}`. |
 | `POST` | `/upload` | PDF text extraction (see §13). Returns `{filename, type, content}`. |
 | `GET` | `/sessions` | List all sessions with preview text, turn count (stored turns), and last timestamp. |
@@ -473,7 +474,9 @@ until the response is complete.
 
 After a successful turn, `main.py` extends the per-session in-memory cache and fills in the **pending** SQLite row via `update_turn_messages` (`_persist_stream_turn` runs in the stream producer’s `finally`, so this still happens if the browser disconnects mid-stream).
 
-**Failed stream persistence:** If the producer raises or `run_stream` yields `{"type":"error",...}` (before a `done` event), the same pending row is still completed. When the error event carries **`turn_messages`** (from `agent.py`: snapshot of the turn including **`tool_calls` / `tool` rows** plus a closing assistant line with streamed visible text and `**Error:** …`), that list is stored verbatim; otherwise `main.py` synthesizes user + `text_chunk` text + error. **User-initiated cancellation** (`/chat/stream/cancel` or task cancel) still **deletes** the pending row so an intentional stop does not clutter history.
+**Failed stream persistence:** On error, a normal stream persists the available tool trace, partial text, and a closing assistant error. The server adds a private failure marker to that closing message. Intentional cancellation deletes the pending row.
+
+**Finish from tool results:** History includes `recoverable_turn_id` when the latest turn has the failure marker and completed tool exchanges. The web action reserves a new turn and streams an answer using the original question, saved tool results and conversation context. It skips ambient recall, omits all tool schemas, and refuses unexpected tool calls before execution. If a provider rejects the input as too large, the retry reduces the prompt and removes older turns while retaining the original question, attachments and saved results. On success SQLite appends the recovery request and answer. If recovery fails or is stopped, the original failure stays eligible. Older rows without the failure marker are displayed normally.
 
 The UI renders from `turn_messages` on `done` for successful turns; canonical history is `GET /sessions/{id}/history`. After an SSE `error` event, the web client calls `loadHistory()` so the feed matches SQLite (partial streamed text + error line) without orphan optimistic-only bubbles.
 
@@ -483,14 +486,14 @@ The UI renders from `turn_messages` on `done` for successful turns; canonical hi
 - **Reattach while active**: A second `POST /chat/stream` with the same message and the same ordered attachments (content, type, and filename) subscribes to the active turn. Each response replays events from the beginning, then follows new events in order through EOF. A different payload receives HTTP 409. The browser keeps the draft in the composer and asks the user to retry after the active turn ends.
 - **Replay lifetime**: The producer removes its session from the active registry when it terminates, including when no responses are connected. Existing response iterators can finish draining the turn's events and release the replay buffer as they close. SQLite-backed history remains the source for completed turns.
 - **Client disconnect**: Closing the tab or losing the SSE connection **cancels only the HTTP response handler** for that browser; the background producer keeps running until the turn finishes, errors, or is cancelled via `/chat/stream/cancel`.
-- **Persistence**: A completed, non-cancelled turn is written to SQLite (the pending row is finalized with `turn_messages`) even when no client was connected at completion time (disconnect-safe persistence). **Errored** streams still finalize the pending row with a synthetic user+assistant turn (partial visible output plus `**Error:** …`). Mid-stream partials alone are not stored until the turn ends (success or error).
+- **Persistence**: A successful turn is written to SQLite even when no client was connected at completion time. Failed normal turns persist the available partial output as described above. Failed recovery attempts delete their pending row.
 
 Cancellation semantics:
 
 - `main.py` tracks one active streaming producer task per `session_id`.
 - `POST /chat/stream/cancel` calls `task.cancel()` for that session and returns `{cancelled: true}` when a live stream existed.
 - On cancellation, each attached SSE stream emits `{"type":"cancelled"}` and exits.
-- Cancelled streams are **not** persisted to SQLite/history (pending row removed). **Errored** streams **are** persisted: user message plus any streamed assistant text and an explicit error footer.
+- Cancellation deletes the pending row. If the cancelled stream was a recovery, the original failed turn stays in history.
 
 ---
 

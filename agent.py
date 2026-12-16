@@ -96,6 +96,12 @@ _COMPACT_SYSTEM_PROMPT = (
     "Return a visible answer outside any reasoning tags.\n"
 )
 
+_SAVED_TOOL_RECOVERY_INSTRUCTIONS = (
+    "\n\nFinish the previous user request using the saved tool results. "
+    "Do not call tools or repeat any action. If the saved evidence is incomplete, say what you verified "
+    "and which part still needs work."
+)
+
 _DEEP_REQUEST_HINTS = (
     "teach", "tutor", "explain why", "prove", "derive", "reason", "tradeoff",
     "compare", "deep dive", "understand", "walk me through", "debug", "design",
@@ -161,7 +167,7 @@ def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
     ]
 
 
-def _compact_messages(messages: list[dict]) -> list[dict]:
+def _compact_messages(messages: list[dict], *, from_saved_tools: bool = False) -> list[dict]:
     """Keep the active turn while reducing context for a provider input limit.
 
     This is used only after a provider rejects the request as too large. The
@@ -170,8 +176,11 @@ def _compact_messages(messages: list[dict]) -> list[dict]:
     """
     if not messages:
         return messages
+    # The final user message in recovery is the action label. Find the
+    # original request before it to keep the attachments and tool exchanges.
+    end = len(messages) - 1 if from_saved_tools else len(messages)
     latest_user = next(
-        (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
+        (i for i in range(end - 1, -1, -1) if messages[i].get("role") == "user"),
         None,
     )
     if latest_user is None:
@@ -184,6 +193,8 @@ def _compact_messages(messages: list[dict]) -> list[dict]:
                 start -= 1
         active = messages[start:]
     compact_system = f"Today's date: {datetime.date.today():%A %Y-%m-%d}\n\n{_COMPACT_SYSTEM_PROMPT}"
+    if from_saved_tools:
+        compact_system += _SAVED_TOOL_RECOVERY_INSTRUCTIONS
     return [{"role": "system", "content": compact_system}, *active]
 
 
@@ -851,7 +862,7 @@ async def _call(messages: list[dict], use_tools: bool = True, *, quota_retry: _T
 
 async def _call_stream(
     messages: list[dict], *, interrupted_providers: set[str], outcomes: dict[str, str],
-    quota_retry: _ToolQuotaRetry | None = None,
+    quota_retry: _ToolQuotaRetry | None = None, use_tools: bool = True,
 ) -> tuple:
     """Streaming call; walks provider chain with retries."""
     if not _clients:
@@ -871,11 +882,11 @@ async def _call_stream(
             messages    = messages,
             max_tokens  = 8192,
             stream      = True,
-            tools       = TOOL_SCHEMAS,
-            tool_choice = "auto",
         )
-        if config.AGENT_PARALLEL_TOOL_CALLS:
-            kwargs["parallel_tool_calls"] = True
+        if use_tools:
+            kwargs.update(tools=TOOL_SCHEMAS, tool_choice="auto")
+            if config.AGENT_PARALLEL_TOOL_CALLS:
+                kwargs["parallel_tool_calls"] = True
 
         compacted = False
         for attempt in range(3):
@@ -905,7 +916,7 @@ async def _call_stream(
                         await asyncio.sleep(2 ** attempt)
                     continue
                 if _is_input_too_large(e) and not compacted:
-                    kwargs["messages"] = _compact_messages(messages)
+                    kwargs["messages"] = _compact_messages(messages, from_saved_tools=not use_tools)
                     compacted = True
                     log.warning("stream provider=%s input too large; retrying with active-turn context: %s", name, e)
                     continue
@@ -1281,6 +1292,7 @@ async def run_stream(
     *,
     session_id: str = "default",
     output_channel: str = "default",
+    from_saved_tools: bool = False,
 ):
     """
     Async generator yielding event dicts:
@@ -1293,6 +1305,9 @@ async def run_stream(
     `user_content` is either a plain string or a multimodal content list
     (OpenAI vision format). See `run()` for full contract.
 
+    `from_saved_tools` synthesizes a reply from a saved turn trace, with tool
+    calls disabled and without ambient lookup.
+
     The `done` event's `pending_summaries` is a list of (message_dict,
     asyncio.Task) pairs for tool-result summaries not yet finished. The caller
     (main.py) drains them in the background after persisting the turn — see
@@ -1302,9 +1317,13 @@ async def run_stream(
     history = _sanitize_history(history)
     _user_text = _user_content_as_text(user_content)
     system_prompt = _build_system_prompt(output_channel=output_channel)
-    if config.MEMORY_PREFETCH_ENABLED:
-        yield {"type": "memory_prefetch_started"}
-    prefetched = await _prefetch_memories(_user_text, history)
+    if from_saved_tools:
+        system_prompt += _SAVED_TOOL_RECOVERY_INSTRUCTIONS
+        prefetched = []
+    else:
+        if config.MEMORY_PREFETCH_ENABLED:
+            yield {"type": "memory_prefetch_started"}
+        prefetched = await _prefetch_memories(_user_text, history)
     mem_block = [_memories_user_block(prefetched)] if prefetched else []
     if prefetched:
         yield {"type": "memory_prefetch", "count": len(prefetched), "memories": prefetched}
@@ -1328,6 +1347,7 @@ async def run_stream(
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         provider = None
+        stream = None
         try:
             raw_parts: list[str] = []
             visible_parts: list[str] = []
@@ -1336,9 +1356,11 @@ async def run_stream(
             # establishing the stream.  Some reasoning models do not emit a
             # first chunk for many seconds, and their first chunk may be
             # hidden thinking rather than visible text.
+            stream_options = {"use_tools": False} if from_saved_tools else {}
             stream_task = asyncio.create_task(
                 _call_stream(
-                    messages, interrupted_providers=interrupted_providers, outcomes=outcomes, quota_retry=quota_retry
+                    messages, interrupted_providers=interrupted_providers, outcomes=outcomes,
+                    quota_retry=quota_retry, **stream_options,
                 )
             )
             wait_started = time.monotonic()
@@ -1374,6 +1396,9 @@ async def run_stream(
                 delta = chunk.choices[0].delta
 
                 if delta.tool_calls:
+                    if from_saved_tools:
+                        yield {"type": "error", "detail": "The model requested another tool while finishing from saved results."}
+                        return
                     tool_mode = True
                     for tc in delta.tool_calls:
                         if not tc.function:
@@ -1512,7 +1537,7 @@ async def run_stream(
                 # entirely <thinking>...</thinking> has non-empty raw content but
                 # zero visible content, and the user still saw nothing. §4.3.
                 if not visible_content.strip():
-                    if not full_content.strip():
+                    if from_saved_tools or not full_content.strip():
                         detail = "Empty response from model."
                         yield {
                             "type": "error",
@@ -1597,6 +1622,12 @@ async def run_stream(
             tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), str(e))
             yield {"type": "error", "detail": str(e), "turn_messages": tm}
             return
+        finally:
+            if from_saved_tools and stream is not None:
+                close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+                if close is not None:
+                    with suppress(Exception):
+                        await close()
 
     await _apply_finished_summaries(pending_summaries)
     detail = "Reached max tool iterations."

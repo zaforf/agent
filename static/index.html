@@ -1137,10 +1137,14 @@
 
   // ── History ───────────────────────────────────────────────
 
+  let historyLoadId = 0;
+
   async function updateTokenCount() {
+    const tokenSid = sid;
     try {
-      const res = await fetch(`/tokens/${sid}`);
+      const res = await fetch(`/tokens/${tokenSid}`);
       const data = await res.json();
+      if (sid !== tokenSid) return;
       const tokens = data.tokens || 0;
       const pct = Math.min(100, (tokens / 256000) * 100);
       tokenText.textContent = tokens.toLocaleString() + ' (' + pct.toFixed(1) + '%)';
@@ -1149,12 +1153,35 @@
     }
   }
 
-  async function loadHistory() {
-    messagesEl.style.visibility = 'hidden';
+  function addRecoveryAction(historySid, failedTurnId) {
+    const row = document.createElement('div');
+    row.className = 'recovery-action';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm';
+    button.textContent = 'Finish from tool results';
+    button.addEventListener('click', () => {
+      if (sid !== historySid || row.parentElement !== feed || row.hidden || isStreaming) return;
+      _stopLoop();
+      _stopRejoinPoll();
+      void streamChat(historySid, { failedTurnId, recoveryAction: row });
+    });
+    row.appendChild(button);
+    feed.appendChild(row);
+  }
+
+  async function loadHistory({ inBackground = false } = {}) {
+    const historySid = sid;
+    const loadId = ++historyLoadId;
+    const streamId = streamStartId;
+    const isCurrentLoad = () => loadId === historyLoadId && historySid === sid;
+    if (!inBackground) messagesEl.style.visibility = 'hidden';
     try {
-      feed.innerHTML = '';
-      const res  = await fetch(`/sessions/${sid}/history`);
+      const res  = await fetch(`/sessions/${historySid}/history`);
+      if (!res.ok) throw new Error(`History request failed (${res.status})`);
       const data = await res.json();
+      if (!isCurrentLoad() || (inBackground && streamId !== streamStartId)) return;
+      feed.innerHTML = '';
       for (const msg of data.messages) {
         if (msg.role === 'user') {
           addUserMsg(msg.content, msg.attachments || [], false);
@@ -1171,19 +1198,20 @@
       }
       if (!data.messages.length) {
         feed.innerHTML = '<div class="empty-hint">New session — say something.</div>';
-      } else {
-        // Show thinking indicator if last message is user AND server is actively producing.
-        const lastMsg = data.messages[data.messages.length - 1];
-        if (lastMsg.role === 'user' && data.active) {
-          _showThinking('waiting for full response');
-          _startRejoinPoll();
-        }
+      }
+      if (data.active) {
+        _showThinking('waiting for full response');
+        _startRejoinPoll();
+      } else if (Number.isFinite(data.recoverable_turn_id)) {
+        addRecoveryAction(historySid, data.recoverable_turn_id);
       }
       await scrollToLastAssistantAfterLayout();
-      highlightSession();
+      if (isCurrentLoad()) highlightSession();
     } finally {
-      messagesEl.style.visibility = '';
-      await updateTokenCount();
+      if (isCurrentLoad()) {
+        messagesEl.style.visibility = '';
+        await updateTokenCount();
+      }
     }
   }
 
@@ -1235,6 +1263,7 @@
     _hideThinking();
     sid = newSid;
     localStorage.setItem('sid', sid);
+    feed.innerHTML = '';
     await loadHistory();
     highlightSession();
     input.focus();
@@ -1246,12 +1275,8 @@
   }
 
   async function newSession() {
-    sendStatus.textContent = '';
-    sid = newSid();
-    localStorage.setItem('sid', sid);
-    await loadHistory();
+    await switchSession(newSid());
     if (document.getElementById('sessions-panel').classList.contains('open')) loadSessions();
-    input.focus();
   }
 
   async function deleteSession(id, e) {
@@ -1327,10 +1352,12 @@
   // ── Send (streaming) ──────────────────────────────────────
 
   let currentStreamController = null;
+  let streamStartId = 0;
   let isStreaming = false;
   let _rejoinPollTimer = null;
   let _loopMode = false;
   let _loopNeedsInput = false;
+  let _loopTimer = null;
   const _LOOP_STOP_STRING = '[NEEDS_INPUT]';
   const loopBtn = document.getElementById('btn-loop');
 
@@ -1342,6 +1369,8 @@
 
   function _stopLoop() {
     _loopMode = false;
+    clearTimeout(_loopTimer);
+    _loopTimer = null;
     loopBtn.classList.remove('loop-active');
   }
 
@@ -1357,12 +1386,13 @@
   function _startRejoinPoll() {
     _stopRejoinPoll();
     const pollSid = sid;
-    _rejoinPollTimer = setInterval(async () => {
-      if (sid !== pollSid) { _stopRejoinPoll(); return; }
+    const timer = _rejoinPollTimer = setInterval(async () => {
+      if (isStreaming) return;
       try {
         const r = await fetch(`/sessions/${pollSid}/history`);
         if (!r.ok) return;
         const data = await r.json();
+        if (_rejoinPollTimer !== timer || sid !== pollSid || isStreaming) return;
         if (!data.active) {
           _stopRejoinPoll();
           _hideThinking();
@@ -1382,7 +1412,8 @@
   }
 
   async function cancelStream() {
-    if (!currentStreamController) return;
+    const controller = currentStreamController;
+    if (!controller) return;
     try {
       await fetch('/chat/stream/cancel', {
         method: 'POST',
@@ -1392,7 +1423,7 @@
     } catch {
       // Best effort cancel; abort client stream regardless.
     }
-    currentStreamController.abort();
+    controller.abort();
   }
 
   async function _sendText(text) {
@@ -1417,13 +1448,24 @@
       return;
     }
 
-    const submittedDraft = input.innerHTML;
+    return streamChat(streamSid, { text, attachments, submittedDraft: input.innerHTML });
+  }
+
+  async function streamChat(streamSid, { text, attachments, submittedDraft, failedTurnId, recoveryAction }) {
+    const streamId = ++streamStartId;
+    const recovering = recoveryAction != null;
+    const action = recoveryAction || feed.querySelector('.recovery-action');
+    if (action) action.hidden = true;
     sendStatus.textContent = '';
     _loopNeedsInput = false;
     isStreaming = true;
     sendBtn.textContent = 'Stop';
     sendBtn.classList.add('stop-state');
     _showThinking('');
+
+    const streamController = new AbortController();
+    currentStreamController = streamController;
+    const ownsStream = () => currentStreamController === streamController && sid === streamSid;
 
     let agentMd       = null;   // md-content div for the current text segment
     let textBuffer    = '';     // full response text (all segments)
@@ -1457,15 +1499,18 @@
       _charDrainId = requestAnimationFrame(_drainCharQueue);
     }
 
-    let streamHadError = false;
+    let refreshHistory = false;
+    let recoverySucceeded = false;
+    let recoveryStatus = '';
     try {
-      const streamController = new AbortController();
-      currentStreamController = streamController;
-      const res = await fetch('/chat/stream', {
+      const res = await fetch(recovering ? '/chat/stream/recover' : '/chat/stream', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: streamController.signal,
-        body:    JSON.stringify({
+        body:    JSON.stringify(recovering ? {
+          session_id:     streamSid,
+          failed_turn_id: failedTurnId,
+        } : {
           message:     text,
           session_id:  streamSid,
           attachments: attachments.map(a => ({
@@ -1476,7 +1521,15 @@
         }),
       });
 
-      if (sid !== streamSid) return;
+      if (!ownsStream()) return;
+      if (recovering && !res.ok) {
+        const err = await res.json().catch(() => ({}));
+        recoveryStatus = typeof err?.detail === 'string' ? err.detail :
+          res.status === 409 ? 'This chat changed. Check the latest messages for saved tool results.' :
+          `Could not finish from saved tool results (${res.status}).`;
+        refreshHistory = [404, 409, 410].includes(res.status);
+        return;
+      }
       if (res.status === 409) {
         _stopLoop();
         sendStatus.textContent = 'A reply is already running in this session. Wait for it to finish, then send your draft again.';
@@ -1484,32 +1537,35 @@
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
+        if (ownsStream()) addAgentMsg('**Error:** ' + esc(JSON.stringify(err.detail || err)));
         return;
       }
 
-      if (input.innerHTML === submittedDraft) clearInput();
-      feed.querySelector('.empty-hint')?.remove();
-      addUserMsg(text, attachments.map(a => ({ type: a.type, filename: a.filename })));
+      if (recovering) {
+        addUserMsg('Finish from saved tool results');
+      } else {
+        if (input.innerHTML === submittedDraft) clearInput();
+        action?.remove();
+        feed.querySelector('.empty-hint')?.remove();
+        addUserMsg(text, attachments.map(a => ({ type: a.type, filename: a.filename })));
+      }
       stickToBottom = true;
 
       const reader  = res.body.getReader();
       const decoder = new TextDecoder();
       let sseBuf    = '';
 
-      let _sessionChanged = false;
       while (true) {
         const { done, value } = await reader.read();
-        if (done || _sessionChanged) break;
+        if (done || !ownsStream()) break;
 
         sseBuf += decoder.decode(value, { stream: true });
         const lines = sseBuf.split('\n');
         sseBuf = lines.pop();   // keep incomplete line
 
         for (const line of lines) {
-          if (sid !== streamSid) break;
+          if (!ownsStream()) break;
           if (!line.startsWith('data: ')) continue;
-          if (sid !== streamSid) { _sessionChanged = true; break; }
           let event;
           try { event = JSON.parse(line.slice(6)); }
           catch { continue; }
@@ -1568,17 +1624,19 @@
             textBuffer  += event.text;
             _charQueue  += event.text;
             if (_charDrainId === null) _charDrainId = requestAnimationFrame(_drainCharQueue);
-            if (_loopMode && textBuffer.includes(_LOOP_STOP_STRING)) {
+            if (!recovering && _loopMode && textBuffer.includes(_LOOP_STOP_STRING)) {
               _loopNeedsInput = true;
             }
 
           } else if (event.type === 'done') {
+            if (recovering) recoverySucceeded = true;
             _flushQueue();
             console.debug('[agent] done, provider:', event.provider,
               'response chars:', textBuffer.length);
-            if (event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
+            if (!recovering && event.turn_messages && event.turn_messages.length === 1 && event.turn_messages[0].role === 'assistant') {
               // nuke_chat resets history server-side; refresh UI from canonical display history
               await loadHistory();
+              if (!ownsStream()) break;
               if (document.getElementById('sessions-panel').classList.contains('open')) loadSessions();
               _hideThinking();
               continue;
@@ -1595,7 +1653,9 @@
 
           } else if (event.type === 'cancelled') {
             _flushQueue();
-            if (agentMd) {
+            if (recovering) {
+              recoveryStatus = 'Recovery stopped.';
+            } else if (agentMd) {
               const note = document.createElement('div');
               note.className = 'generation-note';
               note.textContent = 'generation stopped';
@@ -1603,28 +1663,58 @@
             }
           } else if (event.type === 'error') {
             console.error('[agent] error:', event.detail);
-            streamHadError = true;
+            if (recovering) {
+              recoveryStatus = event.detail || 'Could not finish from saved tool results.';
+            } else {
+              refreshHistory = true;
+            }
           }
         }
       }
+      if (recovering && !recoverySucceeded && !recoveryStatus) {
+        recoveryStatus = 'The recovery stream ended before an answer was ready.';
+        refreshHistory = true;
+      }
 
     } catch (e) {
-      if (!(e && e.name === 'AbortError')) {
+      if (recovering) {
+        if (!recoverySucceeded && !recoveryStatus) {
+          const cancelled = e?.name === 'AbortError';
+          recoveryStatus = cancelled ? 'Recovery stopped.' : `Could not finish from saved tool results. ${e}`;
+          refreshHistory = !cancelled;
+        }
+      } else if (ownsStream() && e?.name !== 'AbortError') {
         addAgentMsg('**Error:** ' + String(e));
       }
     } finally {
       _flushQueue();
+      if (!ownsStream()) return;
       currentStreamController = null;
       isStreaming = false;
       sendBtn.textContent = 'Send';
       sendBtn.classList.remove('stop-state');
       _hideThinking();
-      if (streamHadError && sid === streamSid)
+      if (recovering) {
+        if (recoverySucceeded && !recoveryStatus) {
+          recoveryAction.remove();
+        } else {
+          // Only the recovery attempt appended rows after the action.
+          while (recoveryAction.nextElementSibling) recoveryAction.nextElementSibling.remove();
+          sendStatus.textContent = recoveryStatus;
+        }
+        if (refreshHistory) {
+          await loadHistory({ inBackground: true })
+            .catch(e => console.error('Recovery history refresh failed:', e));
+        }
+      } else if (refreshHistory) {
         await loadHistory();
+      }
+      if (sid !== streamSid || streamId !== streamStartId) return;
+      if (action?.parentElement === feed) action.hidden = false;
       input.focus();
       updateTokenCount();
 
-      if (_loopMode) {
+      if (!recovering && _loopMode) {
         if (_loopNeedsInput) {
           _stopLoop();
           const banner = document.createElement('div');
@@ -1632,8 +1722,11 @@
           banner.textContent = 'Loop paused — model needs your input';
           feed.appendChild(banner);
           messagesEl.scrollTop = messagesEl.scrollHeight;
-        } else if (sid === streamSid) {
-          setTimeout(() => _sendText('continue'), 800);
+        } else {
+          _loopTimer = setTimeout(() => {
+            _loopTimer = null;
+            if (sid === streamSid && _loopMode && !isStreaming) _sendText('continue');
+          }, 800);
         }
       }
     }

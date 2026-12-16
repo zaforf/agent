@@ -135,6 +135,7 @@ class _StreamTurnState:
         *,
         user_content: "str | list | None" = None,
         web_events: _WebStreamEvents | None = None,
+        from_saved_tools: bool = False,
     ):
         self.session_id = session_id
         self.req_message = req_message
@@ -143,6 +144,7 @@ class _StreamTurnState:
         self.user_content = user_content if user_content is not None else req_message
         self.queue: asyncio.Queue[dict | None] = asyncio.Queue()
         self.web_events = web_events
+        self.from_saved_tools = from_saved_tools
         self.turn_messages: list[dict] = []
         self.pending: list[tuple[dict, asyncio.Task]] = []
         self.full_response = ""
@@ -188,6 +190,16 @@ def _synthetic_failed_turn_messages(
 
 async def _persist_stream_turn(state: _StreamTurnState) -> None:
     """Persist or reset history after producer completion (disconnect-safe)."""
+    if state.from_saved_tools:
+        # Keep the original failure eligible after an unsuccessful recovery.
+        # If the session was cleared during synthesis, there is no row to update.
+        if not state.was_cancelled and state.turn_messages:
+            if db.update_turn_messages(state.pending_row_id, state.turn_messages):
+                _cache.pop(state.session_id, None)
+        else:
+            db.delete_pending_turn(state.pending_row_id)
+        return
+
     history = _get_history(state.session_id)
 
     if state.nuke_summary is not None:
@@ -219,6 +231,8 @@ async def _persist_stream_turn(state: _StreamTurnState) -> None:
                 err,
             )
         _patch_display_files(synthetic, state.display_files)
+        if synthetic[-1].get("role") == "assistant" and not synthetic[-1].get("tool_calls"):
+            synthetic[-1]["_failed"] = True
         history.extend(synthetic)
         db.update_turn_messages(state.pending_row_id, synthetic)
         _spawn_title_update(state.session_id, state.req_message)
@@ -254,6 +268,8 @@ async def _run_stream_turn(
     try:
         run_stream_sig = inspect.signature(agent.run_stream)
         kwargs = {"output_channel": output_channel} if "output_channel" in run_stream_sig.parameters else {}
+        if state.from_saved_tools:
+            kwargs["from_saved_tools"] = True
         async for event in agent.run_stream(user_content, history, session_id=state.session_id, **kwargs):
             event_type = event.get("type")
             if timing["first_event_ms"] is None:
@@ -469,6 +485,11 @@ class StreamCancelRequest(BaseModel):
     session_id: str
 
 
+class RecoverChatRequest(BaseModel):
+    session_id: str
+    failed_turn_id: int
+
+
 def _patch_display_files(turn_messages: list[dict], display_files: list[dict]) -> None:
     """Attach display-only file metadata to the user message in turn_messages.
 
@@ -594,7 +615,7 @@ async def chat_stream(req: ChatRequest):
 
     state = _active_stream_turns.get(req.session_id)
     if state is not None and not state.completed:
-        if (req.message, user_content, display_files) != (
+        if state.from_saved_tools or (req.message, user_content, display_files) != (
             state.req_message, state.user_content, state.display_files
         ):
             raise HTTPException(
@@ -602,34 +623,44 @@ async def chat_stream(req: ChatRequest):
                 detail="A turn is already running for this session. Wait for it to finish, then retry your message.",
             )
     else:
-        history = _get_history(req.session_id)
-        # Immediate persistence to ensure durability.
-        pending_row_id = db.create_pending_turn(req.session_id, req.message)
-        web_events = _WebStreamEvents()
-        state = _StreamTurnState(
-            req.session_id,
-            req.message,
-            display_files,
-            pending_row_id,
-            user_content=user_content,
-            web_events=web_events,
-        )
+        state = _start_web_stream(req.session_id, req.message, user_content, display_files, _get_history(req.session_id))
+    return _web_stream_response(state)
 
-        def finish_stream(task: asyncio.Task) -> None:
-            if task.cancelled() and not state.completed:
-                # A task cancelled before its first step never runs its finally block.
-                with suppress(Exception):
-                    db.delete_pending_turn(state.pending_row_id)
-                web_events.publish({"type": "cancelled"})
-            if _active_stream_turns.get(state.session_id) is state:
-                _active_stream_turns.pop(state.session_id)
-            state.web_events = None
-            web_events.close()
 
-        state.task = asyncio.create_task(_run_stream_turn(state, user_content, history))
-        _active_stream_turns[req.session_id] = state
-        state.task.add_done_callback(finish_stream)
+def _start_web_stream(
+    session_id: str,
+    message: str,
+    user_content: str | list,
+    display_files: list[dict],
+    history: list[dict],
+    *,
+    recovery_row_id: int | None = None,
+) -> _StreamTurnState:
+    pending_row_id = recovery_row_id if recovery_row_id is not None else db.create_pending_turn(session_id, message)
+    web_events = _WebStreamEvents()
+    state = _StreamTurnState(
+        session_id, message, display_files, pending_row_id,
+        user_content=user_content, web_events=web_events, from_saved_tools=recovery_row_id is not None,
+    )
 
+    def finish_stream(task: asyncio.Task) -> None:
+        if task.cancelled() and not state.completed:
+            # A task cancelled before its first step never runs its finally block.
+            with suppress(Exception):
+                db.delete_pending_turn(state.pending_row_id)
+            web_events.publish({"type": "cancelled"})
+        if _active_stream_turns.get(session_id) is state:
+            _active_stream_turns.pop(session_id)
+        state.web_events = None
+        web_events.close()
+
+    state.task = asyncio.create_task(_run_stream_turn(state, user_content, history))
+    _active_stream_turns[session_id] = state
+    state.task.add_done_callback(finish_stream)
+    return state
+
+
+def _web_stream_response(state: _StreamTurnState) -> StreamingResponse:
     # SSE must reach the browser incrementally.  These headers prevent reverse
     # proxies and response transformers from buffering or rewriting status and
     # token events into an apparently silent request.
@@ -642,6 +673,23 @@ async def chat_stream(req: ChatRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/chat/stream/recover")
+async def recover_chat_stream(req: RecoverChatRequest):
+    state = _active_stream_turns.get(req.session_id)
+    if state is not None and not state.completed:
+        raise HTTPException(status_code=409, detail="A reply is already running in this session.")
+    message = "Finish from saved tool results"
+    reservation = db.reserve_recovery_turn(req.session_id, req.failed_turn_id, message)
+    if reservation is None:
+        raise HTTPException(status_code=409, detail="This turn is no longer the latest recoverable reply.")
+
+    pending_row_id, history = reservation
+    # The last record is the synthetic error footer. Keep the original question,
+    # complete tool exchanges and earlier context for the model.
+    state = _start_web_stream(req.session_id, message, message, [], history[:-1], recovery_row_id=pending_row_id)
+    return _web_stream_response(state)
 
 
 @app.post("/chat/stream/cancel")
@@ -660,7 +708,11 @@ def session_history(session_id: str):
     # Return history and a signal if the session has an active producer.
     s = _active_stream_turns.get(session_id)
     is_active = s is not None and not s.completed
-    return {"messages": db.get_display_history(session_id), "active": is_active}
+    recoverable = None if is_active else db.get_recoverable_turn_id(session_id)
+    response = {"messages": db.get_display_history(session_id), "active": is_active}
+    if recoverable is not None:
+        response["recoverable_turn_id"] = recoverable
+    return response
 
 
 @app.delete("/sessions/{session_id}")
