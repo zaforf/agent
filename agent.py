@@ -1018,6 +1018,18 @@ async def _close_provider_stream(stream) -> None:
             await close()
 
 
+async def _drain_tool_stream_tail(iterator) -> None:
+    """Give trailing usage and transport frames a brief chance to arrive."""
+    try:
+        if iterator is not None:
+            async with asyncio.timeout(0.1):
+                async for _ in iterator:
+                    pass
+    except (APIError, httpx.TransportError, TimeoutError, ValueError):
+        # A trailing transport error cannot undo the accepted tool finish.
+        pass
+
+
 def _has_native_reasoning(delta) -> bool:
     return bool(getattr(delta, "reasoning_details", None)) or any(
         isinstance(value := getattr(delta, name, None), str) and bool(value.strip())
@@ -2021,6 +2033,7 @@ async def run_stream(
         provider = None
         stream = None
         progress_reader = None
+        tool_stream_tail = None
         received_refusal = False
         hit_length_limit = False
         finish_reason = None
@@ -2182,6 +2195,9 @@ async def run_stream(
                     if tool_text is not None and tool_text.rejected:
                         raise _ToolBatchError("The provider sent tool syntax as answer text.")
 
+                if tool_mode and chunk_finish == "tool_calls":
+                    break
+
             specs: list[tuple[str, str, dict]] = []
             if not hit_length_limit and (tool_mode or finish_reason == "tool_calls"):
                 if received_refusal:
@@ -2221,6 +2237,10 @@ async def run_stream(
                 raise RuntimeError(REPLY_LENGTH_ERROR)
 
             if specs:
+                if finish_reason == "tool_calls":
+                    await progress_reader.aclose()
+                    progress_reader = None
+                    tool_stream_tail = asyncio.create_task(_drain_tool_stream_tail(iterator))
                 native_tc_list = []
                 for (tc_id, name, args), slot in zip(specs, tool_calls_slots):
                     call = {
@@ -2269,6 +2289,12 @@ async def run_stream(
                             continue
 
                         results_by_index[i] = result
+
+                if tool_stream_tail is not None:
+                    await tool_stream_tail
+                    tool_stream_tail = None
+                    await _close_provider_stream(stream)
+                    stream = None
 
                 if nuke_summary is not None:
                     await _apply_finished_summaries(pending_summaries)
@@ -2392,6 +2418,10 @@ async def run_stream(
         finally:
             if progress_reader is not None:
                 await progress_reader.aclose()
+            if tool_stream_tail is not None:
+                tool_stream_tail.cancel()
+                with suppress(asyncio.CancelledError):
+                    await tool_stream_tail
             await _close_provider_stream(stream)
 
     await _apply_finished_summaries(pending_summaries)

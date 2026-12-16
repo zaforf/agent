@@ -796,6 +796,97 @@ def _quota_error(retry_after, message="quota", **error_fields):
     return httpx.Response(429, headers=headers, json={"error": {"message": message, **error_fields}})
 
 
+@pytest.mark.parametrize("tail", ["gated-eof", "read-error", "cooperative-usage"])
+def test_stream_dispatches_completed_tool_batch_without_waiting_for_tail(provider_client, monkeypatch, tail):
+    client, install = provider_client
+    release_tail = asyncio.Event()
+    stream_closed = asyncio.Event()
+    usage_drained = asyncio.Event()
+    cooperative = tail == "cooperative-usage"
+    requests = []
+    followup_stream_states = []
+    tool_queries = []
+    args = {"query": "Austin"}
+    call = {
+        "id": "lookup-Austin", "type": "function",
+        "function": {"name": "web_search", "arguments": json.dumps(args)},
+    }
+    result = "Search results for Austin:\n  Raw evidence π.\nFinal source.\n"
+    answer = "Answer from the search results."
+
+    class CompletedToolStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(tool_calls=[{"index": 0, **call}])
+            yield _sse_chunk(finish_reason="tool_calls")
+            if tail == "read-error":
+                raise httpx.ReadError("Connection reset after completed tool batch")
+            await release_tail.wait()
+            if cooperative:
+                usage_chunk = {
+                    "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "test",
+                    "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+                }
+                yield f"data: {json.dumps(usage_chunk)}\n\n".encode()
+                usage_drained.set()
+
+        async def aclose(self):
+            stream_closed.set()
+
+    def search(query):
+        tool_queries.append(query)
+        if cooperative:
+            client.portal.call(release_tail.set)
+        return result
+
+    def handler(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=CompletedToolStream(),
+            )
+        followup_stream_states.append((stream_closed.is_set(), release_tail.is_set(), usage_drained.is_set()))
+        return _answer(answer=answer, stream_finish_reason="stop")
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            turn = asyncio.create_task(api.post(
+                "/chat/stream", json={"message": "hello", "session_id": "completed-tool-batch"},
+            ))
+            try:
+                done, _ = await asyncio.wait({turn}, timeout=2)
+                assert done, f"Turn stalled after tool_calls with {tail} tail (executed: {tool_queries})."
+                response = turn.result()
+            finally:
+                # On failure, let the baseline's pending body read finish before fixture teardown.
+                release_tail.set()
+                if not turn.done():
+                    await asyncio.wait_for(turn, timeout=2)
+        assert response.status_code == 200, response.text
+        return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, primary_only=True)
+    events = client.portal.call(scenario)
+
+    assert [event for event in events if event["type"] in {"tool_call", "tool_result"}] == [
+        {"type": "tool_call", "tool_call_id": call["id"], "name": "web_search", "args": args},
+        {"type": "tool_result", "tool_call_id": call["id"], "name": "web_search", "result": result},
+    ], events
+    assert tool_queries == ["Austin"]
+    (closed, tail_released, usage_consumed), = followup_stream_states
+    assert closed
+    assert tail_released == cooperative
+    assert usage_consumed == cooperative
+    initial, followup = requests
+    assert followup == initial + [
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "name": "web_search", "tool_call_id": call["id"], "content": result},
+    ]
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == [answer]
+    assert events[-1]["type"] == "done", events[-1]
+
+
 @pytest.mark.parametrize(
     "finish_reason, arguments, read_error",
     [
