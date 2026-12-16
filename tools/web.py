@@ -18,7 +18,7 @@ import httpx
 
 import config
 from config import BRAVE_SEARCH_API_KEY
-from summarizer import summarize_gemma
+from summarizer import extract_with_gemma
 
 log = logging.getLogger(__name__)
 
@@ -124,7 +124,7 @@ def _summarize_content(text: str, prompt: str) -> str:
             + f"\n[…content truncated at {_SUMMARIZER_CHAR_LIMIT:,} chars]"
         )
     log.info("fetch-summarize  %.80s", prompt)
-    return summarize_gemma(
+    return extract_with_gemma(
         _FETCH_SYSTEM_INSTRUCTION,
         f"{prompt}\n\n---\n\n{text}",
     )
@@ -196,11 +196,11 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
             try:
                 return _summarize_content(text, prompt)
             except Exception as e:
-                log.warning("fetch_url: summarizer failed (%s), falling back to raw text", e)
+                log.warning("fetch_url: summarizer %s, falling back to raw text", type(e).__name__)
                 degraded_note = (
                     "[fetch_url note: structured page summarization was unavailable; "
                     "this is raw paginated text and may not contain the requested fact yet. "
-                    "Use offset pagination or retry prompt mode if needed.]\n\n"
+                    "Use offset pagination to inspect more of the source.]\n\n"
                 )
 
         # ── Raw / paginated mode ─────────────────────────────────────────────

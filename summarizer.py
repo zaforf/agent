@@ -4,9 +4,8 @@ Used by:
 - `tools/web.py`'s `_summarize_content` (extract-from-page summarization)
 - `agent._summarize_for_history` (compact tool-result summaries for history)
 
-Both paths want the same thing: a fast, cheap, long-context model that isn't
-the primary agent. `gemma-4-26b-a4b-it` is an MoE with 3.8B active params —
-latency in the ~1-2s range at 8k output tokens, ~10x faster than the primary.
+Both paths use the same long-context model. Interactive extraction uses a
+shorter timeout because the agent can still use the raw source on failure.
 
 History summarization (`agent._summarize_for_history`) passes its own
 `systemInstruction` — takeaways-only, no echo of user/tool metadata — while
@@ -28,6 +27,7 @@ _URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generat
 
 _HTTP_TIMEOUT_S = 60
 _RETRIES = 3
+_EXTRACTION_READ_TIMEOUT_S = 8
 
 
 def summarize_gemma(
@@ -40,16 +40,30 @@ def summarize_gemma(
 
     Raises `RuntimeError` if every retry fails or the API returns no candidates.
     """
+    return _generate(system_instruction, user_prompt, max_output_tokens, _HTTP_TIMEOUT_S, _RETRIES)
+
+
+def extract_with_gemma(system_instruction: str, user_prompt: str) -> str:
+    """Try interactive extraction once. The caller can fall back to raw source text."""
+    text = _generate(system_instruction, user_prompt, 8192, _EXTRACTION_READ_TIMEOUT_S, 1)
+    if not text:
+        raise RuntimeError("summarizer: no visible extraction")
+    return text
+
+
+def _generate(
+    system_instruction: str, user_prompt: str, max_output_tokens: int, timeout_s: int, attempts: int,
+) -> str:
     payload = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {"maxOutputTokens": max_output_tokens},
     }
 
-    with httpx.Client(timeout=_HTTP_TIMEOUT_S) as client:
-        for attempt in range(_RETRIES):
+    with httpx.Client(timeout=timeout_s) as client:
+        for attempt in range(attempts):
             resp = client.post(_URL, params={"key": GEMINI_API_KEY_FREE_RESOLVED}, json=payload)
-            if resp.status_code == 429 and attempt < _RETRIES - 1:
+            if resp.status_code == 429 and attempt < attempts - 1:
                 time.sleep(2 ** attempt)
                 continue
             resp.raise_for_status()

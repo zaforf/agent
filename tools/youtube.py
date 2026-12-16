@@ -16,7 +16,7 @@ from supadata.errors import SupadataError
 from supadata.types import BatchJob
 
 import config
-from summarizer import summarize_gemma
+from summarizer import extract_with_gemma
 
 log = logging.getLogger(__name__)
 
@@ -102,9 +102,9 @@ def youtube_transcript(
         try:
             log.info("youtube-transcript-summarize  %.80s", prompt)
             # Include metadata in the summarization prompt for better grounding
-            return summarize_gemma(_SUMMARIZER_SYSTEM, f"{meta_header}\n\n{prompt}\n\n---\n\n{text}")
+            return extract_with_gemma(_SUMMARIZER_SYSTEM, f"{meta_header}\n\n{prompt}\n\n---\n\n{text}")
         except Exception as e:
-            log.warning("youtube_transcript: summarizer failed (%s), falling back to raw", e)
+            log.warning("youtube_transcript: summarizer %s, falling back to raw", type(e).__name__)
             degraded_note = (
                 "[youtube_transcript note: structured transcript summarization was unavailable; "
                 "this is raw paginated transcript text and may be incomplete.]\n\n"

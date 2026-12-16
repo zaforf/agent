@@ -5,7 +5,9 @@ no network in default pytest.
 from __future__ import annotations
 
 import httpx
+import pytest
 
+import summarizer
 from tools import web as fetch  # historical alias keeps fetch_url tests terse
 
 
@@ -121,7 +123,7 @@ def test_prompt_mode_sends_resolved_link_with_its_label(monkeypatch):
         sent.append(prompt)
         return "mock summary"
 
-    monkeypatch.setattr(fetch, "summarize_gemma", summarize)
+    monkeypatch.setattr(fetch, "extract_with_gemma", summarize)
 
     assert fetch.fetch_url(url, prompt="Find the release notes URL.") == "mock summary"
     assert sent == [
@@ -193,6 +195,36 @@ def test_empty_page_returns_no_content_marker(monkeypatch):
     _mock_fetch(monkeypatch, "   \n  ", content_type="text/plain")
     out = fetch.fetch_url("https://example.com", raw=True)
     assert out == "(no readable content)"
+
+
+@pytest.mark.parametrize("failure", ["quota", "read_timeout", "empty"])
+def test_summarizer_failure_returns_raw_page_after_one_attempt(monkeypatch, failure):
+    _mock_fetch(monkeypatch, "<p>Read this source.</p>")
+    timeouts = []
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.host)
+        if failure == "quota":
+            return httpx.Response(429)
+        if failure == "read_timeout":
+            raise httpx.ReadTimeout("synthetic read timeout", request=request)
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": " "}]}}]})
+
+    client_class = httpx.Client
+
+    def client(*, timeout):
+        timeouts.append(timeout)
+        return client_class(transport=httpx.MockTransport(respond), timeout=timeout)
+
+    monkeypatch.setattr(summarizer.httpx, "Client", client)
+    monkeypatch.setattr(summarizer.time, "sleep", lambda _: None)
+    result = fetch.fetch_url("https://example.com", prompt="extract facts")
+
+    assert "Read this source." in result
+    assert "structured page summarization was unavailable" in result
+    assert requests == ["generativelanguage.googleapis.com"]
+    assert timeouts == [8]
 
 
 def test_schema_raw_param_uses_constant():
