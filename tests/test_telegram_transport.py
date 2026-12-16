@@ -320,6 +320,26 @@ def test_typing_cancelled_on_done_event(tmp_db, monkeypatch):
     assert cancel_called["value"], "typing loop should be cancelled on done event"
 
 
+@pytest.mark.parametrize("partial", ["", "Here is the first part."])
+def test_stream_error_remains_in_final_telegram_message(tmp_db, monkeypatch, partial):
+    monkeypatch.setattr(main, "_cache", {})
+    monkeypatch.setattr(config, "TELEGRAM_ALLOWED_USER_IDS", None)
+
+    async def fake_agent_stream(*args, **kwargs):
+        if partial:
+            yield {"type": "text_chunk", "text": partial}
+        yield {"type": "error", "detail": "Provider <unavailable>"}
+
+    monkeypatch.setattr(agent, "run_stream", fake_agent_stream)
+    client = FakeAsyncClient()
+    message = {"chat": {"id": 421}, "from": {"id": 421}, "text": "test stream error"}
+    asyncio.run(tt._handle_message(client, "https://api.telegram.org/botTEST", message))
+
+    edits = [body["text"] for url, body in client.post_calls if url.endswith("/editMessageText")]
+    error = "Error: Provider &lt;unavailable&gt;"
+    assert edits[-1] == (f"{partial}\n\n{error}" if partial else error)
+
+
 def test_agent_reply_for_tg_strips_think_and_double_asterisk():
     out = tt._agent_reply_for_tg("Hello **bold**")
     assert "**" not in out

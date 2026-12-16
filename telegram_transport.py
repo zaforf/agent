@@ -432,6 +432,7 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
     typing = asyncio.create_task(_typing_loop(client, api, chat_id, thread_key=thread_key))
 
     partial = ""
+    stream_error: str | None = None
     last_sent = ""
     last_edit_ts = 0.0
     try:
@@ -458,20 +459,7 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
                         last_sent = preview
                         last_edit_ts = now
             elif ev.get("type") == "error":
-                detail = _html_escape(ev.get("detail") or "stream error")
-                if message_id is not None:
-                    await _edit_text(
-                        client,
-                        api,
-                        chat_id,
-                        message_id,
-                        f"Error: {detail}",
-                        thread_key=thread_key,
-                    )
-                else:
-                    await _send_text(
-                        client, api, chat_id, f"Error: {detail}", thread_key=thread_key
-                    )
+                stream_error = str(ev.get("detail") or "stream error")
                 typing.cancel()
         await producer
     except Exception as e:
@@ -487,7 +475,10 @@ async def _handle_message(client: httpx.AsyncClient, api: str, message: dict[str
 
     typing.cancel()
     final = _agent_reply_for_tg(state.full_response)
-    if not final:
+    if stream_error is not None:
+        error = f"Error: {_html_escape(stream_error)}"
+        final = f"{final}\n\n{error}" if final else error
+    elif not final:
         final = "(No visible response from the model.)"
 
     # Finalize preview message; if too long, keep preview and send full as follow-up chunks.
