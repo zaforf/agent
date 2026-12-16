@@ -215,6 +215,13 @@ def providers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_provider_overload_state(monkeypatch):
+    import agent
+
+    monkeypatch.setattr(agent, "_provider_overloaded_until", {})
+
+
+@pytest.fixture(autouse=True)
 def _stub_memory_pin_lookup(request, monkeypatch):
     """Default chat tests do not connect to Qdrant."""
     if request.node.get_closest_marker("live") or request.node.get_closest_marker("net"):

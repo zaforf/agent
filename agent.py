@@ -42,6 +42,7 @@ _clients: list[dict] = [
 ]
 
 _provider_cooldowns: dict[str, float] = {}
+_provider_overloaded_until: dict[str, float] = {}
 
 _PROVIDER_LABELS = {
     "gemini-chat": "Gemini chat model",
@@ -130,6 +131,13 @@ def _provider_available(name: str) -> bool:
     if until <= time.monotonic():
         _provider_cooldowns.pop(name, None)
         return True
+    return False
+
+
+def _provider_recently_overloaded(name: str) -> bool:
+    if _provider_overloaded_until.get(name, 0.0) > time.monotonic():
+        return True
+    _provider_overloaded_until.pop(name, None)
     return False
 
 
@@ -1199,6 +1207,7 @@ class _ProviderAttempt:
     ready_at: float = 0.0
     compacted: bool = False
     kwargs: dict | None = None
+    deferred: bool = False
 
 
 _HOSTED_PROVIDER_POOLS = {
@@ -1225,14 +1234,18 @@ class _ProviderRequests:
     def __init__(
         self, messages: list[dict], *, stream: bool, use_tools: bool, quota_retry: _ToolQuotaRetry,
         signatures: dict[int, tuple[str, str]] | None, preferred_provider: str | None,
-        stronger: bool = False, hedge_startup: bool = False, compacted_providers: set[str] | None = None,
+        stronger: bool = False, first_turn_step: bool = False, compacted_providers: set[str] | None = None,
     ):
         profile, clients = _ordered_clients(messages, stronger=stronger)
         self.log_prefix = "stream " if stream else ""
         log.info("%srequest profile=%s", self.log_prefix, profile)
         self.compacted_providers = compacted_providers if compacted_providers is not None else set()
+        defer_overload = first_turn_step and profile == "responsive" and config.PROVIDER_OVERLOAD_DEFER_S > 0
         self.pending = [
-            _ProviderAttempt(entry, compacted=entry["name"] in self.compacted_providers)
+            _ProviderAttempt(
+                entry, compacted=entry["name"] in self.compacted_providers,
+                deferred=defer_overload and _provider_recently_overloaded(entry["name"]),
+            )
             for entry in _prefer_turn_provider(clients, preferred_provider)
         ]
         self.messages = messages
@@ -1244,7 +1257,7 @@ class _ProviderRequests:
         delay = config.PROVIDER_STARTUP_HEDGE_DELAY_S
         limit = config.PROVIDER_FIRST_OUTPUT_TIMEOUT_S
         self.hedge_delay = (
-            delay if hedge_startup and stream and profile == "responsive"
+            delay if first_turn_step and stream and profile == "responsive"
             and math.isfinite(limit) and 0 < delay < limit else 0
         )
 
@@ -1285,7 +1298,7 @@ class _ProviderRequests:
         while True:
             # First attempts have priority. A retry's backoff can elapse while
             # another provider is handling a request, including a stream open.
-            for attempt in sorted(self.pending, key=lambda request: request.ready_at):
+            for attempt in sorted(self.pending, key=lambda request: (request.ready_at, request.deferred)):
                 entry = attempt.entry
                 name = entry["name"]
                 if _provider_available(name):
@@ -1318,7 +1331,10 @@ class _ProviderRequests:
         for attempt in self.pending:
             name = attempt.entry["name"]
             other_pool = _HOSTED_PROVIDER_POOLS.get(name)
-            if other_pool and other_pool != pool and attempt.number == 1 and _provider_available(name):
+            if (
+                other_pool and other_pool != pool and attempt.number == 1
+                and not attempt.deferred and _provider_available(name)
+            ):
                 return attempt
         return None
 
@@ -1401,6 +1417,7 @@ class _ProviderRequests:
         self.pending.remove(attempt)
         entry = attempt.entry
         name = entry["name"]
+        overload_at_start = _provider_overloaded_until.get(name)
         kwargs = attempt.kwargs if attempt.kwargs is not None else self._kwargs(entry, compacted=attempt.compacted)
         try:
             if self.stream:
@@ -1422,6 +1439,9 @@ class _ProviderRequests:
             self.outcomes[name] = _provider_error_reason(e)
             if _is_transient_provider_error(e):
                 log.warning("%sprovider=%s attempt=%d retryable error: %s", self.log_prefix, name, attempt.number, e)
+                defer = config.PROVIDER_OVERLOAD_DEFER_S
+                if getattr(e, "status_code", None) == 503 and math.isfinite(defer) and defer > 0:
+                    _provider_overloaded_until[name] = time.monotonic() + defer
                 if attempt.number < 3:
                     ready_at = time.monotonic() + 2 ** (attempt.number - 1)
                     self.pending.append(_ProviderAttempt(entry, attempt.number + 1, ready_at, attempt.compacted, kwargs))
@@ -1435,6 +1455,8 @@ class _ProviderRequests:
             self.outcomes[name] = "failed"
             log.warning("%sprovider=%s attempt=%d unexpected error (skipping): %s", self.log_prefix, name, attempt.number, e)
         else:
+            if _provider_overloaded_until.get(name) == overload_at_start:
+                _provider_overloaded_until.pop(name, None)
             if attempt.compacted:
                 self.compacted_providers.add(name)
             return response
@@ -1459,12 +1481,13 @@ async def _call(
     messages: list[dict], use_tools: bool = True, *, quota_retry: _ToolQuotaRetry | None = None,
     signatures: dict[int, tuple[str, str]] | None = None,
     preferred_provider: str | None = None,
-    stronger: bool = False,
+    stronger: bool = False, first_turn_step: bool = False,
     compacted_providers: set[str] | None = None,
 ) -> tuple:
     requests = _ProviderRequests(
         messages, stream=False, use_tools=use_tools, quota_retry=quota_retry or _ToolQuotaRetry(),
         signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
+        first_turn_step=first_turn_step,
         compacted_providers=compacted_providers,
     )
     return await requests.next_response()
@@ -1770,7 +1793,7 @@ async def run(
         options = {"signatures": signatures} if signatures else {}
         response, provider = await _call(
             messages, quota_retry=quota_retry, preferred_provider=preferred_provider, stronger=stronger,
-            compacted_providers=compacted_providers, **options,
+            first_turn_step=iteration == 0, compacted_providers=compacted_providers, **options,
         )
         quota_retry.reset_step()
         choice = response.choices[0]
@@ -1948,7 +1971,7 @@ async def run_stream(
                 requests = _ProviderRequests(
                     messages, stream=True, use_tools=not from_saved_tools, quota_retry=quota_retry,
                     signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
-                    hedge_startup=iteration == 0 and not from_saved_tools,
+                    first_turn_step=iteration == 0 and not from_saved_tools,
                     compacted_providers=compacted_providers,
                 )
             stream_task = asyncio.create_task(requests.next_response())

@@ -251,6 +251,7 @@ async def run_suite(
         patch.object(agent, "_clients", [provider]),
         patch.object(agent.config, "AGENT_STRONGER_PROVIDER", selected["name"]),
         patch.object(agent, "_provider_cooldowns", {}),
+        patch.object(agent, "_provider_overloaded_until", {}),
         patch.object(agent, "_session_loggers", {}),
         patch.object(agent, "TOOL_FUNCTIONS", FIXTURE_TOOLS),
         patch.object(agent, "_summarize_for_history", return_value="Fixture output exceeded the history budget."),

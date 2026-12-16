@@ -129,6 +129,7 @@ PROVIDER_RATE_LIMIT_COOLDOWN_S = float(os.environ.get("PROVIDER_RATE_LIMIT_COOLD
 # Recover a turn with completed tool work when a provider advertises a short reset.
 PROVIDER_TOOL_RETRY_MAX_WAIT_S = float(os.environ.get("PROVIDER_TOOL_RETRY_MAX_WAIT_S", "10"))
 PROVIDER_API_ERROR_COOLDOWN_S = float(os.environ.get("PROVIDER_API_ERROR_COOLDOWN_S", "300"))
+PROVIDER_OVERLOAD_DEFER_S = float(os.environ.get("PROVIDER_OVERLOAD_DEFER_S", "10"))
 PROVIDER_STREAM_INTERRUPT_COOLDOWN_S = float(
     os.environ.get("PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", "10")
 )

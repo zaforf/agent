@@ -82,6 +82,11 @@ def load_configured_providers(load_provider_config):
     return load
 
 
+@pytest.mark.parametrize("value, expected", [(None, 10), ("0", 0)], ids=["default", "disabled"])
+def test_config_provider_overload_defer(load_provider_config, value, expected):
+    assert load_provider_config(PROVIDER_OVERLOAD_DEFER_S=value)["PROVIDER_OVERLOAD_DEFER_S"] == expected
+
+
 def test_config_loads_gemini_chat_fallback_with_shared_compat_settings(load_configured_providers):
     providers = load_configured_providers(
         GEMINI_CHAT_MODEL="gemini-test-primary",
@@ -950,6 +955,7 @@ def test_provider_reuses_accepted_compact_context_within_turn(
     provider_client, monkeypatch, stream, size_status, size_error, use_fallback,
 ):
     client, install = provider_client
+    monkeypatch.setattr(agent.config, "PROVIDER_OVERLOAD_DEFER_S", 0, raising=False)
     session_id = "reuse-provider-context-fit"
     prior_history = [
         {"role": "user", "content": "Which campus are we discussing?"},
@@ -2473,9 +2479,94 @@ def test_chat_tries_fallback_before_transient_retries(provider_client, recorded_
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
-def test_chat_fallback_time_counts_toward_transient_backoff(provider_client, quota_timeline, stream):
+@pytest.mark.parametrize(
+    "status, defer_s, mode, stronger, during_window",
+    [
+        (503, 10, "responsive", False, "groq"),
+        (503, 0, "responsive", False, "gemini-gemma4-26b"),
+        (500, 10, "responsive", False, "gemini-gemma4-26b"),
+        (503, 10, "responsive", True, "gemini-gemma4-26b"),
+        (503, 10, "quality", False, "gemini-gemma4-26b"),
+    ],
+    ids=["defer-503", "disabled", "other-5xx", "stronger", "quality"],
+)
+def test_provider_overload_defers_ordinary_followup_until_expiry(
+    provider_client, quota_timeline, monkeypatch, stream, status, defer_s, mode, stronger, during_window,
+):
     client, install = provider_client
     timeline, advance = quota_timeline
+    monkeypatch.setattr(agent.config, "PROVIDER_OVERLOAD_DEFER_S", defer_s, raising=False)
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-gemma4-26b")
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if len(timeline) == 1:
+            return httpx.Response(status, json={"error": {"message": "unavailable"}})
+        return _answer(stream)
+
+    install(handler)
+    _assert_answer(client, stream, "overload-first", "groq")
+    assert timeline == [("request", "primary.test"), ("request", "fallback.test")]
+
+    advance(9.75)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    _assert_answer(client, stream, "overload-followup", during_window, stronger=stronger)
+    expected_host = "fallback.test" if during_window == "groq" else "primary.test"
+    assert timeline[2:] == [("request", expected_host)]
+
+    advance(0.5)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
+    _assert_answer(client, stream, "overload-expired", "gemini-gemma4-26b")
+    assert timeline[3:] == [("request", "primary.test")]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_overload_deferred_provider_is_tried_and_retried_after_alternative_fails(
+    provider_client, quota_timeline, monkeypatch, stream,
+):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    monkeypatch.setattr(agent.config, "PROVIDER_OVERLOAD_DEFER_S", 10, raising=False)
+    primary_attempts = 0
+    fallback_attempts = 0
+
+    def handler(request):
+        nonlocal primary_attempts, fallback_attempts
+        host = request.url.host
+        timeline.append(("request", host))
+        if host == "primary.test":
+            primary_attempts += 1
+            if primary_attempts <= 2:
+                return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        else:
+            fallback_attempts += 1
+            if fallback_attempts == 2:
+                return _quota_error(None)
+        return _answer(stream)
+
+    install(handler)
+    _assert_answer(client, stream, "overload-start", "groq")
+    timeline.clear()
+    advance(1)
+
+    _assert_answer(client, stream, "overload-alternative-rejects", "gemini-gemma4-26b")
+    assert timeline == [
+        ("request", "fallback.test"),
+        ("request", "primary.test"),
+        ("sleep", 1),
+        ("request", "primary.test"),
+    ]
+
+    timeline.clear()
+    _assert_answer(client, stream, "overload-alternative-unavailable", "gemini-gemma4-26b")
+    assert timeline == [("request", "primary.test")]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_chat_fallback_time_counts_toward_transient_backoff(provider_client, quota_timeline, monkeypatch, stream):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    monkeypatch.setattr(agent.config, "PROVIDER_OVERLOAD_DEFER_S", 10, raising=False)
     primary_attempts = 0
 
     def handler(request):
@@ -2483,10 +2574,12 @@ def test_chat_fallback_time_counts_toward_transient_backoff(provider_client, quo
         timeline.append(("request", request.url.host))
         if request.url.host == "fallback.test":
             advance(0.75)
-            return httpx.Response(403, json={"error": {"message": "access denied"}})
+            return httpx.Response(400, json={"error": {"message": "bad request"}})
         primary_attempts += 1
         if primary_attempts == 1:
             return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        if primary_attempts == 2:
+            return _lookup(stream)
         return _answer(stream)
 
     install(handler)
@@ -2495,6 +2588,8 @@ def test_chat_fallback_time_counts_toward_transient_backoff(provider_client, quo
         ("request", "primary.test"),
         ("request", "fallback.test"),
         ("sleep", 0.25),
+        ("request", "primary.test"),
+        ("tool", "Austin"),
         ("request", "primary.test"),
     ]
 
@@ -3124,6 +3219,51 @@ def test_startup_hedge_sends_only_primary_request_when_output_starts_before_dela
     assert "".join(event["text"] for event in events if event["type"] == "text_chunk") == "Primary answer."
     assert events[-1]["type"] == "done", events[-1]
     assert events[-1]["provider"] == "gemini-gemma4-26b"
+
+
+@pytest.mark.parametrize("healthy_fails", [False, True], ids=["healthy-answers", "healthy-fails"])
+def test_startup_hedge_waits_for_healthy_provider_before_trying_overload_deferred_model(
+    provider_client, monkeypatch, healthy_fails,
+):
+    client, install = provider_client
+    monkeypatch.setattr(agent.config, "PROVIDER_OVERLOAD_DEFER_S", 10, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 1)
+    timeline = []
+    delay = 0.025
+
+    class SlowHealthyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            await asyncio.sleep(3 * delay)
+            timeline.append("healthy finished waiting")
+            if healthy_fails:
+                raise httpx.ReadTimeout("healthy provider stopped sending data")
+            yield _sse_chunk(content="Fallback answer.") + b"data: [DONE]\n\n"
+
+    followup = False
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(host)
+        if not followup and host == "primary.test":
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        if followup and host == "fallback.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=SlowHealthyStream())
+        return _answer()
+
+    install(handler)
+    _assert_answer(client, True, "hedge-overload-first", "groq")
+    assert timeline == ["primary.test", "fallback.test"]
+    timeline.clear()
+    followup = True
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", delay)
+
+    expected_provider = "gemini-gemma4-26b" if healthy_fails else "groq"
+    _assert_answer(client, True, "hedge-overload-followup", expected_provider)
+    expected_timeline = ["fallback.test", "healthy finished waiting"]
+    if healthy_fails:
+        expected_timeline.append("primary.test")
+    assert timeline == expected_timeline
 
 
 @pytest.mark.parametrize("stronger", [True, False], ids=["stronger", "same-gemini-pool-and-local"])
