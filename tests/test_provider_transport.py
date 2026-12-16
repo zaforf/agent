@@ -2578,6 +2578,120 @@ def test_startup_hedge_commits_meaningful_secondary_before_tool_dispatch(
         assert "gemini-gemma4-26b" not in agent._provider_cooldowns
 
 
+@pytest.mark.parametrize(
+    "hidden_deltas",
+    [
+        [{"reasoning_content": "Private fixture reasoning."}],
+        [{"content": part} for part in ("<thi", "nking>", "Private fixture reasoning.", "</think", "ing>")],
+    ],
+    ids=["native-reasoning", "split-thinking-tags"],
+)
+@pytest.mark.parametrize("fallback_calls_tool", [False, True], ids=["text", "tool-fragment"])
+def test_startup_hedge_prefers_visible_fallback_over_primary_reasoning(
+    provider_client, monkeypatch, hidden_deltas, fallback_calls_tool,
+):
+    client, install = provider_client
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.05)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 1)
+    fallback_requested = asyncio.Event()
+    primary_closed = asyncio.Event()
+    timeline = []
+
+    class PrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for delta in hidden_deltas:
+                yield _sse_chunk(**delta)
+            yield _sse_chunk(content=" \n\t")
+            try:
+                await asyncio.wait_for(fallback_requested.wait(), timeout=0.3)
+            except TimeoutError:
+                pass
+            else:
+                # Give the fallback's first frame time to arrive while the primary is still thinking.
+                await asyncio.sleep(0.15)
+            yield _sse_chunk(content="Late primary answer.") + b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            timeline.append("close primary")
+            primary_closed.set()
+
+    class FallbackToolStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(tool_calls=[{
+                "index": 0, "id": "lookup-Austin", "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query":'},
+            }])
+            # The fragment must win before the fallback can finish its tool call.
+            await asyncio.wait_for(primary_closed.wait(), timeout=1)
+            yield _sse_chunk(tool_calls=[{"index": 0, "function": {"arguments": '"Austin"}'}}])
+            yield _sse_chunk(finish_reason="tool_calls") + b"data: [DONE]\n\n"
+
+    def search(query):
+        timeline.append(f"search {query}")
+        return "Search result."
+
+    async def summarize(*args):
+        return "Search result."
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(host)
+        headers = {"Content-Type": "text/event-stream"}
+        if host == "primary.test":
+            return httpx.Response(200, headers=headers, stream=PrimaryStream())
+        if not fallback_requested.is_set():
+            fallback_requested.set()
+            if fallback_calls_tool:
+                return httpx.Response(200, headers=headers, stream=FallbackToolStream())
+        return _answer()
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    monkeypatch.setattr(agent, "_summarize_for_history", summarize)
+    install(handler)
+    _assert_answer(client, True, "startup-hedge-visible-fallback", "groq")
+
+    expected = ["primary.test", "fallback.test", "close primary"]
+    if fallback_calls_tool:
+        expected.extend(["search Austin", "fallback.test"])
+    assert timeline == expected
+
+
+def test_startup_hedge_primary_reasoning_satisfies_deadline_when_fallback_fails(provider_client, monkeypatch):
+    client, install = provider_client
+    deadline = 0.3
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.05)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", deadline)
+    timeline = []
+
+    class PrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(reasoning_content="Starting to reason.")
+            await asyncio.sleep(0.75 * deadline)
+            yield _sse_chunk(reasoning_content="Still reasoning.")
+            await asyncio.sleep(0.75 * deadline)
+            timeline.append("reasoning after deadline")
+            yield _sse_chunk(reasoning_content="Finishing reasoning.")
+            yield _sse_chunk(content="Primary answer.") + b"data: [DONE]\n\n"
+
+    class FailedFallbackStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            raise httpx.ReadTimeout("Fallback response body timed out")
+
+        async def aclose(self):
+            timeline.append("close fallback")
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(host)
+        stream = PrimaryStream() if host == "primary.test" else FailedFallbackStream()
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
+
+    install(handler)
+    _assert_answer(client, True, "startup-hedge-reasoning-deadline", "gemini-gemma4-26b", answer="Primary answer.")
+    assert timeline == ["primary.test", "fallback.test", "close fallback", "reasoning after deadline"]
+
+
 def test_startup_hedge_sends_only_primary_request_when_output_starts_before_delay(provider_client, monkeypatch):
     client, install = provider_client
     delay = 0.2
@@ -2704,6 +2818,68 @@ def test_startup_hedge_keeps_primary_when_secondary_has_no_output(provider_clien
         assert agent._provider_cooldowns == {"groq": now + cooldown}
     elif secondary_outcome == "cancelled-while-pending":
         assert agent._provider_cooldowns == {}
+
+
+def test_startup_hedge_repairs_thinking_only_primary_after_fallback_fails(provider_client, monkeypatch):
+    client, install = provider_client
+    session_id = "startup-hedge-thinking-only-repair"
+    thinking = "<thinking>Private fixture reasoning.</thinking>"
+    answer = "Repaired answer."
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.05)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 1)
+    fallback_pending = asyncio.Event()
+    primary_closed = asyncio.Event()
+    timeline = []
+    repair_requests = []
+
+    class ThinkingOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(content=thinking)
+            await asyncio.wait_for(fallback_pending.wait(), timeout=1)
+            timeline.append("primary ends")
+            yield _sse_chunk(finish_reason="stop") + b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            primary_closed.set()
+
+    class FailingFallbackStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            fallback_pending.set()
+            await primary_closed.wait()
+            timeline.append("fallback fails")
+            raise httpx.ReadTimeout("Fallback response body timed out")
+
+    def handler(request):
+        host = request.url.host
+        body = json.loads(request.content)
+        if not body.get("stream"):
+            timeline.append(f"repair {host}")
+            repair_requests.append(body)
+            return httpx.Response(200, json={
+                "id": "repair", "object": "chat.completion", "created": 0, "model": "test",
+                "choices": [{
+                    "index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop",
+                }],
+            })
+        timeline.append(host)
+        stream = ThinkingOnlyStream() if host == "primary.test" else FailingFallbackStream()
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
+
+    install(handler)
+    _assert_answer(client, True, session_id, "gemini-gemma4-26b", answer=answer)
+
+    assert timeline == ["primary.test", "fallback.test", "primary ends", "fallback fails", "repair primary.test"]
+    repair, = repair_requests
+    assert "tools" not in repair and "tool_choice" not in repair
+    assert repair["messages"][-2:] == [
+        {"role": "assistant", "content": thinking},
+        {"role": "user", "content": agent._REPAIR_USER},
+    ]
+    assert db.get_history(session_id) == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": answer},
+    ]
 
 
 def test_stop_during_startup_hedge_loser_close_closes_both_streams(provider_client, monkeypatch):

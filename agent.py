@@ -932,6 +932,13 @@ def _has_native_reasoning(delta) -> bool:
     )
 
 
+def _has_tool_fragment(delta) -> bool:
+    return any(
+        call.function is not None and (call.function.name or call.function.arguments)
+        for call in delta.tool_calls or ()
+    )
+
+
 def _has_model_output(chunk) -> bool:
     if not chunk.choices:
         return False
@@ -940,17 +947,17 @@ def _has_model_output(chunk) -> bool:
         value = getattr(delta, name, None)
         if isinstance(value, str) and value.strip():
             return True
-    return _has_native_reasoning(delta) or any(
-        (call.function is not None and (call.function.name or call.function.arguments))
-        or _google_thought_signature(call)
-        for call in delta.tool_calls or ()
+    return _has_native_reasoning(delta) or _has_tool_fragment(delta) or any(
+        _google_thought_signature(call) for call in delta.tool_calls or ()
     )
+
+
+def _has_terminal_finish(choice) -> bool:
+    return getattr(choice, "finish_reason", None) in ("content_filter", "length")
 
 
 def _ends_startup(chunk) -> bool:
-    return _has_model_output(chunk) or bool(
-        chunk.choices and getattr(chunk.choices[0], "finish_reason", None) in ("content_filter", "length")
-    )
+    return _has_model_output(chunk) or bool(chunk.choices and _has_terminal_finish(chunk.choices[0]))
 
 
 async def _read_first_model_output(iterator, deadline) -> list[ChatCompletionChunk]:
@@ -974,6 +981,39 @@ async def _replay_first_model_output(initial, iterator):
         yield chunk
     async for chunk in iterator:
         yield chunk
+
+
+async def _read_hedge_candidate(iterator, deadline) -> tuple[list[ChatCompletionChunk], bool]:
+    """Let reasoning satisfy the startup deadline without winning the race."""
+    first_output = await _read_first_model_output(iterator, deadline)
+    if not first_output or not _ends_startup(first_output[-1]):
+        return [], False
+
+    buffered = []
+    stripper = _ThinkStripper()
+    tool_mode = False
+    kept_reasoning = False
+    async for chunk in _replay_first_model_output(first_output, iterator):
+        if not chunk.choices:
+            continue
+        choice = chunk.choices[0]
+        delta = choice.delta
+        tool_mode |= bool(delta.tool_calls)
+        visible = delta.content and not tool_mode and stripper.feed(delta.content).strip()
+        refusal = (getattr(delta, "refusal", None) or "").strip()
+        if visible or _has_tool_fragment(delta) or refusal or _has_terminal_finish(choice):
+            buffered.append(chunk)
+            return buffered, True
+        if delta.content or delta.tool_calls:
+            buffered.append(chunk)
+        elif not kept_reasoning and _has_native_reasoning(delta):
+            # One native reasoning marker is enough for the progress UI on replay.
+            buffered.append(chunk)
+            kept_reasoning = True
+    if not tool_mode and any((chunk.choices[0].delta.content or "").strip() for chunk in buffered):
+        # A clean inline thinking-only reply can use the existing repair step.
+        return buffered, False
+    return [], False
 
 
 class _ModelProgress:
@@ -1253,33 +1293,34 @@ class _ProviderRequests:
                 return attempt
         return None
 
-    async def _start_until_output(
+    async def _start_hedge_candidate(
         self, attempt: _ProviderAttempt, opened_streams: list[_ProviderStream],
-    ) -> _ProviderStream | None:
+    ) -> tuple[_ProviderStream | None, bool]:
         opened = await self._request(attempt)
         if opened is None:
-            return None
+            return None, False
         opened_streams.append(opened)
         try:
             iterator = aiter(opened.stream)
-            initial = await _read_first_model_output(iterator, opened.deadline)
-            if not initial or not _ends_startup(initial[-1]):
+            initial, ready = await _read_hedge_candidate(iterator, opened.deadline)
+            if not initial:
                 raise httpx.RemoteProtocolError("The stream ended before an answer or tool call.")
             opened.prefetched = (initial, iterator)
-            return opened
+            return opened, ready
         except (APIError, httpx.TransportError, TimeoutError, ValueError, TypeError, AttributeError) as error:
             self.outcomes[opened.provider] = _provider_error_reason(error)
             _cooldown_provider(opened.provider, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "stream_interrupt")
             log.info("provider=%s interrupted during startup: %s", opened.provider, type(error).__name__)
             await _close_provider_stream(opened.stream)
             opened_streams.remove(opened)
-            return None
+            return None, False
 
     async def _race_startup(self, primary: _ProviderAttempt, delay: float) -> _ProviderStream | None:
         opened_streams: list[_ProviderStream] = []
-        first = asyncio.create_task(self._start_until_output(primary, opened_streams))
+        first = asyncio.create_task(self._start_hedge_candidate(primary, opened_streams))
         tasks = [first]
         winner = None
+        repair_candidate = None
 
         async def close_losers() -> None:
             for task in tasks:
@@ -1295,14 +1336,22 @@ class _ProviderRequests:
             try:
                 await asyncio.wait(tasks, timeout=delay)
                 if not first.done() and (backup := self._independent_fallback(primary)) is not None:
-                    tasks.append(asyncio.create_task(self._start_until_output(backup, opened_streams)))
+                    tasks.append(asyncio.create_task(self._start_hedge_candidate(backup, opened_streams)))
                 pending = set(tasks)
                 while pending and winner is None:
                     done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                     # Iteration order breaks ties in favor of the first provider.
                     for task in tasks:
-                        if task in done and (winner := task.result()) is not None:
+                        if task not in done:
+                            continue
+                        candidate, ready = task.result()
+                        if ready:
+                            winner = candidate
                             break
+                        if candidate is not None and (task is first or repair_candidate is None):
+                            repair_candidate = candidate
+                if winner is None:
+                    winner = repair_candidate
             finally:
                 cleanup = asyncio.create_task(close_losers())
                 try:
