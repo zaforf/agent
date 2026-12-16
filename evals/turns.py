@@ -1,0 +1,273 @@
+"""Measure three complete agent turns with local fixtures and opt-in inference."""
+
+import argparse
+import asyncio
+import json
+import logging
+import math
+import time
+from contextlib import aclosing, suppress
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+DEFAULT_TIMEOUT_SECONDS = 45
+PROMPTS = {
+    "research": (
+        "Use web search and fetch the current official Larkspur API docs. How long should a "
+        "client wait after HTTP 429 if Retry-After is absent? Cite the official page."
+    ),
+    "tutor": "Teach me the retry rule we just found using my usual example format.",
+    "coding": (
+        "Read handler.py and review why this async handler can freeze other requests. "
+        "Sketch a fix that applies the retry rule we found and handles timeout and cancellation. "
+        "Show your proposal in the reply."
+    ),
+}
+
+SOURCE = "https://larkspur.example/docs/retries"
+PREFERENCE = "For tutoring, start with a small timeline in milliseconds, then explain why."
+HANDLER = """async def handler(client):
+    return client.get("/items")  # synchronous HTTP SDK
+"""
+FIXTURE_TOOLS = {
+    "web_search": lambda query, max_results=5: (
+        f"1. Larkspur API Docs · Retry policy\n{SOURCE}\nCurrent guidance for HTTP 429.\n"
+        "2. Old Larkspur discussion\nhttps://larkspur.example/forum/old-retries\n"
+        "A historical post suggests waiting 2 seconds."
+    ),
+    "fetch_url": lambda url, **kwargs: (
+        "Larkspur API Docs · Current retry policy\n"
+        "After HTTP 429, honor Retry-After if present. Otherwise wait at least 7 seconds "
+        "before retrying."
+        if url == SOURCE else "No fixture for that URL."
+    ),
+    "recall": lambda query: PREFERENCE,
+    "workspace_read": lambda path, **kwargs: (
+        HANDLER if path == "handler.py" else "No fixture for that path."
+    ),
+}
+
+
+def _recall_prefetch(query, **kwargs):
+    return [PREFERENCE] if query.startswith(PROMPTS["tutor"]) else []
+
+
+def _prompt_tokens(response):
+    return getattr(getattr(response, "usage", None), "prompt_tokens", None)
+
+
+class _Completions:
+    """Observe usage and safe failure metadata without changing provider requests."""
+
+    def __init__(self, completions):
+        self.completions = completions
+        self.stream = None
+        self.reset()
+
+    def reset(self):
+        self.usage = []
+        self.failure = None
+
+    def record_failure(self, exc):
+        self.failure = {"type": "error", "reason": type(exc).__name__}
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int):
+            self.failure["http_status"] = status
+
+    async def create(self, **kwargs):
+        index = len(self.usage)
+        self.usage.append(None)
+        try:
+            response = await self.completions.create(**kwargs)
+        except Exception as exc:
+            self.record_failure(exc)
+            raise
+        self.failure = None
+        if kwargs.get("stream"):
+            self.stream = response
+            return self.observe_stream(response, index)
+        self.usage[index] = _prompt_tokens(response)
+        return response
+
+    async def observe_stream(self, stream, index):
+        try:
+            async for chunk in stream:
+                tokens = _prompt_tokens(chunk)
+                if tokens is not None:
+                    self.usage[index] = tokens
+                yield chunk
+        except Exception as exc:
+            self.record_failure(exc)
+            raise
+        finally:
+            if self.stream is stream:
+                await self.close_stream()
+
+    async def close_stream(self):
+        if self.stream is None:
+            return
+        close = getattr(self.stream, "close", None) or getattr(self.stream, "aclose", None)
+        if close is not None:
+            with suppress(Exception):
+                await close()
+        self.stream = None
+
+    @property
+    def input_tokens(self):
+        if self.usage and all(tokens is not None for tokens in self.usage):
+            return sum(self.usage)
+        return None
+
+
+async def _measure(events, completions, timeout_seconds):
+    start = time.perf_counter()
+    first_tool = first_text = None
+    calls = []
+    text = []
+    history = None
+    terminal = {"type": "error", "reason": "Stream ended without a terminal event."}
+    known_errors = {
+        "Empty response from model.",
+        "Empty response after repair.",
+        "Reached max tool iterations.",
+    }
+    try:
+        async with asyncio.timeout(timeout_seconds), aclosing(events):
+            async for event in events:
+                kind = event["type"]
+                if kind == "tool_call":
+                    if first_tool is None:
+                        first_tool = time.perf_counter()
+                    name = event["name"]
+                    calls.append({"name": name, "args": event["args"], "allowed": name in FIXTURE_TOOLS})
+                elif kind == "text_chunk":
+                    if first_text is None and event["text"].strip():
+                        first_text = time.perf_counter()
+                    text.append(event["text"])
+                elif kind == "done":
+                    terminal = {"type": "done"}
+                    history = event["turn_messages"]
+                elif kind == "error":
+                    detail = event.get("detail")
+                    terminal = completions.failure or {
+                        "type": "error",
+                        "reason": detail if detail in known_errors else "Agent stream failed.",
+                    }
+    except TimeoutError:
+        terminal = {"type": "error", "reason": "Turn timed out."}
+    except Exception as exc:
+        terminal = completions.failure or {"type": "error", "reason": type(exc).__name__}
+    finally:
+        # The response may arrive before the agent starts iterating over it.
+        await completions.close_stream()
+
+    def elapsed(at):
+        return round((at - start) * 1_000, 1) if at is not None else None
+
+    return {
+        "terminal": terminal,
+        "answer": history[-1]["content"] if history else "".join(text),
+        "tool_calls": calls,
+        "first_tool_ms": elapsed(first_tool),
+        "first_text_ms": elapsed(first_text),
+        "total_ms": elapsed(time.perf_counter()),
+        "input_tokens": completions.input_tokens,
+        "completion_calls": len(completions.usage),
+    }, history
+
+
+async def run_suite(provider_name, *, pause_seconds=0, timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
+    import agent
+    from tools import memory
+
+    selected = next((entry for entry in agent._clients if entry["name"] == provider_name), None)
+    if selected is None:
+        raise ValueError("The selected provider is not configured.")
+    completions = _Completions(selected["client"].chat.completions)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    provider = {**selected, "client": client}
+    results = {
+        "provider": selected["name"],
+        "model": selected["model"],
+        "tool_names": [schema["function"]["name"] for schema in agent.TOOL_SCHEMAS],
+        "tool_schema_count": len(agent.TOOL_SCHEMAS),
+        "pause_seconds": pause_seconds,
+        "timeout_seconds": timeout_seconds,
+        "turns": [],
+    }
+    history = []
+
+    with (
+        patch.object(agent, "_clients", [provider]),
+        patch.object(agent, "_provider_cooldowns", {}),
+        patch.object(agent, "_session_loggers", {}),
+        patch.object(agent, "TOOL_FUNCTIONS", FIXTURE_TOOLS),
+        patch.object(agent, "_summarize_for_history", return_value="Fixture output exceeded the history budget."),
+        patch.object(agent.log, "disabled", True),
+        patch.object(agent.config, "DEBUG_LOGGING", False),
+        patch.object(agent.config, "MEMORY_PREFETCH_ENABLED", True),
+        patch.object(memory, "recall_prefetch", _recall_prefetch),
+    ):
+        for name, prompt in PROMPTS.items():
+            if results["turns"] and pause_seconds:
+                await asyncio.sleep(pause_seconds)
+            completions.reset()
+            events = agent.run_stream(prompt, history)
+            row, turn_messages = await _measure(events, completions, timeout_seconds)
+            results["turns"].append({"id": name, "prompt": prompt, **row})
+            if row["terminal"]["type"] != "done":
+                break
+            history.extend(turn_messages)
+
+    return results
+
+
+async def _live(provider_name, *, pause_seconds, timeout_seconds):
+    import agent
+
+    try:
+        return await run_suite(
+            provider_name, pause_seconds=pause_seconds, timeout_seconds=timeout_seconds
+        )
+    finally:
+        for entry in agent._clients:
+            await entry["client"].close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", required=True, help="Opt in to provider inference")
+    parser.add_argument("--provider", required=True, help="One configured provider name")
+    parser.add_argument(
+        "--pause-seconds", type=float, default=0, help="Wait between completed turns"
+    )
+    parser.add_argument(
+        "--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS,
+        help="Time cap for each turn (default: %(default)s seconds)",
+    )
+    args = parser.parse_args()
+    if not math.isfinite(args.pause_seconds) or args.pause_seconds < 0:
+        parser.error("--pause-seconds must be finite and nonnegative")
+    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be finite and positive")
+
+    # Provider exceptions may echo credentials in their messages.
+    logging.disable(logging.CRITICAL)
+    try:
+        result = asyncio.run(_live(
+            args.provider, pause_seconds=args.pause_seconds, timeout_seconds=args.timeout_seconds
+        ))
+    except ValueError:
+        parser.error("Check the selected provider and its configuration.")
+    except Exception as exc:
+        parser.exit(1, f"Eval setup failed ({type(exc).__name__}).\n")
+
+    result["date"] = date.today().isoformat()
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return int(result["turns"][-1]["terminal"]["type"] != "done")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
