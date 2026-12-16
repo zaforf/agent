@@ -6,12 +6,14 @@ import logging
 import math
 import re
 import time
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
-from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, AsyncStream, RateLimitError
+from openai.types.chat import ChatCompletionChunk
 import config
 from config import PROVIDERS
 from summarizer import summarize_gemma
@@ -880,12 +882,20 @@ def _messages_for_provider(
     ]
 
 
-async def _open_provider_stream(entry: dict, kwargs: dict) -> tuple:
+@dataclass
+class _ProviderStream:
+    stream: AsyncStream[ChatCompletionChunk]
+    provider: str
+    deadline: float | None
+    prefetched: tuple[list[ChatCompletionChunk], AsyncIterator[ChatCompletionChunk]] | None = None
+
+
+async def _open_provider_stream(entry: dict, kwargs: dict) -> _ProviderStream:
     limit = config.PROVIDER_FIRST_OUTPUT_TIMEOUT_S
     deadline = asyncio.get_running_loop().time() + limit if math.isfinite(limit) and limit > 0 else None
     async with asyncio.timeout_at(deadline):
         stream = await entry["client"].chat.completions.create(**kwargs)
-    return stream, entry["name"], deadline
+    return _ProviderStream(stream, entry["name"], deadline)
 
 
 async def _close_provider_stream(stream) -> None:
@@ -910,17 +920,24 @@ def _has_model_output(chunk) -> bool:
     )
 
 
-async def _read_first_model_output(iterator, deadline) -> list:
+def _ends_startup(chunk) -> bool:
+    return _has_model_output(chunk) or bool(
+        chunk.choices and getattr(chunk.choices[0], "finish_reason", None) in ("content_filter", "length")
+    )
+
+
+async def _read_first_model_output(iterator, deadline) -> list[ChatCompletionChunk]:
     """Retain initial text and tool fragments, ignoring protocol-only frames."""
     initial = []
     async with asyncio.timeout_at(deadline):
         async for chunk in iterator:
-            if _has_model_output(chunk):
+            if _ends_startup(chunk):
                 initial.append(chunk)
                 break
             if chunk.choices:
                 choice = chunk.choices[0]
-                if choice.delta.content or choice.delta.tool_calls or getattr(choice, "finish_reason", None):
+                finish = getattr(choice, "finish_reason", None)
+                if choice.delta.content or choice.delta.tool_calls or finish:
                     initial.append(chunk)
     return initial
 
@@ -1047,13 +1064,24 @@ class _ProviderAttempt:
     kwargs: dict | None = None
 
 
+_HOSTED_PROVIDER_POOLS = {
+    "gemini-chat": "gemini",
+    "gemini-chat-fallback": "gemini",
+    "gemini-gemma4-26b": "gemini",
+    "gemini-gemma4-31b": "gemini",
+    "groq": "groq",
+    "cloudflare": "cloudflare",
+    "cerebras": "cerebras",
+}
+
+
 class _ProviderRequests:
     """Outstanding requests for one model step, including pre-output fallbacks."""
 
     def __init__(
         self, messages: list[dict], *, stream: bool, use_tools: bool, quota_retry: _ToolQuotaRetry,
         signatures: dict[int, tuple[str, str]] | None, preferred_provider: str | None,
-        stronger: bool = False,
+        stronger: bool = False, hedge_startup: bool = False,
     ):
         profile, clients = _ordered_clients(messages, stronger=stronger)
         self.log_prefix = "stream " if stream else ""
@@ -1065,6 +1093,12 @@ class _ProviderRequests:
         self.quota_retry = quota_retry
         self.signatures = signatures
         self.outcomes: dict[str, str] = {}
+        delay = config.PROVIDER_STARTUP_HEDGE_DELAY_S
+        limit = config.PROVIDER_FIRST_OUTPUT_TIMEOUT_S
+        self.hedge_delay = (
+            delay if hedge_startup and stream and profile == "responsive"
+            and math.isfinite(limit) and 0 < delay < limit else 0
+        )
 
     def has_available(self) -> bool:
         return self.quota_retry.can_recover() or any(
@@ -1086,7 +1120,7 @@ class _ProviderRequests:
                 kwargs["parallel_tool_calls"] = True
         return kwargs
 
-    async def next_response(self) -> tuple:
+    async def next_response(self) -> tuple | _ProviderStream:
         while True:
             # First attempts have priority. A retry's backoff can elapse while
             # another provider is handling a request, including a stream open.
@@ -1108,41 +1142,128 @@ class _ProviderRequests:
                 if not _provider_available(name):
                     continue
 
-            self.pending.remove(attempt)
-            kwargs = attempt.kwargs if attempt.kwargs is not None else self._kwargs(entry)
+            hedge_delay, self.hedge_delay = self.hedge_delay, 0
+            if hedge_delay and self._independent_fallback(attempt) is not None:
+                response = await self._race_startup(attempt, hedge_delay)
+            else:
+                response = await self._request(attempt)
+            if response is not None:
+                return response
+
+    def _independent_fallback(self, primary: _ProviderAttempt) -> _ProviderAttempt | None:
+        pool = _HOSTED_PROVIDER_POOLS.get(primary.entry["name"])
+        if pool is None:
+            return None
+        for attempt in self.pending:
+            name = attempt.entry["name"]
+            other_pool = _HOSTED_PROVIDER_POOLS.get(name)
+            if other_pool and other_pool != pool and attempt.number == 1 and _provider_available(name):
+                return attempt
+        return None
+
+    async def _start_until_output(
+        self, attempt: _ProviderAttempt, opened_streams: list[_ProviderStream],
+    ) -> _ProviderStream | None:
+        opened = await self._request(attempt)
+        if opened is None:
+            return None
+        opened_streams.append(opened)
+        try:
+            iterator = aiter(opened.stream)
+            initial = await _read_first_model_output(iterator, opened.deadline)
+            if not initial or not _ends_startup(initial[-1]):
+                raise httpx.RemoteProtocolError("The stream ended before an answer or tool call.")
+            opened.prefetched = (initial, iterator)
+            return opened
+        except (APIError, httpx.TransportError, TimeoutError, ValueError, TypeError, AttributeError) as error:
+            self.outcomes[opened.provider] = _provider_error_reason(error)
+            _cooldown_provider(opened.provider, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "stream_interrupt")
+            log.info("provider=%s interrupted during startup: %s", opened.provider, type(error).__name__)
+            await _close_provider_stream(opened.stream)
+            opened_streams.remove(opened)
+            return None
+
+    async def _race_startup(self, primary: _ProviderAttempt, delay: float) -> _ProviderStream | None:
+        opened_streams: list[_ProviderStream] = []
+        first = asyncio.create_task(self._start_until_output(primary, opened_streams))
+        tasks = [first]
+        winner = None
+
+        async def close_losers() -> None:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            # The SDK can close its response while handling cancellation.
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for opened in opened_streams:
+                if opened is not winner:
+                    await _close_provider_stream(opened.stream)
+
+        try:
             try:
-                if self.stream:
-                    return await _open_provider_stream(entry, kwargs)
-                return await entry["client"].chat.completions.create(**kwargs), name
-            except RateLimitError as e:
-                self.outcomes[name] = _provider_error_reason(e)
-                self.quota_retry.record(entry, kwargs, e, self.outcomes[name])
-                log.warning("%sprovider=%s rate limited; skipping to next provider: %s", self.log_prefix, name, e)
-            except (APITimeoutError, TimeoutError) as e:
-                self.outcomes[name] = "timeout"
-                _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout")
-                log.warning("%sprovider=%s request timed out: %s", self.log_prefix, name, e.__cause__ or e)
-            except APIError as e:
-                self.outcomes[name] = _provider_error_reason(e)
-                if _is_transient_provider_error(e):
-                    log.warning("%sprovider=%s attempt=%d retryable error: %s", self.log_prefix, name, attempt.number, e)
-                    if attempt.number < 3:
-                        ready_at = time.monotonic() + 2 ** (attempt.number - 1)
-                        self.pending.append(_ProviderAttempt(entry, attempt.number + 1, ready_at, attempt.compacted, kwargs))
-                elif _is_input_too_large(e) and not attempt.compacted and attempt.number < 3:
-                    kwargs["messages"] = _messages_for_provider(
-                        _compact_messages(self.messages, from_saved_tools=self.stream and not self.use_tools),
-                        name, self.signatures,
-                    )
-                    log.warning("%sprovider=%s input too large; retrying with active-turn context: %s", self.log_prefix, name, e)
-                    self.pending.insert(0, _ProviderAttempt(entry, attempt.number + 1, compacted=True, kwargs=kwargs))
-                else:
-                    if getattr(e, "status_code", None) in (402, 403, 404):
-                        _cooldown_provider(name, config.PROVIDER_API_ERROR_COOLDOWN_S, f"http_{e.status_code}")
-                    log.warning("%sprovider=%s attempt=%d api error (skipping): %s", self.log_prefix, name, attempt.number, e)
-            except Exception as e:
-                self.outcomes[name] = "failed"
-                log.warning("%sprovider=%s attempt=%d unexpected error (skipping): %s", self.log_prefix, name, attempt.number, e)
+                await asyncio.wait(tasks, timeout=delay)
+                if not first.done() and (backup := self._independent_fallback(primary)) is not None:
+                    tasks.append(asyncio.create_task(self._start_until_output(backup, opened_streams)))
+                pending = set(tasks)
+                while pending and winner is None:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    # Iteration order breaks ties in favor of the first provider.
+                    for task in tasks:
+                        if task in done and (winner := task.result()) is not None:
+                            break
+            finally:
+                cleanup = asyncio.create_task(close_losers())
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    # Stop still waits for closing streams already being drained.
+                    await asyncio.shield(cleanup)
+                    raise
+        except BaseException:
+            if winner is not None:
+                await _close_provider_stream(winner.stream)
+            raise
+        return winner
+
+    async def _request(self, attempt: _ProviderAttempt) -> tuple | _ProviderStream | None:
+        self.pending.remove(attempt)
+        entry = attempt.entry
+        name = entry["name"]
+        kwargs = attempt.kwargs if attempt.kwargs is not None else self._kwargs(entry)
+        try:
+            if self.stream:
+                return await _open_provider_stream(entry, kwargs)
+            return await entry["client"].chat.completions.create(**kwargs), name
+        except RateLimitError as e:
+            self.outcomes[name] = _provider_error_reason(e)
+            self.quota_retry.record(entry, kwargs, e, self.outcomes[name])
+            log.warning("%sprovider=%s rate limited; skipping to next provider: %s", self.log_prefix, name, e)
+        except (APITimeoutError, TimeoutError) as e:
+            self.outcomes[name] = "timeout"
+            _cooldown_provider(name, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout")
+            log.warning("%sprovider=%s request timed out: %s", self.log_prefix, name, e.__cause__ or e)
+        except APIError as e:
+            self.outcomes[name] = _provider_error_reason(e)
+            if _is_transient_provider_error(e):
+                log.warning("%sprovider=%s attempt=%d retryable error: %s", self.log_prefix, name, attempt.number, e)
+                if attempt.number < 3:
+                    ready_at = time.monotonic() + 2 ** (attempt.number - 1)
+                    self.pending.append(_ProviderAttempt(entry, attempt.number + 1, ready_at, attempt.compacted, kwargs))
+            elif _is_input_too_large(e) and not attempt.compacted and attempt.number < 3:
+                kwargs["messages"] = _messages_for_provider(
+                    _compact_messages(self.messages, from_saved_tools=self.stream and not self.use_tools),
+                    name, self.signatures,
+                )
+                log.warning("%sprovider=%s input too large; retrying with active-turn context: %s", self.log_prefix, name, e)
+                self.pending.insert(0, _ProviderAttempt(entry, attempt.number + 1, compacted=True, kwargs=kwargs))
+            else:
+                if getattr(e, "status_code", None) in (402, 403, 404):
+                    _cooldown_provider(name, config.PROVIDER_API_ERROR_COOLDOWN_S, f"http_{e.status_code}")
+                log.warning("%sprovider=%s attempt=%d api error (skipping): %s", self.log_prefix, name, attempt.number, e)
+        except Exception as e:
+            self.outcomes[name] = "failed"
+            log.warning("%sprovider=%s attempt=%d unexpected error (skipping): %s", self.log_prefix, name, attempt.number, e)
+        return None
 
 
 async def _call(
@@ -1618,19 +1739,22 @@ async def run_stream(
                 requests = _ProviderRequests(
                     messages, stream=True, use_tools=not from_saved_tools, quota_retry=quota_retry,
                     signatures=signatures, preferred_provider=preferred_provider, stronger=stronger,
+                    hedge_startup=iteration == 0 and not from_saved_tools,
                 )
             stream_task = asyncio.create_task(requests.next_response())
             wait_started = time.monotonic()
             try:
                 async for event in _provider_wait_updates(stream_task, wait_started, quota_retry):
                     yield event
-                stream, provider, deadline = stream_task.result()
+                opened = stream_task.result()
+                stream, provider = opened.stream, opened.provider
             except BaseException:
                 if not stream_task.done():
-                    stream_task.cancel()
+                    if not stream_task.cancelling():
+                        stream_task.cancel()
                 with suppress(BaseException):
-                    orphaned, _, _ = await stream_task
-                    await _close_provider_stream(orphaned)
+                    orphaned = await stream_task
+                    await _close_provider_stream(orphaned.stream)
                 raise
             provider_used    = provider
             log.info("turn[%d]  provider=%s", iteration, provider)
@@ -1639,17 +1763,20 @@ async def run_stream(
             stripper        = _ThinkStripper()
             tool_mode       = False   # once True, suppress text forwarding
 
-            iterator = aiter(stream)
-            first_output_task = asyncio.create_task(_read_first_model_output(iterator, deadline))
-            try:
-                async for event in _provider_wait_updates(first_output_task, wait_started, quota_retry):
-                    yield event
-                initial = first_output_task.result()
-            finally:
-                if not first_output_task.done():
-                    first_output_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await first_output_task
+            if opened.prefetched is not None:
+                initial, iterator = opened.prefetched
+            else:
+                iterator = aiter(stream)
+                first_output_task = asyncio.create_task(_read_first_model_output(iterator, opened.deadline))
+                try:
+                    async for event in _provider_wait_updates(first_output_task, wait_started, quota_retry):
+                        yield event
+                    initial = first_output_task.result()
+                finally:
+                    if not first_output_task.done():
+                        first_output_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await first_output_task
 
             async for chunk in _replay_first_model_output(initial, iterator):
                 if not chunk.choices:

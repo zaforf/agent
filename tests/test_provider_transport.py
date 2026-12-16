@@ -163,6 +163,7 @@ def provider_client(monkeypatch, tmp_db):
     monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
     monkeypatch.setattr(agent.config, "PROVIDER_RATE_LIMIT_COOLDOWN_S", 60)
     monkeypatch.setattr(agent.config, "PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", 10)
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0, raising=False)
     monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
     monkeypatch.setattr(agent.config, "TELEGRAM_BOT_TOKEN", "")
     monkeypatch.setattr(main, "_cache", {})
@@ -1710,7 +1711,7 @@ def test_stream_tries_remaining_fallback_before_retrying_setup_failure(
 
 @pytest.mark.parametrize(
     ("deadline", "provider", "answer"),
-    [(0.15, "groq", "Fallback answer."), (0, "gemini-gemma4-26b", "Primary answer.")],
+    [(0.4, "groq", "Fallback answer."), (0, "gemini-gemma4-26b", "Primary answer.")],
     ids=["enabled", "disabled"],
 )
 def test_first_output_deadline_includes_request_opening(provider_client, monkeypatch, deadline, provider, answer):
@@ -1718,18 +1719,18 @@ def test_first_output_deadline_includes_request_opening(provider_client, monkeyp
     timeline = []
     monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", deadline, raising=False)
 
-    # Each 100 ms wait fits the 150 ms budget on its own.
+    # Each 250 ms wait fits the 400 ms budget on its own, even when SDK setup runs first.
     class DelayedStream(httpx.AsyncByteStream):
         async def __aiter__(self):
             timeline.append("primary body read")
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.25)
             timeline.append("primary output ready")
             yield _sse_chunk(content="Primary answer.")
 
     async def handler(request):
         timeline.append(request.url.host)
         if request.url.host == "primary.test":
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.25)
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=DelayedStream())
         return _answer()
 
@@ -1861,31 +1862,285 @@ def test_first_output_deadline_stops_at_meaningful_delta(provider_client, monkey
     assert events[-1]["provider"] == "gemini-gemma4-26b"
 
 
-def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_client, monkeypatch):
+@pytest.mark.parametrize("primary_finishes", [False, True], ids=["stalled", "role-only-end"])
+def test_startup_hedge_commits_meaningful_secondary_before_tool_dispatch(
+    provider_client, monkeypatch, primary_finishes
+):
+    client, install = provider_client
+    delay, deadline = 0.05, 1.0
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", delay, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", deadline)
+    secondary_requested = asyncio.Event()
+    primary_closed = asyncio.Event()
+    timeline = []
+    request_times = []
+
+    class PrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            if primary_finishes:
+                await secondary_requested.wait()
+                yield b"data: [DONE]\n\n"
+            else:
+                await asyncio.Future()
+
+        async def aclose(self):
+            timeline.append("close primary")
+            primary_closed.set()
+
+    def search(query):
+        timeline.append(f"search {query}")
+        return "Search result."
+
+    async def handler(request):
+        host = request.url.host
+        timeline.append(host)
+        request_times.append(time.monotonic())
+        if host == "primary.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=PrimaryStream())
+        if host == "fallback.test" and not secondary_requested.is_set():
+            secondary_requested.set()
+            if primary_finishes:
+                # The empty primary reaches EOF before the secondary has any output.
+                await primary_closed.wait()
+            return _lookup(stream=True)
+        return _answer()
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, include_cerebras=True)
+    _assert_answer(client, True, "startup-hedge-secondary", "groq")
+
+    assert timeline == ["primary.test", "fallback.test", "close primary", "search Austin", "fallback.test"]
+    assert request_times[1] - request_times[0] < deadline / 2
+    if not primary_finishes:
+        assert "gemini-gemma4-26b" not in agent._provider_cooldowns
+
+
+def test_startup_hedge_sends_only_primary_request_when_output_starts_before_delay(provider_client, monkeypatch):
+    client, install = provider_client
+    delay = 0.2
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", delay, raising=False)
+    requests = []
+
+    class StartedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(content="Primary ")
+            # The stream stays open beyond the hedge delay after its first text.
+            await asyncio.sleep(1.5 * delay)
+            yield _sse_chunk(content="answer.") + b"data: [DONE]\n\n"
+
+    def handler(request):
+        requests.append(request.url.host)
+        if request.url.host == "primary.test":
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=StartedStream())
+        return _answer()
+
+    install(handler)
+    events = _stream_turn(client, "startup-hedge-primary")
+
+    assert requests == ["primary.test"]
+    assert "".join(event["text"] for event in events if event["type"] == "text_chunk") == "Primary answer."
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "gemini-gemma4-26b"
+
+
+@pytest.mark.parametrize("stronger", [True, False], ids=["stronger", "same-gemini-pool-and-local"])
+def test_startup_hedge_skips_ineligible_turn_or_alternatives(
+    provider_client, load_configured_providers, monkeypatch, stronger
+):
+    client, install = provider_client
+    delay = 0.05
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", delay, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 1)
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-gemma4-31b")
+    if stronger:
+        providers = load_configured_providers()
+        primary = "gemini-gemma4-31b"
+    else:
+        providers = load_configured_providers(**_LOCAL_ENV, GROQ_API_KEY=None, CEREBRAS_API_KEY=None)
+        primary = "gemini-gemma4-26b"
+    primary_model = next(entry["model"] for entry in providers if entry["name"] == primary)
+    requested_models = []
+
+    class SlowPrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            await asyncio.sleep(3 * delay)
+            yield _sse_chunk(content="Primary answer.") + b"data: [DONE]\n\n"
+
+    def handler(request):
+        model = json.loads(request.content)["model"]
+        requested_models.append(model)
+        if model == primary_model:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=SlowPrimaryStream())
+        return _answer()
+
+    install(handler, providers=providers)
+    events = _stream_turn(client, "startup-hedge-ineligible", stronger=stronger)
+
+    assert requested_models == [primary_model]
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Primary answer."]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == primary
+
+
+@pytest.mark.parametrize("secondary_outcome", ["body-timeout", "malformed-json", "cancelled-while-pending"])
+def test_startup_hedge_keeps_primary_when_secondary_has_no_output(provider_client, monkeypatch, secondary_outcome):
+    client, install = provider_client
+    now, cooldown = 100.0, 7.0
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.05, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 1)
+    monkeypatch.setattr(agent.config, "PROVIDER_STREAM_INTERRUPT_COOLDOWN_S", cooldown)
+    monkeypatch.setattr(agent, "time", SimpleNamespace(monotonic=lambda: now))
+    secondary_waiting = asyncio.Event()
+    secondary_closed = asyncio.Event()
+    requests = []
+
+    class PrimaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            if secondary_outcome == "malformed-json":
+                await secondary_closed.wait()
+            else:
+                await secondary_waiting.wait()
+            yield _sse_chunk(content="Primary answer.") + b"data: [DONE]\n\n"
+
+    class SecondaryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            secondary_waiting.set()
+            if secondary_outcome == "body-timeout":
+                raise httpx.ReadTimeout("Secondary response body timed out")
+            if secondary_outcome == "malformed-json":
+                yield b"data: {invalid JSON}\n\n"
+            else:
+                await asyncio.Future()
+
+        async def aclose(self):
+            secondary_closed.set()
+
+    def handler(request):
+        host = request.url.host
+        requests.append(host)
+        if host == "primary.test":
+            stream = PrimaryStream()
+        elif host == "fallback.test":
+            stream = SecondaryStream()
+        else:
+            return _answer()
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
+
+    install(handler, include_cerebras=True)
+    events = _stream_turn(client, "startup-hedge-secondary-failure")
+
+    assert requests == ["primary.test", "fallback.test"]
+    assert secondary_closed.is_set()
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Primary answer."]
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "gemini-gemma4-26b"
+    if secondary_outcome == "body-timeout":
+        assert agent._provider_cooldowns == {"groq": now + cooldown}
+    elif secondary_outcome == "cancelled-while-pending":
+        assert agent._provider_cooldowns == {}
+
+
+def test_stop_during_startup_hedge_loser_close_closes_both_streams(provider_client, monkeypatch):
+    client, install = provider_client
+    session_id = "stop-during-hedge-close"
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.05)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 3)
+    loser_waiting = asyncio.Event()
+    loser_closing = asyncio.Event()
+    release_close = asyncio.Event()
+    loser_closed = asyncio.Event()
+    winner_closed = asyncio.Event()
+
+    class WinnerStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            await loser_waiting.wait()
+            yield _sse_chunk(content="This answer must stay buffered.")
+            await asyncio.Future()
+
+        async def aclose(self):
+            winner_closed.set()
+
+    class LoserStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            loser_waiting.set()
+            await asyncio.Future()
+
+        async def aclose(self):
+            loser_closing.set()
+            await release_close.wait()
+            loser_closed.set()
+
+    def handler(request):
+        stream = WinnerStream() if request.url.host == "primary.test" else LoserStream()
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+            turn = asyncio.create_task(api.post("/chat/stream", json={"message": "hello", "session_id": session_id}))
+            try:
+                await asyncio.wait_for(loser_closing.wait(), timeout=1)
+                assert not loser_closed.is_set()
+                cancel = await api.post("/chat/stream/cancel", json={"session_id": session_id})
+                assert cancel.status_code == 200
+                assert cancel.json() == {"cancelled": True}
+                # Let cancellation reach the blocked close before releasing it.
+                await asyncio.wait({turn}, timeout=0.05)
+            finally:
+                release_close.set()
+                response = await asyncio.wait_for(turn, timeout=1)
+
+        assert loser_closed.is_set()
+        assert winner_closed.is_set()
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert events[-1]["type"] == "cancelled"
+        assert not {"text_chunk", "tool_call", "tool_result", "done"}.intersection(event["type"] for event in events)
+        assert db.get_history(session_id) == []
+
+    install(handler)
+    client.portal.call(scenario)
+
+
+@pytest.mark.parametrize("hedged", [False, True], ids=["single-stream", "startup-hedge"])
+def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_client, monkeypatch, hedged):
     client, install = provider_client
     requests = []
     session_id = "stop-before-first-output"
     monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 3, raising=False)
     monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.01)
-    body_waiting = asyncio.Event()
+    if hedged:
+        monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 0.05, raising=False)
+    expected_hosts = ["primary.test", "fallback.test"] if hedged else ["primary.test"]
+    body_waiting = {host: asyncio.Event() for host in expected_hosts}
     release_body = asyncio.Event()
-    closed = asyncio.Event()
+    closed = {host: asyncio.Event() for host in expected_hosts}
 
     class MetadataStream(httpx.AsyncByteStream):
+        def __init__(self, host):
+            self.host = host
+
         async def __aiter__(self):
             yield b": keep-alive\n\n"
             yield _sse_chunk(role="assistant")
-            body_waiting.set()
+            body_waiting[self.host].set()
             await asyncio.wait_for(release_body.wait(), timeout=4)
             yield b"data: [DONE]\n\n"
 
         async def aclose(self):
-            closed.set()
+            closed[self.host].set()
 
     def handler(request):
-        requests.append(request.url.host)
-        if request.url.host == "primary.test":
-            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=MetadataStream())
+        host = request.url.host
+        requests.append(host)
+        if host in body_waiting:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=MetadataStream(host))
         return _answer()
 
     async def scenario():
@@ -1895,7 +2150,7 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
         async def observe_app(scope, receive, send):
             async def observe_send(message):
                 body = message.get("body", b"")
-                if body_waiting.is_set() and body.startswith(b"data: "):
+                if body_waiting["primary.test"].is_set() and body.startswith(b"data: "):
                     event = json.loads(body[6:])
                     if event.get("stage") == "waiting":
                         waiting_events.append(event)
@@ -1909,13 +2164,14 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
             turn = asyncio.create_task(api.post("/chat/stream", json={"message": "hello", "session_id": session_id}))
             try:
-                await asyncio.wait_for(progress.wait(), timeout=1)
-                assert not closed.is_set()
+                ready = asyncio.gather(progress.wait(), *(event.wait() for event in body_waiting.values()))
+                await asyncio.wait_for(ready, timeout=1)
+                assert not any(event.is_set() for event in closed.values())
                 cancel = await asyncio.wait_for(api.post("/chat/stream/cancel", json={"session_id": session_id}), timeout=1)
                 assert cancel.status_code == 200
                 assert cancel.json() == {"cancelled": True}
                 response = await asyncio.wait_for(turn, timeout=1)
-                assert closed.is_set()
+                assert all(event.is_set() for event in closed.values())
             finally:
                 release_body.set()
                 if not turn.done():
@@ -1924,8 +2180,9 @@ def test_stop_closes_stream_while_waiting_after_provider_metadata(provider_clien
         assert response.status_code == 200
         events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
         assert events[-1]["type"] == "cancelled"
+        assert not {"text_chunk", "tool_call", "tool_result", "done"}.intersection(event["type"] for event in events)
         assert db.get_history(session_id) == []
 
     install(handler)
     client.portal.call(scenario)
-    assert requests == ["primary.test"]
+    assert requests == expected_hosts

@@ -770,7 +770,7 @@ def test_streaming_reports_provider_wait(monkeypatch, tmp_system_prompt, provide
         async def stream():
             yield text_chunk("ready")
 
-        return stream(), entry["name"], None
+        return agent._ProviderStream(stream(), entry["name"], None)
 
     monkeypatch.setattr(agent, "_open_provider_stream", delayed_open)
     monkeypatch.setattr(agent.config, "PROVIDER_WAIT_STATUS_INTERVAL_S", 0.005, raising=False)
