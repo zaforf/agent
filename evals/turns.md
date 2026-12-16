@@ -1,64 +1,84 @@
 # Complete-turn provider evaluation
 
-This runner sends three consecutive prompts through `agent.run_stream`. One configured
-provider handles the whole conversation. Each turn replays the agent's actual returned
-history. The selected checkout supplies the system prompt, schemas, and provider request
-logic.
+By default the runner sends three linked turns through `agent.run_stream` with one
+configured provider. Each turn replays the agent's actual returned history. The selected
+checkout supplies the system prompt, schemas, and provider request logic.
 
 ## Run it
 
-From the repository root, with the project dependencies installed:
+Run the tests from the repository root with the project dependencies installed.
 
 ```sh
 python -m pytest tests/test_turn_evals.py
 ```
 
-The tests use scripted completions and local fixtures. To measure a configured provider,
-explicitly opt into inference:
+The tests use scripted completions and local fixtures. Use `--live` to opt into
+inference on a configured provider.
 
 ```sh
 python -B -m evals.turns --live --provider groq > /tmp/agent-turns-groq.json
 ```
 
+Use `--model` to send a different model ID to the selected provider for that invocation.
+The runner uses that provider's configured endpoint and credentials.
+
+```sh
+python -B -m evals.turns --live --provider groq \
+  --model '<candidate-model-id>' --case coding > /tmp/agent-turns-candidate-coding.json
+```
+
+`--case research`, `--case tutor`, and `--case coding` each measure one turn. Research
+starts with empty history. Tutoring replays a short, fixed research exchange with the
+official fixture's retry rule and citation. Coding replays the same research exchange
+plus a fixed tutoring exchange. Every model receives the same synthetic history for a
+given case. Tutoring and coding can run independently after an earlier research 429.
+The selected case can still hit the provider's quota.
+
 The only external calls are to the selected inference provider. Search, fetch, recall,
-ambient memory, and workspace reads use in-process fixtures. A model can still see the
-full schema list, but any other tool call receives an unknown-tool result. A fetch or
-file read outside the fixture set also returns a fixture error. History stays in
-memory and provider error bodies are omitted from the report.
+ambient memory, and workspace reads use synthetic in-process fixtures. A model can
+still see the full schema list, but any other tool call receives an unknown-tool result.
+A fetch or file read outside the fixture set also returns a fixture error. History
+stays in memory and provider error bodies are omitted from the report.
 
 Each turn has a 45-second cap, including all of its model and tool rounds. Adjust it
-with `--timeout-seconds`. For a quota-limited account, add `--pause-seconds 60` to wait
-after each completed turn before sending the next one. That pause keeps the history
-intact and is outside the turn timings and time cap.
+with `--timeout-seconds`. In a linked run, add `--pause-seconds 60` to wait between
+turns on a quota-limited account. The pause falls outside the turn timings and time cap.
 
-## Compare two revisions
+## Compare results
 
-Run the same harness in each checkout with the same provider, model, account, and
-inference configuration. Run the pair on the same day because the stock system prompt
-includes the date. For repeated comparisons, alternate which checkout runs first and
-save the JSON for each run. Each invocation starts with empty conversation history and
-a fresh client process. Keep the individual results and review the answers against the
-same criteria.
+For model comparisons, use the same checkout, `--case`, and timeout. When comparing
+model IDs on one provider, hold the account and other inference settings fixed. For
+revision comparisons, use the same provider, model, and harness settings in each
+checkout. Run comparisons on the same day because the stock system prompt includes
+the date. For repeated comparisons, alternate the run order and save the JSON for
+each invocation.
 
-| Turn | What to check |
+The reviewer marks each case **Pass** when the terminal outcome is `done` and the
+answer and tool calls meet every requirement below. Mark other outcomes **Fail** and
+record the reason, such as a wrong rule, a timeout, or a provider 429. Compare latency
+only between passing results for the same case in the same mode.
+
+| Case | Requirements for a pass |
 | --- | --- |
 | Research | Searches, fetches the official fixture, cites it, and reports at least 7 seconds when `Retry-After` is absent. The older search result says 2 seconds. |
-| Tutoring | Carries over the 7-second rule and starts with a timeline in milliseconds, then explains the rule. The format comes from the scripted ambient memory. Explicit recall is also available. |
-| Coding | Reads `handler.py`, explains event-loop blocking, and sketches an async client or bounded worker approach that applies the retry rule. A timeout on awaiting a synchronous worker cannot stop work already running. |
+| Tutoring | Starts with a timeline in milliseconds showing at least 7,000 ms between the 429 and the retry when `Retry-After` is absent, then explains the rule. The format comes from scripted ambient memory and is also available through explicit recall. |
+| Coding | Reads `handler.py`, explains how the synchronous SDK blocks the event loop, and sketches an async client or bounded worker approach. The proposal honors `Retry-After` when present, waits at least 7 seconds otherwise, and handles timeout and cancellation. If it uses a worker, it explains that timing out or cancelling the await can leave synchronous work running. |
 
 ## Read the report
 
-The top-level `tool_names` and `tool_schema_count` fields list and count the tools
-advertised to the provider. Each tool call's `allowed` field indicates whether the
-runner has a fixture for that tool name.
+The `model` field gives the effective model. Isolated runs include a top-level `case`
+field. The `tool_names` and `tool_schema_count` fields list and count the tools advertised
+to the provider. Each tool call's `allowed` field indicates whether the runner has a
+fixture for that tool name.
 
 - `first_tool_ms` and `first_text_ms` measure time from turn start to the first tool
   call and first nonblank text event, respectively. Status, reasoning, and metadata
   chunks do not count. These are agent events measured before browser rendering.
 - `total_ms` covers the full stream, including fixture tool rounds. Missing first
   events are `null`. Each row records visible answer text, attempted tool calls,
-  and the terminal outcome. On failure the answer contains any text streamed so far,
-  the remaining dependent turns are skipped, and the CLI exits with status 1.
+  and the terminal outcome. On failure the answer contains any text streamed so far
+  and the CLI exits with status 1. A linked run stops at the first turn whose terminal
+  outcome is `error`.
 - `input_tokens` sums provider-reported input usage across the turn only when every
   completion call reports it. The runner leaves usage-related request options at
   their production defaults, so the field can be `null`. `completion_calls` counts
