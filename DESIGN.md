@@ -45,6 +45,8 @@ If the stream connection fails before any model text or tool-call fragments arri
 
 `AGENT_PROVIDER_MODE` defaults to **`responsive`**: every request tries Gemma 4 26B first, then Groq, Gemma 4 31B, and Cerebras. This is intentionally a simple, low-latency prototype policy with no prompt classification; provider fallback happens only on errors or cooldowns. Set it to **`quality`** to use the older conservative policy: deep/ambiguous requests retain the 31B-first chain, while only obvious fast/current/inspection requests use the explicit faster-first order. `AGENT_PROVIDER_ROUTING_ENABLED` controls that heuristic only in `quality` mode.
 
+Set `GEMINI_CHAT_MODEL` to try a specific model, such as `gemini-4-hydrogen`, first in either mode. It uses `GEMINI_API_KEY` and falls through to the existing chain. The setting defaults to empty and affects chat only.
+
 If a provider rejects a request specifically because its input is too large, the adapter retries that provider once with a compact system prompt and only the active user turn (plus ambient memory and live tool results). This preserves the current task while dropping older replay history; ordinary requests retain the full prompt and history.
 
 | Priority | Name | Model | Notes |
@@ -101,6 +103,8 @@ Both `/chat` (non-streaming) and `/chat/stream` (SSE streaming) share the same l
 ```
 
 **Streaming tool-call accumulation (`run_stream`):** Some OpenAI-compatible providers (notably Gemini) may reuse the same per-chunk `index` while streaming several different tools in parallel. The server **splits** consecutive distinct **registered** tool names into separate slots and routes `function.arguments` deltas to the matching `tool_call_id` when present, otherwise to the same-index slot whose accumulated arguments are not yet valid JSON — avoiding concatenated names like `workspace_readworkspace_grep` and merged argument blobs across tools.
+
+Some Gemini models return an opaque thought signature alongside a native tool call. Both chat paths send it back with that call when the same model client continues the turn. The signature stays out of persisted history, tool arguments, and other providers' requests.
 
 **Critical invariant (precise):** For each tool-result message, **every** LLM call in the **same user turn** that runs **after** that message was appended sees the **full, unsummarized** text. In-place summary swaps run **only** when the turn is finishing (no more tool rounds in step 3, or step 4) — **not** between tool iterations. Therefore:
 
