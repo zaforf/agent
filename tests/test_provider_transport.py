@@ -2293,6 +2293,92 @@ def test_stream_idle_timeout_recovers_or_preserves_partial(
     assert closed == [True]
 
 
+def _groq_stream_error(**first_delta):
+    error = {"error": {"message": "Internal server error", "code": "internal_server_error"}}
+    return httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        content=_sse_chunk(**first_delta) + f"data: {json.dumps(error)}\n\n".encode(),
+    )
+
+
+def test_groq_embedded_stream_error_falls_through_before_visible_output(provider_client):
+    client, install = provider_client
+    requests = []
+
+    def handler(request):
+        requests.append(request.url.host)
+        if request.url.host == "fallback.test":
+            return _groq_stream_error(role="assistant")
+        return _answer()
+
+    install(handler, include_cerebras=True)
+    agent._provider_cooldowns["gemini-gemma4-26b"] = agent.time.monotonic() + 60
+
+    _assert_answer(client, True, "groq-embedded-stream-error", "cerebras")
+    assert requests == ["fallback.test", "cerebras.test"]
+
+
+def test_groq_embedded_stream_error_falls_through_with_completed_tool_result(provider_client, quota_timeline):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    request_messages = []
+
+    def handler(request):
+        host = request.url.host
+        timeline.append(("request", host))
+        request_messages.append(json.loads(request.content)["messages"])
+        if host == "fallback.test":
+            if len(request_messages) == 1:
+                return _lookup(stream=True)
+            return _groq_stream_error(role="assistant")
+        return _answer()
+
+    install(handler, include_cerebras=True)
+    agent._provider_cooldowns["gemini-gemma4-26b"] = agent.time.monotonic() + 60
+
+    events = _stream_turn(client, "groq-embedded-stream-error-after-tool")
+    assert events[-1]["type"] == "done", events[-1]
+    assert events[-1]["provider"] == "cerebras"
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    assert timeline == [
+        ("request", "fallback.test"), ("tool", "Austin"),
+        ("request", "fallback.test"), ("request", "cerebras.test"),
+    ]
+    assert [event["type"] for event in events if event["type"] in {"tool_call", "tool_result"}] == [
+        "tool_call", "tool_result",
+    ]
+    assert request_messages[2] == request_messages[1]
+    assert request_messages[2][-1] == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin",
+        "content": "Search results for Austin.",
+    }
+
+
+def test_groq_embedded_stream_error_preserves_partial_without_fallback(provider_client):
+    client, install = provider_client
+    requests = []
+    partial = "Partial answer."
+    session_id = "groq-embedded-stream-error-partial"
+
+    def handler(request):
+        requests.append(request.url.host)
+        if request.url.host == "fallback.test":
+            return _groq_stream_error(content=partial)
+        return _answer()
+
+    install(handler, include_cerebras=True)
+    agent._provider_cooldowns["gemini-gemma4-26b"] = agent.time.monotonic() + 60
+
+    events = _stream_turn(client, session_id)
+    assert requests == ["fallback.test"]
+    assert [event["text"] for event in events if event["type"] == "text_chunk"] == [partial]
+    assert events[-1]["type"] == "error", events[-1]
+    saved = db.get_history(session_id)[-1]
+    assert saved.get("_failed") is True
+    assert saved["content"] == f"{partial}\n\n**Error:** {events[-1]['detail']}"
+
+
 def test_stream_revisits_provider_whose_cooldown_expires_during_fallback(provider_client, quota_timeline):
     client, install = provider_client
     timeline, advance = quota_timeline

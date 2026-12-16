@@ -2200,7 +2200,8 @@ async def run_stream(
         except asyncio.CancelledError:
             raise
         except (APIError, httpx.TransportError, TimeoutError) as e:
-            # Body reads run outside the SDK's request retry loop and can raise raw HTTPX errors.
+            # Stream reads can fail after successful headers, including with an
+            # SDK APIError raised from a provider's error event.
             log.warning("stream provider=%s interrupted: %s", provider, e.__cause__ or e)
             reason = _provider_error_reason(e)
             explanation, hint = _PROVIDER_OUTCOMES[reason]
@@ -2211,7 +2212,6 @@ async def run_stream(
             if (
                 provider
                 and requests is not None
-                and isinstance(e, (APIConnectionError, httpx.TransportError, TimeoutError))
                 and not received_refusal
                 and not hit_length_limit
                 and not tool_calls_slots
