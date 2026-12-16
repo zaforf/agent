@@ -42,6 +42,44 @@ _memory = None
 _memory_lock = threading.Lock()
 
 
+def _create_memory():
+    from mem0 import Memory
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    class QdrantMemory(Memory):
+        def _compute_entity_boosts(self, query_entities, filters):
+            if not query_entities:
+                return {}
+            # Match Mem0's scope for entity searches. Stored memories enter
+            # through infer=False, which may leave this auxiliary index empty.
+            scope = {
+                key: value
+                for key, value in filters.items() if key in ("user_id", "agent_id", "run_id") and value
+            }
+            store = self.vector_store
+            try:
+                points, _ = store.client.scroll(
+                    collection_name=f"{self.collection_name}_entities",
+                    scroll_filter=store._create_filter(scope),
+                    limit=1,
+                    with_payload=False,
+                    with_vectors=False,
+                    timeout=1,
+                )
+            except UnexpectedResponse as error:
+                if error.status_code == 404:
+                    return {}
+            except Exception:
+                # If the probe is unavailable, let Mem0 handle the lookup.
+                pass
+            else:
+                if not points:
+                    return {}
+            return super()._compute_entity_boosts(query_entities, filters)
+
+    return QdrantMemory.from_config(mem0_config_dict())
+
+
 def _get_memory():
     global _memory
     if _memory is None:
@@ -50,9 +88,7 @@ def _get_memory():
                 # Mem0 is a large optional dependency and can initialize/migrate
                 # Qdrant collections on first use. Keep one-time initialization
                 # serialized so concurrent requests cannot initialize it twice.
-                from mem0 import Memory
-
-                _memory = Memory.from_config(mem0_config_dict())
+                _memory = _create_memory()
     return _memory
 
 
