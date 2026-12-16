@@ -21,6 +21,9 @@ _CLOUDFLARE_ENV = {
     "CLOUDFLARE_API_TOKEN": "test-cloudflare-token",
 }
 _CLOUDFLARE_DEFAULT_MODEL = "@cf/openai/gpt-oss-120b"
+_LOCAL_MODEL = "test-local-model"
+_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
+_LOCAL_ENV = {"AGENT_LOCAL_MODEL": _LOCAL_MODEL, "AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}
 
 
 @pytest.fixture
@@ -37,6 +40,9 @@ def load_configured_providers(monkeypatch):
             "CLOUDFLARE_ACCOUNT_ID": None,
             "CLOUDFLARE_API_TOKEN": None,
             "CLOUDFLARE_MODEL": None,
+            "AGENT_LOCAL_MODEL": None,
+            "AGENT_LOCAL_BASE_URL": None,
+            "AGENT_LOCAL_API_KEY": None,
         }
         with monkeypatch.context() as setup:
             setup.setattr("dotenv.load_dotenv", lambda: None)
@@ -113,6 +119,17 @@ def test_config_loads_cloudflare_with_both_credentials(load_configured_providers
     ]
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"AGENT_LOCAL_MODEL": _LOCAL_MODEL}, {"AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}],
+    ids=["neither", "model-only", "url-only"],
+)
+def test_config_skips_local_without_both_model_and_url(load_configured_providers, overrides):
+    providers = load_configured_providers(**overrides, AGENT_LOCAL_API_KEY="test-local-key")
+
+    assert "local" not in [entry["name"] for entry in providers]
+
+
 @pytest.fixture
 def provider_client(monkeypatch, tmp_db):
     sdk_client = openai.AsyncOpenAI
@@ -156,6 +173,7 @@ def provider_client(monkeypatch, tmp_db):
             client.portal.call(entry["client"].close)
 
 
+@pytest.mark.parametrize("local_env", [{}, _LOCAL_ENV], ids=["without-local", "with-local"])
 @pytest.mark.parametrize(
     "mode, message, expected",
     [
@@ -174,18 +192,22 @@ def provider_client(monkeypatch, tmp_db):
     ],
     ids=["responsive", "quality-fast", "quality-conservative"],
 )
-def test_configured_cloudflare_provider_order(provider_client, load_configured_providers, monkeypatch, mode, message, expected):
+def test_configured_optional_provider_order(
+    provider_client, load_configured_providers, monkeypatch, mode, message, expected, local_env
+):
     _, install = provider_client
     monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
     monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
     install(
         lambda request: pytest.fail(f"Unexpected request to {request.url}"),
-        providers=load_configured_providers(**_CLOUDFLARE_ENV, GEMINI_CHAT_FALLBACK_MODEL="gemini-test-fallback"),
+        providers=load_configured_providers(
+            **_CLOUDFLARE_ENV, **local_env, GEMINI_CHAT_FALLBACK_MODEL="gemini-test-fallback",
+        ),
     )
 
     _, ordered = agent._ordered_clients([{"role": "user", "content": message}])
 
-    assert [entry["name"] for entry in ordered] == expected
+    assert [entry["name"] for entry in ordered] == expected + (["local"] if local_env else [])
 
 
 @pytest.fixture
@@ -210,12 +232,15 @@ def _sse_chunk(*, model="test", finish_reason=None, **delta):
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-def _answer(stream=True, *, model="test"):
+def _answer(stream=True, *, model="test", stream_finish_reason=None):
     if stream:
+        output = _sse_chunk(model=model, content="Fallback answer.")
+        if stream_finish_reason is not None:
+            output += _sse_chunk(model=model, finish_reason=stream_finish_reason)
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=_sse_chunk(model=model, content="Fallback answer.") + b"data: [DONE]\n\n",
+            content=output + b"data: [DONE]\n\n",
         )
     return httpx.Response(200, json={
         "id": "test",
@@ -533,16 +558,19 @@ def _lookup(stream, query="Austin"):
     return _tool_call_response(stream, call_id=f"lookup-{query}", name="web_search", arguments={"query": query})
 
 
-def _tool_call_response(stream, *, call_id, name, arguments):
+def _tool_call_response(stream, *, call_id, name, arguments, stream_finish_reason=None):
     call = {
         "id": call_id, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)},
     }
     if stream:
+        output = _sse_chunk(tool_calls=[{"index": 0, **call}])
+        if stream_finish_reason is not None:
+            output += _sse_chunk(finish_reason=stream_finish_reason)
         return httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=_sse_chunk(tool_calls=[{"index": 0, **call}]) + b"data: [DONE]\n\n",
+            content=output + b"data: [DONE]\n\n",
         )
     return httpx.Response(200, json={
         "id": "test",
@@ -723,6 +751,136 @@ def test_configured_cloudflare_continues_tool_turn(
     assert result == {
         "role": "tool", "name": "fetch_url", "tool_call_id": "fetch-entrances", "content": fetch_result,
     }
+
+
+@pytest.mark.parametrize(
+    "stream, api_key",
+    [(False, "test-local-key"), (True, None)],
+    ids=["chat-with-key", "stream-with-dummy-auth"],
+)
+def test_configured_local_provider_continues_tool_turn(
+    provider_client, load_configured_providers, quota_timeline, monkeypatch, stream, api_key
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    requests = []
+    local_requests = []
+    session_id = "local-tool-fallback"
+    memory = "Prefers the accessible entrance."
+    question = "Which campus entrance should I use after 6 p.m.?"
+    query = "campus entrances"
+    source = "https://campus.test/entrances"
+    fetch_result = '  South entrance: "Ramp open until 8 p.m."\n'
+    history = [
+        {"role": "user", "content": "Where is the event?"},
+        {"role": "assistant", "content": "At the campus hall."},
+    ]
+    db.append_turn(session_id, history[0]["content"], history)
+
+    async def prefetch(_, __):
+        return [memory]
+
+    def fetch(url):
+        timeline.append(("fetch", url))
+        return fetch_result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        model = body["model"]
+        if model == "gemma-4-26b-a4b-it":
+            return _lookup(stream, query) if len(requests) == 1 else _quota_error("5")
+        if model == "test-groq-model":
+            return _quota_error("5", _GROQ_TPM)
+        if model == "gemma-4-31b-it":
+            return httpx.Response(503, json={"error": {"message": "Service unavailable"}})
+        if model == "test-cerebras-model":
+            return httpx.Response(402, json={"error": {"message": "Payment required"}})
+        if model == _LOCAL_MODEL:
+            local_requests.append(request)
+            if len(local_requests) == 1:
+                return _tool_call_response(
+                    stream, call_id="fetch-entrances", name="fetch_url", arguments={"url": source},
+                    stream_finish_reason="tool_calls",
+                )
+            return _answer(stream, model=model, stream_finish_reason="stop")
+        pytest.fail(f"Unexpected request for model {model}")
+
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "fetch_url", fetch)
+    install(handler, providers=load_configured_providers(
+        **_LOCAL_ENV, AGENT_LOCAL_API_KEY=api_key, CEREBRAS_MODEL="test-cerebras-model",
+    ))
+
+    _assert_answer(client, stream, session_id, "local", message=question)
+
+    assert timeline == [("tool", query), ("fetch", source)]
+    assert [body["model"] for body in requests] == [
+        "gemma-4-26b-a4b-it", "gemma-4-26b-a4b-it", "test-groq-model", "gemma-4-31b-it",
+        "test-cerebras-model", _LOCAL_MODEL, _LOCAL_MODEL,
+    ]
+    for request in local_requests:
+        assert request.method == "POST"
+        assert str(request.url) == f"{_LOCAL_BASE_URL}/chat/completions"
+        assert request.headers["Authorization"] == f"Bearer {api_key or 'local'}"
+
+    initial, *failed, continuation, completion = requests
+    messages = continuation["messages"]
+    assert messages == failed[0]["messages"]
+    assert messages[:-2] == initial["messages"]
+    assert messages[1:3] == history
+    memory_message, user_message, search_call, search_evidence = messages[-4:]
+    assert memory_message["role"] == "user" and memory in memory_message["content"]
+    assert user_message == {"role": "user", "content": question}
+    assert search_call["tool_calls"][0]["id"] == f"lookup-{query}"
+    assert search_evidence == {
+        "role": "tool", "name": "web_search", "tool_call_id": f"lookup-{query}",
+        "content": f"Search results for {query}.",
+    }
+    assert continuation["tools"] == completion["tools"] == initial["tools"]
+    assert continuation["tool_choice"] == completion["tool_choice"] == "auto"
+    assert completion["messages"][:-2] == messages
+    fetch_call, fetch_evidence = completion["messages"][-2:]
+    assert fetch_call["tool_calls"] == [{
+        "id": "fetch-entrances",
+        "type": "function",
+        "function": {"name": "fetch_url", "arguments": json.dumps({"url": source})},
+    }]
+    assert fetch_evidence == {
+        "role": "tool", "name": "fetch_url", "tool_call_id": "fetch-entrances", "content": fetch_result,
+    }
+
+
+def test_local_tool_call_without_finish_reason_is_not_dispatched_at_eof(
+    provider_client, load_configured_providers, quota_timeline
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    requests = []
+    tool_call = {
+        "index": 0, "id": "lookup-1", "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query":"Austin"}'},
+    }
+
+    def handler(request):
+        requests.append(json.loads(request.content)["model"])
+        if len(requests) == 1:
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"},
+                content=_sse_chunk(model=_LOCAL_MODEL, tool_calls=[tool_call]),
+            )
+        return _answer(model=_LOCAL_MODEL, stream_finish_reason="stop")
+
+    install(handler, providers=load_configured_providers(
+        **_LOCAL_ENV, GEMINI_API_KEY=None, GROQ_API_KEY=None, CEREBRAS_API_KEY=None,
+    ))
+
+    events = _stream_turn(client, "local-tool-eof")
+
+    assert timeline == []
+    assert requests == [_LOCAL_MODEL]
+    assert events[-1]["type"] == "error", events[-1]
+    assert not {"tool_call", "tool_result", "done"}.intersection(event["type"] for event in events)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])

@@ -23,6 +23,9 @@ GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "").strip() or "@cf/openai/gpt-oss-120b"
 GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
 GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
+AGENT_LOCAL_BASE_URL = os.environ.get("AGENT_LOCAL_BASE_URL", "").strip()
+AGENT_LOCAL_MODEL = os.environ.get("AGENT_LOCAL_MODEL", "").strip()
+AGENT_LOCAL_API_KEY = os.environ.get("AGENT_LOCAL_API_KEY", "").strip()
 
 # Optional: Telegram bot long-polling transport (issue #60). Empty = disabled.
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -160,6 +163,14 @@ if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
         "api_key": CLOUDFLARE_API_TOKEN,
         "base_url": f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
         "model": CLOUDFLARE_MODEL,
+    })
+
+if AGENT_LOCAL_BASE_URL and AGENT_LOCAL_MODEL:
+    PROVIDERS.append({
+        "name": "local",
+        "api_key": AGENT_LOCAL_API_KEY or "local",
+        "base_url": AGENT_LOCAL_BASE_URL,
+        "model": AGENT_LOCAL_MODEL,
     })
 
 DATA_DIR           = Path(__file__).parent / "data"

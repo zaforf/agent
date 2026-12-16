@@ -66,7 +66,9 @@ If a provider rejects a request specifically because its input is too large, the
 | 3 | `gemini-gemma4-31b` | `gemma-4-31b-it` | Quality fallback — dense model, stronger reasoning and tool use |
 | 4 | `cerebras` | `gpt-oss-120b` | Fallback — account quota dependent; override with `CEREBRAS_MODEL` |
 
-A provider is only added to the active client list if its API key is present in the environment. Missing-key providers are silently skipped at startup.
+Hosted providers are only added to the active client list when their API key is present. Missing-key hosted providers are silently skipped at startup.
+
+To use a local OpenAI-compatible Chat Completions server as a final fallback in either mode, set `AGENT_LOCAL_BASE_URL` (including `/v1` where the server requires it) and `AGENT_LOCAL_MODEL`. The server must be reachable from the agent process. Set `AGENT_LOCAL_API_KEY` if that server uses bearer authentication. The agent sends the normal messages and tool definitions. The runtime and model must support native tool calls and report `finish_reason="tool_calls"` before the agent dispatches that batch. The local model participates in the same turn affinity and request limits as the other providers. Memory embeddings and background summaries still use their existing services.
 
 The **Gemma 26B summarizer** (`summarizer.summarize_gemma`) is not part of that chain: HTTP calls use `config.GEMINI_API_KEY_FREE_RESOLVED` (from `GEMINI_API_KEY_FREE` or fallback — see table above). That keeps summarization on a separate key/quota when configured.
 

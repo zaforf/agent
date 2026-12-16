@@ -47,6 +47,7 @@ _PROVIDER_LABELS = {
     "groq": "Groq",
     "cloudflare": "Cloudflare Workers AI",
     "cerebras": "Cerebras",
+    "local": "Local model",
 }
 
 _RETRY_LATER = "Wait a moment and try again."
@@ -309,6 +310,7 @@ _REPAIR_USER = (
     "Reply again with ONLY the answer the user should see — no reasoning tags."
 )
 REPLY_LENGTH_ERROR = "The model reached its output limit before completing the reply."
+_LOCAL_TOOL_BATCH_ERROR = "The local model ended before completing its tool calls."
 
 
 def _turn_messages_for_stream_error(
@@ -1406,6 +1408,8 @@ async def run(
         provider_used = provider
         msg     = choice.message
         content = msg.content or ""
+        if provider == "local" and getattr(msg, "tool_calls", None) and choice.finish_reason != "tool_calls":
+            raise RuntimeError(_LOCAL_TOOL_BATCH_ERROR)
         if quota_retry.synthesizing and (getattr(msg, "tool_calls", None) or not _visible_after_think(content)):
             raise RuntimeError("The model could not finish from the tool evidence.")
 
@@ -1543,6 +1547,7 @@ async def run_stream(
         stream = None
         received_refusal = False
         hit_length_limit = False
+        completed_tool_batch = False
         try:
             raw_parts: list[str] = []
             visible_parts: list[str] = []
@@ -1592,10 +1597,12 @@ async def run_stream(
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
-                hit_length_limit |= getattr(choice, "finish_reason", None) == "length"
+                finish_reason = getattr(choice, "finish_reason", None)
+                hit_length_limit |= finish_reason == "length"
+                completed_tool_batch |= finish_reason == "tool_calls"
                 delta = choice.delta
                 received_refusal |= bool(getattr(delta, "refusal", None)) or (
-                    getattr(choice, "finish_reason", None) == "content_filter"
+                    finish_reason == "content_filter"
                 )
 
                 if delta.tool_calls:
@@ -1679,6 +1686,8 @@ async def run_stream(
                 raise RuntimeError(REPLY_LENGTH_ERROR)
 
             if tool_calls_slots:
+                if provider == "local" and not completed_tool_batch:
+                    raise RuntimeError(_LOCAL_TOOL_BATCH_ERROR)
                 native_tc_list = []
                 for i, tc in enumerate(tool_calls_slots):
                     tc_id = tc["id"] or f"tc_{i}"
