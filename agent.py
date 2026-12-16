@@ -162,6 +162,14 @@ def _ordered_clients(messages: list[dict]) -> tuple[str, list[dict]]:
     ]
 
 
+def _prefer_turn_provider(clients: list[dict], name: str | None) -> list[dict]:
+    if name is None or not clients or clients[0]["name"] == name:
+        return clients
+    # A fallback that has already produced tool work knows the turn's context.
+    # Keep the remaining configured order if that provider becomes unavailable.
+    return sorted(clients, key=lambda entry: entry["name"] != name)
+
+
 def _compact_messages(messages: list[dict]) -> list[dict]:
     """Keep the active turn while reducing context for a provider input limit.
 
@@ -814,6 +822,7 @@ class _ToolQuotaRetry:
 async def _call(
     messages: list[dict], use_tools: bool = True, *, quota_retry: _ToolQuotaRetry | None = None,
     signatures: dict[int, tuple[str, str]] | None = None,
+    preferred_provider: str | None = None,
 ) -> tuple:
     """Non-streaming call; walks provider chain with retries."""
     if not _clients:
@@ -823,7 +832,7 @@ async def _call(
     log.info("request profile=%s", profile)
     outcomes: dict[str, str] = {}
     quota_retry = quota_retry or _ToolQuotaRetry()
-    for entry in clients:
+    for entry in _prefer_turn_provider(clients, preferred_provider):
         name = entry["name"]
         if not _provider_available(name):
             outcomes[name] = "cooldown"
@@ -890,6 +899,7 @@ async def _call_stream(
     messages: list[dict], *, interrupted_providers: set[str], outcomes: dict[str, str],
     quota_retry: _ToolQuotaRetry | None = None,
     signatures: dict[int, tuple[str, str]] | None = None,
+    preferred_provider: str | None = None,
 ) -> tuple:
     """Streaming call; walks provider chain with retries."""
     if not _clients:
@@ -898,7 +908,7 @@ async def _call_stream(
     profile, clients = _ordered_clients(messages)
     log.info("stream request profile=%s", profile)
     quota_retry = quota_retry or _ToolQuotaRetry()
-    for entry in clients:
+    for entry in _prefer_turn_provider(clients, preferred_provider):
         name = entry["name"]
         if name in interrupted_providers or name in quota_retry.candidates or not _provider_available(name):
             outcomes.setdefault(name, "cooldown")
@@ -1241,10 +1251,13 @@ async def run(
     pending_summaries: list[tuple[dict, asyncio.Task]] = []
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
+    preferred_provider = None
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         options = {"signatures": signatures} if signatures else {}
-        response, provider = await _call(messages, quota_retry=quota_retry, **options)
+        response, provider = await _call(
+            messages, quota_retry=quota_retry, preferred_provider=preferred_provider, **options,
+        )
         quota_retry.candidates.clear()
         session_log.log("THOUGHT", response.choices[0].message.content or "")
 
@@ -1270,7 +1283,9 @@ async def run(
             if not final and content.strip():
                 repair_messages = messages + [{"role": "user", "content": _REPAIR_USER}]
                 options = {"signatures": signatures} if signatures else {}
-                response2, provider2 = await _call(repair_messages, use_tools=False, **options)
+                response2, provider2 = await _call(
+                    repair_messages, use_tools=False, preferred_provider=provider, **options,
+                )
                 provider_used = provider2
                 content2 = response2.choices[0].message.content or ""
                 # Never fall back to raw repair text; malformed/unclosed thought
@@ -1307,6 +1322,7 @@ async def run(
                 pending_summaries.append((msg_dict, task))
 
         messages.extend(result_blocks)
+        preferred_provider = provider
 
     await _apply_finished_summaries(pending_summaries)
     return "Reached max tool iterations.", provider_used, messages[turn_start:], pending_summaries
@@ -1365,6 +1381,7 @@ async def run_stream(
     outcomes: dict[str, str] = {}
     quota_retry = _ToolQuotaRetry()
     signatures: dict[int, tuple[str, str]] = {}
+    preferred_provider = None
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         provider = None
@@ -1380,7 +1397,7 @@ async def run_stream(
             stream_task = asyncio.create_task(
                 _call_stream(
                     messages, interrupted_providers=interrupted_providers, outcomes=outcomes,
-                    quota_retry=quota_retry, **options,
+                    quota_retry=quota_retry, preferred_provider=preferred_provider, **options,
                 )
             )
             wait_started = time.monotonic()
@@ -1555,6 +1572,7 @@ async def run_stream(
                         pending_summaries.append((msg_dict, task))
 
                 messages.extend(result_messages)
+                preferred_provider = provider
 
             else:
                 # Text was already forwarded chunk-by-chunk during streaming. The
@@ -1580,7 +1598,9 @@ async def run_stream(
                         {"role": "user", "content": _REPAIR_USER},
                     ]
                     options = {"signatures": signatures} if signatures else {}
-                    response2, provider2 = await _call(repair_messages, use_tools=False, **options)
+                    response2, provider2 = await _call(
+                        repair_messages, use_tools=False, preferred_provider=provider, **options,
+                    )
                     provider_used = provider2
                     rtxt = _visible_after_think(response2.choices[0].message.content or "")
                     if not rtxt:

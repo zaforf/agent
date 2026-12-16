@@ -36,6 +36,50 @@ def _install_fake_tool(monkeypatch, name, impl):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("continuation_fails", [False, True])
+def test_model_that_started_tool_work_gets_first_chance_to_finish(
+    monkeypatch, tmp_system_prompt, providers, streaming, continuation_fails,
+):
+    tool_runs = []
+    _install_fake_tool(monkeypatch, "fake_tool", lambda: tool_runs.append("ran") or "tool evidence")
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+
+    def answer(text):
+        return [text_chunk(text)] if streaming else make_response(content=text)
+
+    tool_reply = (
+        [tool_chunk(0, "lookup", "fake_tool", "{}")] if streaming
+        else make_response(tool_calls=[{"id": "lookup", "name": "fake_tool"}])
+    )
+    continuation = RuntimeError("tool model became unavailable") if continuation_fails else answer("Answer from tool evidence")
+    primary_script = [RuntimeError("first step failed")]
+    if continuation_fails:
+        primary_script.append(answer("Answer from tool evidence"))
+    primary_script.append(answer("Answer to the next turn"))
+    primary, fallback = providers([
+        primary_script,
+        [tool_reply, continuation],
+    ])
+
+    async def turns():
+        if streaming:
+            async def finish(question):
+                events = [event async for event in agent.run_stream(question, [])]
+                return events[-1]["turn_messages"][-1]["content"]
+
+            return await finish("Find it"), await finish("New request")
+        first, _, _, _ = await agent.run("Find it", [])
+        second, _, _, _ = await agent.run("New request", [])
+        return first, second
+
+    assert asyncio.run(turns()) == ("Answer from tool evidence", "Answer to the next turn")
+    assert tool_runs == ["ran"]
+    assert len(primary.calls) == (3 if continuation_fails else 2)
+    assert primary.calls[-1]["messages"][-1]["content"] == "New request"
+    assert fallback.calls[-1]["messages"][-1]["content"] == "tool evidence"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
 def test_gemini_replays_its_thought_signature_only_to_its_own_endpoint(
     monkeypatch, tmp_system_prompt, providers, streaming,
 ):
