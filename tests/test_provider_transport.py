@@ -40,6 +40,7 @@ def load_configured_providers(monkeypatch):
             "CLOUDFLARE_ACCOUNT_ID": None,
             "CLOUDFLARE_API_TOKEN": None,
             "CLOUDFLARE_MODEL": None,
+            "KILO_FREE_MODEL": None,
             "AGENT_LOCAL_MODEL": None,
             "AGENT_LOCAL_BASE_URL": None,
             "AGENT_LOCAL_API_KEY": None,
@@ -117,6 +118,13 @@ def test_config_loads_cloudflare_with_both_credentials(load_configured_providers
     assert [(entry["model"], entry["api_key"]) for entry in providers if entry["name"] == "cloudflare"] == [
         (expected_model, "test-cloudflare-token"),
     ]
+
+
+@pytest.mark.parametrize("model", [None, " \t", "kilo-auto/efficient"], ids=["unset", "blank", "paid"])
+def test_config_skips_kilo_without_opt_in_to_a_free_model(load_configured_providers, model):
+    providers = load_configured_providers(KILO_FREE_MODEL=model)
+
+    assert "kilo-free" not in [entry["name"] for entry in providers]
 
 
 @pytest.mark.parametrize(
@@ -1111,6 +1119,119 @@ def test_configured_local_provider_continues_tool_turn(
     assert fetch_evidence == {
         "role": "tool", "name": "fetch_url", "tool_call_id": "fetch-entrances", "content": fetch_result,
     }
+
+
+@pytest.mark.parametrize(
+    "stream, model, kilo_key",
+    [
+        (False, "nvidia/nemotron-3-ultra-550b-a55b:free", None),
+        (True, "kilo-auto/free", "test-kilo-key"),
+    ],
+    ids=["chat-free-model-without-key", "stream-auto-free-with-key-present"],
+)
+def test_configured_kilo_free_continues_tool_turn_anonymously(
+    provider_client, load_configured_providers, monkeypatch, stream, model, kilo_key
+):
+    client, install = provider_client
+    requests = []
+    tool_runs = []
+    session_id = "kilo-free-tool-fallback"
+    primary_model = "gemma-4-26b-a4b-it"
+    question = "Which entrance has an accessible ramp?"
+    attachment = {"type": "text", "filename": "hours.txt", "content": "Closes at 8 p.m."}
+    memory = "Prefers the accessible entrance."
+    query = "campus entrances"
+    source = "https://campus.test/entrances"
+    search_result = '  Réception: "South entrance"\nRoute: A\\B\n'
+    fetch_result = "The south entrance ramp stays open until 8 p.m.\n"
+
+    async def prefetch(_, __):
+        return [memory]
+
+    def search(query):
+        tool_runs.append(("web_search", query))
+        return search_result
+
+    def fetch(url):
+        tool_runs.append(("fetch_url", url))
+        return fetch_result
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append((request, body))
+        requested_model = body["model"]
+        if requested_model == primary_model and len(requests) == 1:
+            return _tool_call_response(
+                stream, call_id="search-entrances", name="web_search", arguments={"query": query},
+                stream_finish_reason="tool_calls",
+            )
+        if requested_model == model and body["messages"][-1].get("tool_call_id") == "search-entrances":
+            return _tool_call_response(
+                stream, call_id="fetch-entrances", name="fetch_url", arguments={"url": source},
+                stream_finish_reason="tool_calls",
+            )
+        if requested_model in (model, _LOCAL_MODEL):
+            return _answer(stream, model=requested_model, stream_finish_reason="stop")
+        return httpx.Response(503, json={"error": {"message": "Service unavailable"}})
+
+    if kilo_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("KILO_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+        monkeypatch.setenv("KILO_API_KEY", kilo_key)
+    monkeypatch.setattr(agent, "_prefetch_memories", prefetch)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "fetch_url", fetch)
+    install(handler, providers=load_configured_providers(
+        **_CLOUDFLARE_ENV, **_LOCAL_ENV, AGENT_LOCAL_API_KEY="test-local-key",
+        CEREBRAS_MODEL="test-cerebras-model", GEMINI_CHAT_FALLBACK_MODEL="gemini-test-fallback",
+        KILO_FREE_MODEL=model,
+    ))
+
+    _assert_answer(client, stream, session_id, "kilo-free", message=question, attachments=[attachment])
+
+    assert [body["model"] for _, body in requests] == [
+        primary_model, primary_model, "test-groq-model", _CLOUDFLARE_DEFAULT_MODEL, "gemini-test-fallback",
+        "gemma-4-31b-it", "test-cerebras-model", model, model,
+    ]
+    assert requests[0][0].headers["Authorization"] == "Bearer test-gemini"
+    assert requests[2][0].headers["Authorization"] == "Bearer test-groq"
+    assert tool_runs == [("web_search", query), ("fetch_url", source)]
+    for request, _ in requests[-2:]:
+        assert request.method == "POST"
+        assert str(request.url) == "https://ai-gateway.kilo.ai/api/v1/chat/completions"
+        assert "Authorization" not in request.headers
+
+    initial = requests[0][1]
+    handoff, completion = [body for _, body in requests[-2:]]
+    messages = handoff["messages"]
+    assert messages == requests[1][1]["messages"]
+    assert messages[:-2] == initial["messages"]
+    assert memory in messages[-4]["content"]
+    assert messages[-3] == {"role": "user", "content": [
+        {"type": "text", "text": "[File: hours.txt]\nCloses at 8 p.m."},
+        {"type": "text", "text": question},
+    ]}
+    assert messages[-2]["tool_calls"][0]["id"] == "search-entrances"
+    assert messages[-1] == {
+        "role": "tool", "name": "web_search", "tool_call_id": "search-entrances", "content": search_result,
+    }
+    assert completion["messages"][:-2] == messages
+    assert completion["messages"][-2]["tool_calls"] == [{
+        "id": "fetch-entrances", "type": "function",
+        "function": {"name": "fetch_url", "arguments": json.dumps({"url": source})},
+    }]
+    assert completion["messages"][-1] == {
+        "role": "tool", "name": "fetch_url", "tool_call_id": "fetch-entrances", "content": fetch_result,
+    }
+    assert handoff["tools"] == completion["tools"] == initial["tools"]
+    assert handoff["tool_choice"] == completion["tool_choice"] == "auto"
+    assert memory not in json.dumps(db.get_history(session_id))
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "kilo-free")
+    _, stronger_order = agent._ordered_clients([messages[-3]], stronger=True)
+    assert stronger_order[0]["name"] == "kilo-free"
 
 
 def test_local_tool_call_without_finish_reason_is_not_dispatched_at_eof(

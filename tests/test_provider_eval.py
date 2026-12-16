@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from openai import Omit
 
 from evals import run
 from tests.conftest import text_chunk, tool_chunk
@@ -26,8 +27,9 @@ def run_case(monkeypatch):
 
     monkeypatch.setattr(run.agent, "_build_system_prompt", lambda: "Test system prompt")
 
-    def evaluate(chunks):
+    def evaluate(chunks, *, provider_name="fake-provider", request_options=None):
         elapsed_ms = 0
+        provider["name"] = provider_name
 
         async def stream():
             nonlocal elapsed_ms
@@ -37,6 +39,8 @@ def run_case(monkeypatch):
             elapsed_ms += 10
 
         async def create(**kwargs):
+            if request_options is not None:
+                request_options.update(kwargs)
             return stream()
 
         client = SimpleNamespace(chat=SimpleNamespace(
@@ -47,6 +51,14 @@ def run_case(monkeypatch):
         return asyncio.run(run._run_case(provider, case))
 
     return evaluate
+
+
+def test_kilo_eval_omits_bearer_auth(run_case):
+    options = {}
+    result = run_case([text_chunk("Hi")], provider_name="kilo-free", request_options=options)
+
+    assert result["error"] is None
+    assert isinstance(options["extra_headers"]["Authorization"], Omit)
 
 
 def test_first_visible_waits_for_answer_after_split_thought(run_case):

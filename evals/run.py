@@ -57,6 +57,7 @@ async def _run_case(provider: dict, case: dict) -> dict:
             tools=agent.TOOL_SCHEMAS,
             tool_choice="auto",
             stream=True,
+            extra_headers=agent._completion_header_overrides(provider["name"]),
         )
         async for chunk in stream:
             if first_chunk is None:

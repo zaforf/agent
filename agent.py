@@ -13,7 +13,7 @@ from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
 import httpx
-from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, AsyncStream, RateLimitError
+from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, AsyncStream, Omit, RateLimitError
 from openai.types.chat import ChatCompletionChunk
 import config
 from config import PROVIDERS
@@ -24,7 +24,7 @@ from tools.nuke import _NUKE_PREFIX
 
 log = logging.getLogger(__name__)
 
-# ── Async clients — one per provider with a key ──────────────────────────────
+# ── Async clients — one per configured provider ─────────────────────────────
 
 _clients: list[dict] = [
     {
@@ -50,6 +50,7 @@ _PROVIDER_LABELS = {
     "groq": "Groq",
     "cloudflare": "Cloudflare Workers AI",
     "cerebras": "Cerebras",
+    "kilo-free": "Kilo Gateway",
     "local": "Local model",
 }
 
@@ -1086,6 +1087,13 @@ _HOSTED_PROVIDER_POOLS = {
 }
 
 
+def _completion_header_overrides(provider: str) -> dict[str, Omit]:
+    if provider == "kilo-free":
+        # The SDK needs a placeholder key, while Kilo expects no bearer header.
+        return {"Authorization": Omit()}
+    return {}
+
+
 class _ProviderRequests:
     """Outstanding requests for one model step, including pre-output fallbacks."""
 
@@ -1129,6 +1137,8 @@ class _ProviderRequests:
             "messages": _messages_for_provider(messages, entry["name"], self.signatures),
             "max_tokens": 8192,
         }
+        if headers := _completion_header_overrides(entry["name"]):
+            kwargs["extra_headers"] = headers
         if self.stream:
             kwargs["stream"] = True
         if self.use_tools:

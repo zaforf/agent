@@ -21,6 +21,8 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "").strip() or "@cf/openai/gpt-oss-120b"
+KILO_FREE_MODEL = os.environ.get("KILO_FREE_MODEL", "").strip()
+KILO_FREE_BASE_URL = "https://ai-gateway.kilo.ai/api/v1"
 GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
 GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
 AGENT_LOCAL_BASE_URL = os.environ.get("AGENT_LOCAL_BASE_URL", "").strip()
@@ -170,6 +172,16 @@ if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
         "base_url": f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
         "model": CLOUDFLARE_MODEL,
     })
+
+if KILO_FREE_MODEL == "kilo-auto/free" or KILO_FREE_MODEL.endswith(":free"):
+    PROVIDERS.append({
+        "name": "kilo-free",
+        "api_key": "unused",
+        "base_url": KILO_FREE_BASE_URL,
+        "model": KILO_FREE_MODEL,
+    })
+elif KILO_FREE_MODEL:
+    log.warning("Skipping Kilo Gateway. KILO_FREE_MODEL must be kilo-auto/free or end in :free.")
 
 if AGENT_LOCAL_BASE_URL and AGENT_LOCAL_MODEL:
     PROVIDERS.append({
