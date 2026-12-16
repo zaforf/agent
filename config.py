@@ -25,6 +25,8 @@ KILO_FREE_MODEL = os.environ.get("KILO_FREE_MODEL", "").strip()
 KILO_FREE_BASE_URL = "https://ai-gateway.kilo.ai/api/v1"
 GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip()
 GEMINI_CHAT_FALLBACK_MODEL = os.environ.get("GEMINI_CHAT_FALLBACK_MODEL", "").strip()
+GEMINI_STRONGER_MODEL = os.environ.get("GEMINI_STRONGER_MODEL", "").strip()
+GEMINI_STRONGER_API_KEY = os.environ.get("GEMINI_STRONGER_API_KEY", "").strip() or GEMINI_API_KEY
 AGENT_LOCAL_BASE_URL = os.environ.get("AGENT_LOCAL_BASE_URL", "").strip()
 AGENT_LOCAL_MODEL = os.environ.get("AGENT_LOCAL_MODEL", "").strip()
 AGENT_LOCAL_API_KEY = os.environ.get("AGENT_LOCAL_API_KEY", "").strip()
@@ -87,9 +89,10 @@ if _provider_mode_raw not in {"responsive", "quality"}:
     _provider_mode_raw = "responsive"
 AGENT_PROVIDER_MODE = _provider_mode_raw
 
-# A one-turn stronger request promotes an existing provider by name. If it
-# cannot run, the turn tries 31B and then the responsive fallbacks.
-AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or "gemini-gemma4-31b"
+# A stronger turn tries the dedicated route when configured, unless overridden.
+AGENT_STRONGER_PROVIDER = os.environ.get("AGENT_STRONGER_PROVIDER", "").strip() or (
+    "gemini-stronger" if GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY else "gemini-gemma4-31b"
+)
 
 # In quality mode, deep/ambiguous requests retain the quality-first chain;
 # obvious quick/current/inspection requests can use a faster provider without
@@ -163,6 +166,14 @@ if GEMINI_API_KEY and GEMINI_CHAT_FALLBACK_MODEL and not any(
         "api_key": GEMINI_API_KEY,
         "base_url": GEMINI_BASE_URL,
         "model": GEMINI_CHAT_FALLBACK_MODEL,
+    })
+
+if GEMINI_STRONGER_MODEL and GEMINI_STRONGER_API_KEY:
+    PROVIDERS.append({
+        "name": "gemini-stronger",
+        "api_key": GEMINI_STRONGER_API_KEY,
+        "base_url": GEMINI_BASE_URL,
+        "model": GEMINI_STRONGER_MODEL,
     })
 
 if CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:

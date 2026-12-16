@@ -21,19 +21,23 @@ _CLOUDFLARE_ENV = {
     "CLOUDFLARE_API_TOKEN": "test-cloudflare-token",
 }
 _CLOUDFLARE_DEFAULT_MODEL = "@cf/openai/gpt-oss-120b"
+_GEMINI_STRONGER_MODEL = "gemini-test-stronger"
 _LOCAL_MODEL = "test-local-model"
 _LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 _LOCAL_ENV = {"AGENT_LOCAL_MODEL": _LOCAL_MODEL, "AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}
 
 
 @pytest.fixture
-def load_configured_providers(monkeypatch):
+def load_provider_config(monkeypatch):
     def load(**overrides):
         env = {
             "GEMINI_API_KEY": "test-gemini",
             "GEMINI_API_KEY_FREE": "test-summarizer",
             "GEMINI_CHAT_MODEL": None,
             "GEMINI_CHAT_FALLBACK_MODEL": None,
+            "GEMINI_STRONGER_MODEL": None,
+            "GEMINI_STRONGER_API_KEY": None,
+            "AGENT_STRONGER_PROVIDER": None,
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
             "CEREBRAS_API_KEY": "test-cerebras",
@@ -52,7 +56,15 @@ def load_configured_providers(monkeypatch):
                     setup.delenv(name, raising=False)
                 else:
                     setup.setenv(name, value)
-            return runpy.run_path(agent.config.__file__)["PROVIDERS"]
+            return runpy.run_path(agent.config.__file__)
+
+    return load
+
+
+@pytest.fixture
+def load_configured_providers(load_provider_config):
+    def load(**overrides):
+        return load_provider_config(**overrides)["PROVIDERS"]
 
     return load
 
@@ -94,6 +106,28 @@ def test_config_skips_unconfigured_or_duplicate_gemini_chat_fallback(load_config
     providers = load_configured_providers(**overrides)
 
     assert "gemini-chat-fallback" not in [entry["name"] for entry in providers]
+
+
+@pytest.mark.parametrize(
+    "overrides, expected_key, expected_provider",
+    [
+        ({}, "test-gemini", "gemini-stronger"),
+        ({"GEMINI_API_KEY": None, "GEMINI_STRONGER_API_KEY": "test-dedicated"}, "test-dedicated", "gemini-stronger"),
+        ({"GEMINI_STRONGER_MODEL": " \t", "GEMINI_STRONGER_API_KEY": "test-dedicated"}, None, "gemini-gemma4-31b"),
+        ({"GEMINI_API_KEY": None}, None, "gemini-gemma4-31b"),
+        ({"AGENT_STRONGER_PROVIDER": "groq"}, "test-gemini", "groq"),
+    ],
+    ids=["shared-key", "dedicated-key-only", "blank-model", "no-key", "explicit-provider"],
+)
+def test_config_gemini_stronger_route(load_provider_config, overrides, expected_key, expected_provider):
+    settings = load_provider_config(**({"GEMINI_STRONGER_MODEL": _GEMINI_STRONGER_MODEL} | overrides))
+    dedicated = [entry for entry in settings["PROVIDERS"] if entry["name"] == "gemini-stronger"]
+
+    assert [(entry["model"], entry["api_key"], entry["base_url"]) for entry in dedicated] == (
+        [(_GEMINI_STRONGER_MODEL, expected_key, "https://generativelanguage.googleapis.com/v1beta/openai/")]
+        if expected_key else []
+    )
+    assert settings["AGENT_STRONGER_PROVIDER"] == expected_provider
 
 
 @pytest.mark.parametrize(
@@ -369,12 +403,12 @@ def test_length_cutoff_does_not_dispatch_native_tool(provider_client, monkeypatc
     _assert_length_cutoff_detail(detail)
 
 
-def _exhaustion_detail(client, stream, session_id):
+def _exhaustion_detail(client, stream, session_id, **turn):
     if stream:
-        event = _stream_turn(client, session_id)[-1]
+        event = _stream_turn(client, session_id, **turn)[-1]
         assert event["type"] == "error"
         return event["detail"]
-    response = client.post("/chat", json={"message": "hello", "session_id": session_id})
+    response = client.post("/chat", json={"message": "hello", "session_id": session_id, **turn})
     assert response.status_code == 500
     return response.json()["detail"]
 
@@ -466,6 +500,42 @@ def test_no_provider_configured_explains_key_setup(provider_client, monkeypatch,
     assert detail == (
         "No providers configured. Set a chat provider API key in the server configuration and restart the server."
     )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("ordinary_configured", [True, False], ids=["ordinary-exhausted", "dedicated-only"])
+@pytest.mark.parametrize(
+    "mode, message",
+    [
+        ("responsive", "Explain why this works"),
+        ("quality", "Look up the current weather"),
+        ("quality", "Explain why this works"),
+    ],
+    ids=["responsive", "quality-fast", "quality-conservative"],
+)
+def test_gemini_stronger_is_excluded_from_ordinary_routes(
+    provider_client, load_configured_providers, monkeypatch, stream, ordinary_configured, mode, message,
+):
+    client, install = provider_client
+    ordinary = load_configured_providers() if ordinary_configured else []
+    dedicated = {
+        "name": "gemini-stronger", "model": _GEMINI_STRONGER_MODEL,
+        "api_key": "test-dedicated", "base_url": agent.config.GEMINI_BASE_URL,
+    }
+    requests = []
+
+    def handler(request):
+        model = json.loads(request.content)["model"]
+        requests.append(model)
+        return _answer(stream) if model == _GEMINI_STRONGER_MODEL else _quota_error(None)
+
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", mode)
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_ROUTING_ENABLED", True)
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-stronger")
+    install(handler, providers=[*ordinary, dedicated])
+
+    _exhaustion_detail(client, stream, "ordinary-turn", message=message)
+    assert sorted(requests) == sorted(entry["model"] for entry in ordinary)
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -569,11 +639,13 @@ def _lookup(stream, query="Austin"):
     return _tool_call_response(stream, call_id=f"lookup-{query}", name="web_search", arguments={"query": query})
 
 
-def _tool_call_response(stream, *, call_id, name, arguments, stream_finish_reason=None):
+def _tool_call_response(stream, *, call_id, name, arguments, stream_finish_reason=None, extra_content=None):
     call = {
         "id": call_id, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)},
     }
+    if extra_content is not None:
+        call["extra_content"] = extra_content
     if stream:
         output = _sse_chunk(tool_calls=[{"index": 0, **call}])
         if stream_finish_reason is not None:
@@ -780,6 +852,60 @@ def test_stronger_send_keeps_evidence_through_fallback_and_only_affects_one_turn
         "role": "tool", "name": "web_search", "tool_call_id": "entrance", "content": result,
     }
     assert db.get_history(session_id)[0] == {"role": "user", "content": "Find campus hours."}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_gemini_stronger_uses_separate_auth_and_replays_its_signature(
+    provider_client, load_provider_config, monkeypatch, stream,
+):
+    client, install = provider_client
+    settings = load_provider_config(GEMINI_STRONGER_MODEL=_GEMINI_STRONGER_MODEL, GEMINI_STRONGER_API_KEY="test-dedicated")
+    requests = []
+    searches = []
+    signature = {"google": {"thought_signature": "fixture-signature"}}
+
+    def search(query):
+        searches.append(query)
+        return "The library closes at 8 p.m."
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append((request.headers["Authorization"], body))
+        if body["model"] == _GEMINI_STRONGER_MODEL:
+            if body["messages"][-1]["role"] == "user":
+                return _tool_call_response(
+                    stream, call_id="signed-lookup", name="web_search", arguments={"query": "library hours"},
+                    stream_finish_reason="tool_calls", extra_content=signature,
+                )
+            return _quota_error(None)
+        return _answer(stream)
+
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", settings["AGENT_STRONGER_PROVIDER"])
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
+    install(handler, providers=settings["PROVIDERS"])
+    session_id = "dedicated-stronger-turn"
+
+    _assert_answer(client, stream, session_id, "gemini-gemma4-31b", stronger=True, message="Find library hours.")
+    _assert_answer(client, stream, session_id, "gemini-gemma4-26b", message="Thanks.")
+
+    assert [(auth, body["model"]) for auth, body in requests] == [
+        ("Bearer test-dedicated", _GEMINI_STRONGER_MODEL),
+        ("Bearer test-dedicated", _GEMINI_STRONGER_MODEL),
+        ("Bearer test-gemini", "gemma-4-31b-it"),
+        ("Bearer test-gemini", "gemma-4-26b-a4b-it"),
+    ]
+    assert searches == ["library hours"]
+    signed_call = requests[1][1]["messages"][-2]["tool_calls"][0]
+    assert signed_call["extra_content"] == signature
+    fallback_messages = requests[2][1]["messages"]
+    assert fallback_messages[-2]["tool_calls"] == [{
+        "id": "signed-lookup", "type": "function", "function": signed_call["function"],
+    }]
+    assert fallback_messages[-1] == requests[1][1]["messages"][-1] == {
+        "role": "tool", "name": "web_search", "tool_call_id": "signed-lookup",
+        "content": "The library closes at 8 p.m.",
+    }
+    assert "fixture-signature" not in json.dumps(db.get_history(session_id))
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])

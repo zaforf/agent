@@ -232,6 +232,7 @@ async def run_suite(
 
     with (
         patch.object(agent, "_clients", [provider]),
+        patch.object(agent.config, "AGENT_STRONGER_PROVIDER", selected["name"]),
         patch.object(agent, "_provider_cooldowns", {}),
         patch.object(agent, "_session_loggers", {}),
         patch.object(agent, "TOOL_FUNCTIONS", FIXTURE_TOOLS),
@@ -246,7 +247,7 @@ async def run_suite(
             if results["turns"] and pause_seconds:
                 await asyncio.sleep(pause_seconds)
             completions.reset()
-            events = agent.run_stream(prompt, history)
+            events = agent.run_stream(prompt, history, stronger=selected["name"] == "gemini-stronger")
             row, turn_messages = await _measure(events, completions, timeout_seconds)
             results["turns"].append({"id": name, "prompt": prompt, **row})
             if row["terminal"]["type"] != "done":

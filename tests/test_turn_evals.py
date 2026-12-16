@@ -119,6 +119,24 @@ def test_turn_cli_overrides_model_on_configured_client(providers, monkeypatch, c
     assert [entry["model"] for entry in original_clients] == ["m-selected", "m-other"]
 
 
+def test_turn_suite_exercises_dedicated_provider_as_a_stronger_turn(providers, monkeypatch):
+    selected = providers([[[text_chunk("Fixture answer.")]]], names=["gemini-stronger"])
+    run_stream = agent.run_stream
+    stronger_flags = []
+
+    def observe_run_stream(*args, **kwargs):
+        stronger_flags.append(kwargs.get("stronger", False))
+        return run_stream(*args, **kwargs)
+
+    monkeypatch.setattr(agent, "run_stream", observe_run_stream)
+
+    result = asyncio.run(turns.run_suite("gemini-stronger", case="tutor"))
+
+    assert stronger_flags == [True]
+    assert result["turns"][0]["terminal"] == {"type": "done"}
+    assert len(selected.calls) == 1
+
+
 @pytest.mark.parametrize("case", ["research", "tutor", "coding"])
 def test_isolated_case_replays_fixed_history_after_research_rate_limit(providers, case):
     response = httpx.Response(429, request=httpx.Request("POST", "https://provider.example/chat"))

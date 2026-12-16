@@ -21,6 +21,8 @@ python -B -m evals.turns --live --provider groq > /tmp/agent-turns-groq.json
 
 Use `--model` to send a different model ID to the selected provider for that invocation.
 The runner uses that provider's configured endpoint and credentials.
+Select `--provider gemini-stronger` to isolate and evaluate the configured
+`GEMINI_STRONGER_MODEL` through the stronger turn path.
 
 ```sh
 python -B -m evals.turns --live --provider groq \

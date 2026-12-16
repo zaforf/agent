@@ -45,6 +45,7 @@ _provider_cooldowns: dict[str, float] = {}
 _PROVIDER_LABELS = {
     "gemini-chat": "Gemini chat model",
     "gemini-chat-fallback": "Gemini fallback model",
+    "gemini-stronger": "Dedicated Gemini model",
     "gemini-gemma4-26b": "Gemma 26B",
     "gemini-gemma4-31b": "Gemma 31B",
     "groq": "Groq",
@@ -155,6 +156,10 @@ def _request_profile(messages: list[dict]) -> str:
 
 
 def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[str, list[dict]]:
+    clients = [
+        entry for entry in _clients
+        if entry["name"] != "gemini-stronger" or (stronger and config.AGENT_STRONGER_PROVIDER == "gemini-stronger")
+    ]
     if stronger or config.AGENT_PROVIDER_MODE == "responsive":
         preferred_order = (
             "gemini-chat", "gemini-gemma4-26b", "groq", "cloudflare",
@@ -164,20 +169,20 @@ def _ordered_clients(messages: list[dict], *, stronger: bool = False) -> tuple[s
             preferred_order = tuple(dict.fromkeys((
                 config.AGENT_STRONGER_PROVIDER, "gemini-gemma4-31b", *preferred_order,
             )))
-        by_name = {entry["name"]: entry for entry in _clients}
+        by_name = {entry["name"]: entry for entry in clients}
         preferred = [by_name[name] for name in preferred_order if name in by_name]
         return "stronger" if stronger else "responsive", preferred + [
-            entry for entry in _clients if entry["name"] not in preferred_order
+            entry for entry in clients if entry["name"] not in preferred_order
         ]
 
     profile = _request_profile(messages)
     if profile != "fast":
-        return profile, _clients
+        return profile, clients
     preferred_order = ("gemini-chat", "groq", "cloudflare", "gemini-chat-fallback", "gemini-gemma4-26b", "cerebras")
-    by_name = {entry["name"]: entry for entry in _clients}
+    by_name = {entry["name"]: entry for entry in clients}
     preferred = [by_name[name] for name in preferred_order if name in by_name]
     return profile, preferred + [
-        entry for entry in _clients if entry["name"] not in preferred_order
+        entry for entry in clients if entry["name"] not in preferred_order
     ]
 
 
@@ -2085,8 +2090,8 @@ async def run_stream(
                     stream = None
                     yield {"type": "status", "stage": "fallback"}
                     continue
-                for entry in _clients:
-                    requests.outcomes.setdefault(entry["name"], "cooldown")
+                for attempt in requests.pending:
+                    requests.outcomes.setdefault(attempt.entry["name"], "cooldown")
                 detail = str(ProviderExhausted(requests.outcomes))
             tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), detail)
             yield {"type": "error", "detail": detail, "turn_messages": tm}
