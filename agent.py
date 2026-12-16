@@ -145,8 +145,17 @@ def _provider_recently_overloaded(name: str) -> bool:
 def _cooldown_provider(name: str, seconds: float, reason: str) -> None:
     if seconds <= 0:
         return
-    _provider_cooldowns[name] = time.monotonic() + seconds
-    log.warning("provider=%s cooldown=%.1fs reason=%s", name, seconds, reason)
+    now = time.monotonic()
+    _extend_provider_cooldown(name, now + seconds, now, reason)
+
+
+def _extend_provider_cooldown(name: str, until: float, now: float, reason: str) -> None:
+    if until <= now:
+        return
+    if _provider_cooldowns.get(name, 0.0) >= until:
+        return
+    _provider_cooldowns[name] = until
+    log.warning("provider=%s cooldown=%.1fs reason=%s", name, until - now, reason)
 
 
 def _request_profile(messages: list[dict]) -> str:
@@ -1199,15 +1208,20 @@ class _ToolQuotaRetry:
     def record(self, entry: dict, kwargs: dict, error: RateLimitError, reason: str, *, compacted: bool = False) -> None:
         name = entry["name"]
         limit = config.PROVIDER_TOOL_RETRY_MAX_WAIT_S
-        delay = _retry_after_seconds(error) if reason == "quota" and math.isfinite(limit) and limit > 0 else None
+        delay = _retry_after_seconds(error) if reason == "quota" else None
+        now = time.monotonic()
+        reset_at = now + (config.PROVIDER_RATE_LIMIT_COOLDOWN_S if delay is None else delay)
+        previous_cooldown = _provider_cooldowns.get(name, now)
+        _extend_provider_cooldown(name, reset_at, now, "rate_limit")
+        cooldown = _provider_cooldowns.get(name)
         messages = kwargs["messages"]
         after_tools = bool(messages and messages[-1]["role"] == "tool")
-        if self.used or delay is None or delay > limit or not after_tools:
-            _cooldown_provider(name, config.PROVIDER_RATE_LIMIT_COOLDOWN_S, "rate_limit")
+        if self.used or delay is None or not math.isfinite(limit) or not 0 < limit or delay > limit or not after_tools:
             # A fresh smaller request may fit the remaining token allowance.
             detail = str(error).lower()
             if (
                 not self.used and after_tools and kwargs.get("tools") and name == "groq"
+                and previous_cooldown <= now
                 and reason == "quota" and error.code not in ("insufficient_quota", "billing_hard_limit_reached")
                 and ("tokens per minute" in detail or "(tpm)" in detail)
             ):
@@ -1216,12 +1230,14 @@ class _ToolQuotaRetry:
                     request = {"model": kwargs["model"], "messages": synthesis, "max_tokens": kwargs["max_tokens"]}
                     if kwargs.get("stream"):
                         request["stream"] = True
-                    self.synthesis = (_provider_cooldowns.get(name), entry, request)
+                    self.synthesis = (cooldown, entry, request)
             return
 
-        ready_at = time.monotonic() + delay
-        _cooldown_provider(name, delay, "rate_limit")
-        cooldown = _provider_cooldowns.get(name)
+        # The cooldown may already have been extended by an overlapping turn.
+        # Do not treat a later deadline as permission to retry at this reset.
+        ready_at = max(reset_at, cooldown) if cooldown is not None else reset_at
+        if ready_at > now + limit:
+            return
         self.candidates[name] = (ready_at, cooldown, entry, kwargs.copy(), compacted)
 
     async def recover(self, outcomes: dict[str, str], compacted_providers: set[str]) -> tuple | _ProviderStream:

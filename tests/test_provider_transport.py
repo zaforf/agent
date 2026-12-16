@@ -716,7 +716,7 @@ def test_rate_limit_falls_through_without_sdk_retry(provider_client):
     def handler(request):
         requests.append(request.url.host)
         if request.url.host == "primary.test":
-            return httpx.Response(429, headers={"Retry-After": "0.001"}, json={"error": {"message": "quota"}})
+            return _quota_error("60")
         return _answer()
 
     install(handler)
@@ -734,7 +734,8 @@ def test_rate_limit_falls_through_without_sdk_retry(provider_client):
 @pytest.fixture
 def quota_timeline(monkeypatch):
     timeline = []
-    now = 100.0
+    started_at = now = 100.0
+    wall_started_at = 1_767_225_600  # 2026-01-01 00:00:00 UTC
 
     def advance(seconds):
         nonlocal now
@@ -748,7 +749,10 @@ def quota_timeline(monkeypatch):
         timeline.append(("tool", query))
         return f"Search results for {query}."
 
-    monkeypatch.setattr(agent, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(agent, "time", SimpleNamespace(
+        monotonic=lambda: now,
+        time=lambda: wall_started_at + (now - started_at),
+    ))
     monkeypatch.setattr(agent.asyncio, "sleep", record_sleep)
     monkeypatch.setattr(agent.config, "PROVIDER_TOOL_RETRY_MAX_WAIT_S", 10, raising=False)
     monkeypatch.setitem(agent.TOOL_FUNCTIONS, "web_search", search)
@@ -2277,6 +2281,106 @@ def test_local_stream_requires_tool_calls_finish_before_dispatch(
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    ("retry_after", "code", "before_reset", "after_reset"),
+    [
+        pytest.param("2", None, None, 3, id="short-header"),
+        pytest.param("0", None, None, 0, id="zero-header"),
+        pytest.param("90", None, 89, 90, id="long-header"),
+        pytest.param("Thu, 01 Jan 2026 00:01:30 GMT", None, 89, 90, id="http-date"),
+        pytest.param(None, None, 59, 60, id="missing-header"),
+        pytest.param("invalid", None, 59, 60, id="malformed-header"),
+        pytest.param("2", "insufficient_quota", 59, 60, id="insufficient-quota"),
+    ],
+)
+def test_groq_quota_cooldown_for_later_turns(
+    provider_client, load_configured_providers, quota_timeline, stream,
+    retry_after, code, before_reset, after_reset,
+):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    groq = ("request", "api.groq.com")
+    local = ("request", "127.0.0.1")
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if timeline == [groq]:
+            return _quota_error(retry_after, code=code)
+        return _answer(stream)
+
+    providers = load_configured_providers(**_LOCAL_ENV, GEMINI_API_KEY=None, CEREBRAS_API_KEY=None)
+    install(handler, providers=providers)
+    _assert_answer(client, stream, "groq-quota-initial", "local")
+    assert timeline == [groq, local]
+
+    expected = [groq, local]
+    if before_reset is not None:
+        advance(before_reset)
+        _assert_answer(client, stream, "groq-quota-before-reset", "local")
+        expected.append(local)
+
+    advance(after_reset - (before_reset or 0))
+    _assert_answer(client, stream, "groq-quota-after-reset", "groq")
+    assert timeline == [*expected, groq]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_initial_quota_step_does_not_retry_after_header_expires(provider_client, quota_timeline, stream):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    primary = ("request", "primary.test")
+    fallback = ("request", "fallback.test")
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if timeline == [primary]:
+            return _quota_error("2")
+        if timeline == [primary, fallback]:
+            advance(3)
+            return httpx.Response(403, json={"error": {"message": "denied"}})
+        return _answer(stream)
+
+    install(handler)
+    detail = _exhaustion_detail(client, stream, "initial-quota-header-expired")
+    assert "Gemma 26B reached a chat quota or rate limit" in detail
+    assert timeline == [primary, fallback]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(
+    ("after_tools", "retry_after"),
+    [
+        pytest.param(False, "2", id="initial-step"),
+        pytest.param(False, None, id="missing-header"),
+        pytest.param(True, "2", id="after-tools"),
+    ],
+)
+def test_quota_preserves_later_concurrent_cooldown(
+    provider_client, quota_timeline, stream, after_tools, retry_after,
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    primary = ("request", "primary.test")
+    expected = [primary, ("tool", "Austin"), primary] if after_tools else [primary]
+    later_reset = agent.time.monotonic() + 90
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if after_tools and timeline == [primary]:
+            return _lookup(stream)
+        if timeline == expected:
+            # A different turn set this deadline while the quota-limited request was in flight.
+            agent._provider_cooldowns["gemini-gemma4-26b"] = later_reset
+            return _quota_error(retry_after)
+        return _answer(stream)
+
+    install(handler, primary_only=True)
+    _exhaustion_detail(client, stream, "quota-concurrent-cooldown")
+    assert timeline == expected
+    assert agent._provider_cooldowns["gemini-gemma4-26b"] == later_reset
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
 @pytest.mark.parametrize("retry_after", ["0", "10"], ids=["already-due", "remaining-delay"])
 def test_short_quota_recovers_same_model_step(provider_client, quota_timeline, stream, retry_after):
     client, install = provider_client
@@ -2693,6 +2797,33 @@ def test_groq_tpm_synthesis_skips_ineligible_failures(
     if size_rejection:
         _assert_compact_retry_keeps_tools(*rejected_requests)
         assert "groq" not in agent._provider_cooldowns
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_groq_tpm_synthesis_respects_later_concurrent_cooldown(
+    provider_client, load_configured_providers, quota_timeline, stream,
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    groq = ("request", "api.groq.com")
+    expected = [groq, ("tool", "Austin"), groq]
+    later_reset = agent.time.monotonic() + 90
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if timeline == [groq]:
+            return _lookup(stream)
+        if timeline == expected:
+            # Another turn cooled down Groq while this request was in flight.
+            agent._provider_cooldowns["groq"] = later_reset
+            return _quota_error("25", _GROQ_TPM, code="rate_limit_exceeded")
+        return _answer(stream)
+
+    install(handler, providers=load_configured_providers(GEMINI_API_KEY=None, CEREBRAS_API_KEY=None))
+    detail = _exhaustion_detail(client, stream, "groq-tpm-concurrent-cooldown")
+    assert "Groq reached a chat quota or rate limit" in detail
+    assert timeline == expected
+    assert agent._provider_cooldowns["groq"] == later_reset
 
 
 def test_short_quota_recovers_after_fallback_stream_interrupts(provider_client, quota_timeline):
