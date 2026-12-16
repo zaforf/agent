@@ -132,18 +132,27 @@ async def _signature(handler):
 async def _non_retry(handler, status):
     response = _response(status)
     scenario = _Scenario(response)
-    _expect(await scenario.run(handler) is response)
+    _expect(await _outcome(handler, scenario) is response)
     _expect(scenario.events == [("get", 0.0)])
 
 
 async def _returns_after_retries(handler, scenario, delays, *, minimum=False):
-    _expect(await scenario.run(handler) is scenario.responses[-1])
+    _expect(await _outcome(handler, scenario) is scenario.responses[-1])
     requests = [when for action, when in scenario.events if action == "get"]
     _expect(len(requests) == len(delays) + 1)
     _expect(scenario.events[0] == ("get", 0.0) and scenario.events[-1][0] == "get")
     for start, end, delay in zip(requests, requests[1:], delays):
         elapsed = end - start
         _expect(delay <= elapsed < 30 if minimum else isclose(elapsed, delay, abs_tol=1e-6))
+
+
+async def _outcome(handler, scenario, **kwargs):
+    result = await scenario.run(handler, **kwargs)
+    # The broken starter returns the unawaited SDK coroutine. The check still
+    # fails, but the discarded coroutine should never produce a runtime warning.
+    if inspect.iscoroutine(result):
+        result.close()
+    return result
 
 
 async def _delay(handler, header, seconds, *, minimum=False):
@@ -171,7 +180,7 @@ async def _interrupt(handler, operation, request, *, deadline=False):
     # Retain the event loop's timer ordering while advancing its clock through
     # the first retry and then beyond the whole-handler deadline.
     with patch.object(loop, "time", lambda: real_time() + scenario.elapsed):
-        task = asyncio.create_task(scenario.run(handler, timeout_seconds=2.0))
+        task = asyncio.create_task(_outcome(handler, scenario, timeout_seconds=2.0))
         task.add_done_callback(lambda _: scenario.entered.set())
         try:
             await scenario.entered.wait()
