@@ -953,12 +953,7 @@ def _is_transient_provider_error(error: APIError) -> bool:
     return isinstance(error, APIConnectionError) or status in (408, 409) or 500 <= status < 600
 
 
-def _retry_after_seconds(error: RateLimitError) -> float | None:
-    if error.code in ("insufficient_quota", "billing_hard_limit_reached"):
-        return None
-    value = error.response.headers.get("retry-after")
-    if value is None:
-        return None
+def _retry_header_seconds(value: str) -> float | None:
     try:
         delay = float(value)
     except ValueError:
@@ -968,6 +963,34 @@ def _retry_after_seconds(error: RateLimitError) -> float | None:
             return None
         delay = max(0.0, delay)
     return delay if math.isfinite(delay) and delay >= 0 else None
+
+
+def _retry_after_seconds(error: RateLimitError, *, provider: str = "") -> float | None:
+    if error.code in ("insufficient_quota", "billing_hard_limit_reached"):
+        return None
+    if value := error.response.headers.get("retry-after"):
+        delay = _retry_header_seconds(value)
+        if delay is not None:
+            return delay
+    if not provider.startswith("gemini-"):
+        return None
+
+    # Gemini's OpenAI-compatible endpoint can wrap Google RPC status in an array.
+    statuses = error.body if isinstance(error.body, list) else [error.body]
+    for item in statuses:
+        status = item.get("error", item) if isinstance(item, dict) else None
+        if not isinstance(status, dict) or status.get("status") != "RESOURCE_EXHAUSTED":
+            continue
+        details = status.get("details")
+        if not isinstance(details, list):
+            continue
+        for detail in details:
+            if not isinstance(detail, dict) or detail.get("@type") != "type.googleapis.com/google.rpc.RetryInfo":
+                continue
+            duration = detail.get("retryDelay")
+            if isinstance(duration, str) and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,9})?s", duration):
+                return float(duration[:-1])
+    return None
 
 
 def _groq_request_exceeds_remaining_tokens(error: RateLimitError) -> bool:
@@ -1302,7 +1325,7 @@ class _ToolQuotaRetry:
     def record(self, entry: dict, kwargs: dict, error: RateLimitError, reason: str, *, compacted: bool = False) -> None:
         name = entry["name"]
         limit = config.PROVIDER_TOOL_RETRY_MAX_WAIT_S
-        delay = _retry_after_seconds(error) if reason == "quota" else None
+        delay = _retry_after_seconds(error, provider=name) if reason == "quota" else None
         now = time.monotonic()
         reset_at = now + (config.PROVIDER_RATE_LIMIT_COOLDOWN_S if delay is None else delay)
         previous_cooldown = _provider_cooldowns.get(name, now)

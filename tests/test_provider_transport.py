@@ -884,6 +884,15 @@ def _quota_error(retry_after, message="quota", *, remaining_tokens=None, **error
     return httpx.Response(429, headers=headers, json={"error": {"message": message, **error_fields}})
 
 
+def _google_retry_info_error(retry_delay, *, detail_type="RetryInfo"):
+    return httpx.Response(429, json=[{"error": {
+        "code": 429,
+        "status": "RESOURCE_EXHAUSTED",
+        "message": "Quota exhausted.",
+        "details": [{"@type": f"type.googleapis.com/google.rpc.{detail_type}", "retryDelay": retry_delay}],
+    }}])
+
+
 @pytest.mark.parametrize("tail", ["gated-eof", "read-error", "cooperative-usage"])
 def test_stream_dispatches_completed_tool_batch_without_waiting_for_tail(provider_client, monkeypatch, tail):
     client, install = provider_client
@@ -2628,6 +2637,83 @@ def test_short_quota_recovers_same_model_step(provider_client, quota_timeline, s
     assert [m["content"] for m in messages[1:4]] == ["earlier question", "earlier answer", "hello"]
     assert messages[-2]["tool_calls"][0]["id"] == messages[-1]["tool_call_id"] == "lookup-Austin"
     assert messages[-1]["content"] == "Search results for Austin."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_gemini_retry_info_retries_completed_tool_step(
+    provider_client, load_configured_providers, quota_timeline, stream,
+):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    gemini = ("request", "generativelanguage.googleapis.com")
+    groq = ("request", "api.groq.com")
+    requests = []
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _lookup(stream)
+        if request.url.host == groq[1]:
+            advance(1)
+            return httpx.Response(403, json={"error": {"message": "Denied."}})
+        if len(requests) == 2:
+            return _google_retry_info_error("2.25s")
+        return _answer(stream)
+
+    install(handler, providers=[
+        entry for entry in load_configured_providers() if entry["name"] in {"gemini-gemma4-26b", "groq"}
+    ])
+    _assert_answer(client, stream, "gemini-retry-info", "gemini-gemma4-26b")
+    assert timeline == [gemini, ("tool", "Austin"), gemini, groq, ("sleep", 1.25), gemini]
+
+    initial, rejected, _, retry = requests
+    assert retry == rejected
+    assert retry["tools"] == initial["tools"] and retry["tool_choice"] == "auto"
+    assert retry["messages"][:-2] == initial["messages"]
+    assistant, result = retry["messages"][-2:]
+    assert assistant["tool_calls"] == [_native_call("lookup-Austin", "web_search", {"query": "Austin"})]
+    assert result == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin",
+        "content": "Search results for Austin.",
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize(("route", "delay", "detail_type", "cooldown"), [
+    pytest.param("gemini-gemma4-26b", "58860s", "RetryInfo", 58_860, id="long-delay"),
+    pytest.param("gemini-gemma4-26b", "2.25ms", "RetryInfo", 60, id="malformed-duration"),
+    pytest.param("gemini-gemma4-26b", "2.25s", "QuotaFailure", 60, id="unrelated-detail"),
+    pytest.param("groq", "2.25s", "RetryInfo", 60, id="other-provider"),
+])
+def test_google_retry_info_only_sets_an_applicable_route_cooldown(
+    provider_client, load_configured_providers, quota_timeline, stream, route, delay, detail_type, cooldown,
+):
+    client, install = provider_client
+    timeline, advance = quota_timeline
+    entry = next(entry for entry in load_configured_providers() if entry["name"] == route)
+    attempt = ("request", httpx.URL(entry["base_url"]).host)
+    expected = [attempt, ("tool", "Austin"), attempt]
+
+    def handler(request):
+        timeline.append(("request", request.url.host))
+        if timeline == [attempt]:
+            return _lookup(stream)
+        if timeline == expected:
+            return _google_retry_info_error(delay, detail_type=detail_type)
+        return _answer(stream)
+
+    install(handler, providers=[entry])
+    _exhaustion_detail(client, stream, "retry-info-after-tool")
+    assert timeline == expected
+
+    advance(cooldown - 1)
+    _exhaustion_detail(client, stream, "retry-info-before-reset")
+    assert timeline == expected
+
+    advance(1)
+    _assert_answer(client, stream, "retry-info-after-reset", route)
+    assert timeline == [*expected, attempt]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
