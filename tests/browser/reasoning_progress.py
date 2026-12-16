@@ -1,7 +1,6 @@
 """Run with `uv run --no-project --with playwright python tests/browser/reasoning_progress.py`.
 
-Uses installed Chrome and a loopback SSE server. Each assertion runs before
-the next frame is sent, while the response is still open.
+Uses installed Chrome and a loopback SSE server with test-controlled frames and EOF.
 """
 
 import json
@@ -20,7 +19,7 @@ HTML = Path(__file__).resolve().parents[2] / "static/index.html"
 
 
 @contextmanager
-def mock_chat(history):
+def mock_chat(history, *, truncate_body=False):
     events = Queue()
     requests = Queue()
 
@@ -53,6 +52,9 @@ def mock_chat(history):
             elif self.path in ("/chat/stream", "/chat/stream/recover"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
+                if truncate_body:
+                    # Closing before this many bytes makes Chrome reject reader.read().
+                    self.send_header("Content-Length", "1000000")
                 self.end_headers()
                 with suppress(BrokenPipeError, ConnectionResetError):
                     for event in iter(events.get, None):
@@ -83,8 +85,10 @@ class ReasoningProgressTest(unittest.TestCase):
         cls.browser = playwright.chromium.launch(channel="chrome")
         cls.addClassCleanup(cls.browser.close)
 
-    def open_chat(self, **history_fields):
-        origin, events, requests = self.enterContext(mock_chat({"messages": [], **history_fields}))
+    def open_chat(self, *, truncate_body=False, **history_fields):
+        origin, events, requests = self.enterContext(
+            mock_chat({"messages": [], **history_fields}, truncate_body=truncate_body)
+        )
         page = self.browser.new_page()
         self.addCleanup(page.close)
 
@@ -104,8 +108,8 @@ class ReasoningProgressTest(unittest.TestCase):
         page.goto(origin)
         return page, events, requests
 
-    def start_chat(self):
-        page, events, _ = self.open_chat()
+    def start_chat(self, *, truncate_body=False):
+        page, events, _ = self.open_chat(truncate_body=truncate_body)
         page.get_by_role("textbox").fill("Show progress for this reply")
         page.get_by_role("button", name="Send", exact=True).click()
         return page, events
@@ -141,6 +145,133 @@ class ReasoningProgressTest(unittest.TestCase):
         self.expect_progress(page, events, {"type": "thinking_done"}, "preparing answer")
         self.expect_progress(page, events, status("answering", elapsed_ms=4000), "preparing answer · 4s")
         self.expect_first_text(page, events)
+
+    def test_rejoin_after_early_eof(self):
+        self.check_rejoin(truncate_body=False)
+
+    def test_rejoin_after_body_read_failure(self):
+        self.check_rejoin(truncate_body=True)
+
+    def check_rejoin(self, *, truncate_body):
+        page, events, requests = self.open_chat(truncate_body=truncate_body)
+        navigations = []
+        page.on("framenavigated", lambda frame: navigations.append(frame.url))
+        composer = page.get_by_role("textbox")
+        prompt = "Check the forecast"
+        composer.fill(prompt)
+        page.get_by_role("button", name="Send", exact=True).click()
+        steps = [
+            {"type": "tool_call", "name": "forecast", "args": {"city": "Chicago"}},
+            {"type": "tool_result", "name": "forecast", "result": "Sunny"},
+        ]
+        for step in steps:
+            events.put(step)
+        events.put({"type": "text_chunk", "text": "Chicago is"})
+        call = page.locator("#messages .row.tool-call")
+        result = page.locator("#messages .row.tool-result")
+        reply = page.locator("#messages .row.agent")
+        expect(call).to_be_visible()
+        expect(result).to_be_visible()
+        expect(reply).to_have_text("Chicago is")
+        expect(reply).to_be_visible()
+        composer.fill("What about tomorrow?")
+
+        # Let the prefix's last drain finish, then hold the next chunk in the queue.
+        page.evaluate("""() => new Promise(resolve => requestAnimationFrame(() => {
+            window.savedRAF = window.requestAnimationFrame;
+            window.requestAnimationFrame = () => 0;
+            resolve();
+        }))""")
+        events.put({"type": "text_chunk", "text": " sunny"})
+        self.expect_progress(page, events, status("answering"), "preparing answer")
+        expect(reply).to_have_text("Chicago is")
+
+        path, payload = requests.get(timeout=2)
+        self.assertEqual(path, "/chat/stream")
+        history = f"**/sessions/{payload['session_id']}/history"
+        answer = "Chicago is sunny today."
+        messages = [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": answer, "steps": steps},
+        ]
+        # Playwright handles the newest route first, then falls through on later polls.
+        page.route(history, lambda route: route.fulfill(json={"active": False, "messages": messages}))
+        page.route(history, lambda route: route.fulfill(json={"active": True, "messages": []}), times=1)
+        events.put(None)
+
+        expect(page.locator("#thinking-lbl")).to_have_text("reconnecting to reply")
+        expect(reply).to_have_text("Chicago is sunny")
+        page.evaluate("() => { window.requestAnimationFrame = window.savedRAF; }")
+        expect(reply).to_have_text([answer], timeout=8000)
+        expect(reply).to_be_visible()
+        expect(page.locator("#messages .row.user")).to_have_text([prompt])
+        expect(call).to_have_count(1)
+        expect(result).to_have_count(1)
+        expect(composer).to_have_text("What about tomorrow?")
+        self.assertEqual(navigations, [])
+        self.assertTrue(requests.empty(), "Unexpected additional POST")
+
+    def test_old_poll_cannot_replace_new_session_or_draft(self):
+        page, events = self.start_chat()
+        self.expect_progress(page, events, status("waiting"), "waiting")
+        old_sid = page.evaluate("localStorage.sid")
+        history = f"**/sessions/{old_sid}/history"
+        page.clock.install()
+        page.evaluate("""oldSid => {
+            const fetch = window.fetch.bind(window);
+            window.oldPollRequests = 0;
+            window.fetch = async (url, options) => {
+                const oldPoll = url === `/sessions/${oldSid}/history`;
+                if (oldPoll) window.oldPollRequests++;
+                const response = await fetch(url, options);
+                if (oldPoll) setTimeout(() => window.oldPollResolved = true, 0);
+                return response;
+            };
+        }""", old_sid)
+        pending = []
+        page.route(history, pending.append)
+        events.put(None)
+        expect(page.locator("#thinking-lbl")).to_have_text("reconnecting to reply")
+        with page.expect_request(history):
+            page.clock.fast_forward(2000)
+        page.clock.fast_forward(2000)
+        self.assertEqual(page.evaluate("window.oldPollRequests"), 1)
+
+        page.keyboard.press("Alt+n")
+        expect(page.locator("#messages .empty-hint")).to_be_visible()
+        new_sid = page.evaluate("localStorage.sid")
+        self.assertNotEqual(new_sid, old_sid)
+        composer = page.get_by_role("textbox")
+        composer.fill("Draft for the new session")
+
+        pending[0].fulfill(json={
+            "active": False,
+            "messages": [{"role": "assistant", "content": "Old answer"}],
+        })
+        page.wait_for_function("window.oldPollResolved", timeout=5000)
+        self.assertEqual(page.evaluate("localStorage.sid"), new_sid)
+        expect(page.locator("#messages .empty-hint")).to_be_visible()
+        expect(composer).to_have_text("Draft for the new session")
+
+    def test_stop_aborts_open_stream_without_polling(self):
+        page, events = self.start_chat()
+        self.expect_progress(page, events, status("waiting"), "waiting")
+        # Keep SSE open so the cancel response triggers the client's AbortError.
+        with page.expect_response("**/chat/stream/cancel") as cancel:
+            page.get_by_role("button", name="Stop", exact=True).click()
+        self.assertTrue(cancel.value.ok)
+        expect(page.get_by_role("button", name="Send", exact=True)).to_be_enabled()
+        expect(page.locator("#thinking-ind")).to_be_hidden()
+        self.assertIsNone(page.evaluate("_rejoinPollTimer"))
+
+    def test_body_read_failure_after_done_keeps_only_answer(self):
+        page, events = self.start_chat(truncate_body=True)
+        events.put({"type": "text_chunk", "text": "Complete answer."})
+        with page.expect_console_message(lambda msg: msg.text.startswith("[agent] done")):
+            events.put({"type": "done", "provider": "fixture-model"})
+        events.put(None)
+        expect(page.get_by_role("button", name="Send", exact=True)).to_be_enabled()
+        expect(page.locator("#messages .row.agent")).to_have_text(["Complete answer."])
 
     def test_stop_clears_progress_and_restores_recovery_action(self):
         page, events, requests = self.open_chat(recoverable_turn_id=42)

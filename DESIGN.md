@@ -595,6 +595,8 @@ When a `tool_call` event arrives mid-stream:
 
 This guarantees text → tool → text ordering is reflected in the DOM regardless of what arrives when.
 
+If an accepted regular chat stream ends or its body read fails before `done`, `error`, or `cancelled`, the browser shows all received reply text and polls `GET /sessions/{id}/history`. When the turn finishes, it replaces the feed with the saved history, including tool steps. The original submission runs once. The composer remains editable, keeps its draft, and resumes sending after the history renders. An explicit Stop skips reconnecting, and switching sessions discards the old poll. A connection failure after a terminal event leaves the terminal result in place. The **Finish from tool results** action uses its own recovery status and history refresh.
+
 ### 9.4 History loading on page load / session switch
 
 Calls `GET /sessions/{id}/history` which returns the display-friendly format (`get_display_history()`). For each message:
