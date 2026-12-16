@@ -27,6 +27,7 @@ _OPENAI_BASE_URL = "https://api.openai.com/v1"
 _LOCAL_MODEL = "test-local-model"
 _LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 _LOCAL_ENV = {"AGENT_LOCAL_MODEL": _LOCAL_MODEL, "AGENT_LOCAL_BASE_URL": _LOCAL_BASE_URL}
+_GROQ_QWEN_MODEL = "qwen/qwen3.8-27b"
 
 
 @pytest.fixture
@@ -44,6 +45,7 @@ def load_provider_config(monkeypatch):
             "AGENT_STRONGER_PROVIDER": None,
             "GROQ_API_KEY": "test-groq",
             "GROQ_MODEL": "test-groq-model",
+            "GROQ_REASONING_EFFORT": None,
             "CEREBRAS_API_KEY": "test-cerebras",
             "CLOUDFLARE_ACCOUNT_ID": None,
             "CLOUDFLARE_API_TOKEN": None,
@@ -692,15 +694,19 @@ def _lookup(stream, query="Austin"):
     return _tool_call_response(stream, call_id=f"lookup-{query}", name="web_search", arguments={"query": query})
 
 
-def _tool_call_response(stream, *, call_id, name, arguments, stream_finish_reason=None, extra_content=None):
+def _tool_call_response(
+    stream, *, call_id, name, arguments, stream_finish_reason=None, extra_content=None, reasoning=None,
+):
     call = {
         "id": call_id, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)},
     }
     if extra_content is not None:
         call["extra_content"] = extra_content
+    reasoning_fields = {} if reasoning is None else {"reasoning": reasoning}
     if stream:
-        output = _sse_chunk(tool_calls=[{"index": 0, **call}])
+        output = _sse_chunk(**reasoning_fields) if reasoning_fields else b""
+        output += _sse_chunk(tool_calls=[{"index": 0, **call}])
         if stream_finish_reason is not None:
             output += _sse_chunk(finish_reason=stream_finish_reason)
         return httpx.Response(
@@ -715,7 +721,7 @@ def _tool_call_response(stream, *, call_id, name, arguments, stream_finish_reaso
         "model": "test",
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+            "message": {"role": "assistant", "content": None, "tool_calls": [call], **reasoning_fields},
             "finish_reason": "tool_calls",
         }],
     })
@@ -754,6 +760,124 @@ def _assert_answer(client, stream, session_id, provider, *, answer="Fallback ans
         assert response.status_code == 200, response.text
         assert response.json()["provider"] == provider
         assert response.json()["response"] == answer
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+def test_groq_qwen_reasoning_survives_retry_and_tool_continuation(
+    provider_client, load_configured_providers, quota_timeline, monkeypatch, stream,
+):
+    client, install = provider_client
+    timeline, _ = quota_timeline
+    requests = []
+    reasoning = "Private fixture reasoning."
+
+    def handler(request):
+        assert request.url.host == "api.groq.com"
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        if len(requests) == 2:
+            return _tool_call_response(
+                stream, call_id="lookup-Austin", name="web_search", arguments={"query": "Austin"},
+                stream_finish_reason="tool_calls", reasoning=reasoning,
+            )
+        return _answer(stream, model=_GROQ_QWEN_MODEL)
+
+    monkeypatch.setattr(agent.config, "GROQ_REASONING_EFFORT", "medium", raising=False)
+    providers = load_configured_providers(GROQ_MODEL=_GROQ_QWEN_MODEL)
+    install(handler, providers=[entry for entry in providers if entry["name"] == "groq"])
+
+    if stream:
+        events = _stream_turn(client, "groq-qwen-tools")
+        assert events[-1]["type"] == "done" and events[-1]["provider"] == "groq", events[-1]
+        assert any(event["type"] == "status" and event["stage"] == "reasoning" for event in events)
+        assert [event["text"] for event in events if event["type"] == "text_chunk"] == ["Fallback answer."]
+    else:
+        _assert_answer(client, stream, "groq-qwen-tools", "groq")
+
+    initial, retry, continuation = requests
+    assert timeline == [("sleep", 1), ("tool", "Austin")]
+    assert initial == retry
+    assert initial["model"] == _GROQ_QWEN_MODEL and initial.get("stream", False) is stream
+    assert initial["tools"] and initial["tool_choice"] == "auto"
+    assistant, tool = continuation["messages"][-2:]
+    assert assistant["role"] == "assistant" and assistant["tool_calls"][0]["id"] == "lookup-Austin"
+    assert tool == {
+        "role": "tool", "name": "web_search", "tool_call_id": "lookup-Austin",
+        "content": "Search results for Austin.",
+    }
+    assert continuation == {**initial, "messages": [*initial["messages"], assistant, tool]}
+    assert initial.get("reasoning_effort") == "medium"
+    assert initial.get("reasoning_format") == "parsed"
+
+
+@pytest.mark.parametrize(
+    "model, effort",
+    [(_GROQ_QWEN_MODEL, None), (f"{_GROQ_QWEN_MODEL}-preview", "high")],
+    ids=["unset-effort", "unsupported-model"],
+)
+def test_groq_omits_reasoning_fields_without_supported_model_and_effort(
+    provider_client, load_provider_config, monkeypatch, model, effort,
+):
+    client, install = provider_client
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return _answer(False, model=model)
+
+    settings = load_provider_config(GROQ_MODEL=model, GROQ_REASONING_EFFORT=effort)
+    monkeypatch.setattr(agent.config, "GROQ_REASONING_EFFORT", settings["GROQ_REASONING_EFFORT"])
+    install(handler, providers=[entry for entry in settings["PROVIDERS"] if entry["name"] == "groq"])
+
+    _assert_answer(client, False, "groq-no-reasoning", "groq")
+
+    body, = requests
+    assert body["model"] == model
+    assert {"reasoning_effort", "reasoning_format"}.isdisjoint(body)
+
+
+@pytest.mark.parametrize(
+    "model, effort",
+    [
+        (_GROQ_QWEN_MODEL, "high"),
+        ("openai/gpt-oss-120b", "medium"),
+        ("openai/gpt-oss-20b", "low"),
+        ("meta-models/muse-spark-open", "high"),
+    ],
+)
+def test_groq_stronger_reasoning_does_not_leak_to_gemini_fallback(
+    provider_client, load_provider_config, monkeypatch, model, effort,
+):
+    client, install = provider_client
+    requests = []
+
+    def handler(request):
+        host = request.url.host
+        requests.append((host, json.loads(request.content)))
+        if host == "api.groq.com":
+            return httpx.Response(503, json={"error": {"message": "unavailable"}})
+        return _answer(False, model=model)
+
+    settings = load_provider_config(
+        GROQ_MODEL=model, GROQ_REASONING_EFFORT=effort, GEMINI_CHAT_MODEL=model,
+        AGENT_STRONGER_PROVIDER="groq",
+    )
+    for name in ("GROQ_REASONING_EFFORT", "AGENT_STRONGER_PROVIDER"):
+        monkeypatch.setattr(agent.config, name, settings[name])
+    install(handler, providers=[entry for entry in settings["PROVIDERS"] if entry["name"] in {"groq", "gemini-chat"}])
+
+    _assert_answer(client, False, "groq-reasoning-fallback", "gemini-chat", stronger=True)
+
+    (groq_host, groq), (gemini_host, gemini) = requests
+    assert (groq_host, gemini_host) == ("api.groq.com", "generativelanguage.googleapis.com")
+    assert groq["model"] == gemini["model"] == model
+    assert groq["reasoning_effort"] == effort
+    if model == _GROQ_QWEN_MODEL:
+        assert groq["reasoning_format"] == "parsed"
+    else:
+        assert "reasoning_format" not in groq
+    assert {"reasoning_effort", "reasoning_format"}.isdisjoint(gemini)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])

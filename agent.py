@@ -904,9 +904,19 @@ class _ProviderStream:
     prefetched: tuple[list[ChatCompletionChunk], AsyncIterator[ChatCompletionChunk] | None] | None = None
 
 
+_GROQ_REASONING_MODELS = frozenset({
+    "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "meta-models/muse-spark-open",
+})
+
+
 async def _create_provider_completion(entry: dict, kwargs: dict):
     if entry["name"] == openai_responses.PROVIDER:
         return await openai_responses.create(entry["client"], effort=config.OPENAI_STRONGER_EFFORT, **kwargs)
+    if entry["name"] == "groq" and config.GROQ_REASONING_EFFORT and kwargs["model"] in _GROQ_REASONING_MODELS:
+        kwargs = {**kwargs, "reasoning_effort": config.GROQ_REASONING_EFFORT}
+        if kwargs["model"] == "qwen/qwen3.8-27b":
+            # Parsed reasoning stays separate from answer text and works with tools.
+            kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}), "reasoning_format": "parsed"}
     return await entry["client"].chat.completions.create(**kwargs)
 
 

@@ -119,6 +119,13 @@ def test_turn_cli_overrides_model_on_configured_client(providers, monkeypatch, c
     assert [entry["model"] for entry in original_clients] == ["m-selected", "m-other"]
 
 
+def test_turn_report_records_groq_effort_for_the_requested_model(providers, monkeypatch):
+    providers([[[text_chunk("Fixture answer.")]]], names=["groq"])
+    monkeypatch.setattr(agent.config, "GROQ_REASONING_EFFORT", "low")
+    report = asyncio.run(turns.run_suite("groq", case="tutor", model="qwen/qwen3.8-27b"))
+    assert report["reasoning_effort"] == "low"
+
+
 def test_turn_suite_exercises_dedicated_provider_as_a_stronger_turn(providers, monkeypatch):
     selected = providers([[[text_chunk("Fixture answer.")]]], names=["gemini-stronger"])
     run_stream = agent.run_stream

@@ -61,6 +61,8 @@ python -B -m evals.turns --live --provider groq \
   --model '<candidate-model-id>' --case coding > /tmp/agent-turns-candidate-coding.json
 ```
 
+For supported Groq models, set `GROQ_REASONING_EFFORT` to compare the same tool turn across reasoning budgets. Hold the model, history, and tool fixtures fixed. The report includes the configured effort or `provider default`.
+
 `--case research`, `--case tutor`, and `--case coding` each measure one turn. Research
 starts with empty history. Tutoring replays a short, fixed research exchange with the
 official fixture's retry rule and citation. Coding replays the same research exchange

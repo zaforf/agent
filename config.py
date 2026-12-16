@@ -20,6 +20,10 @@ BRAVE_SEARCH_QUOTA_COOLDOWN_S = float(os.environ.get("BRAVE_SEARCH_QUOTA_COOLDOW
 # editing several modules independently.
 CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_REASONING_EFFORT = os.environ.get("GROQ_REASONING_EFFORT", "").strip().lower()
+if GROQ_REASONING_EFFORT not in ("", "low", "medium", "high"):
+    log.warning("Invalid GROQ_REASONING_EFFORT; using the model default")
+    GROQ_REASONING_EFFORT = ""
 CLOUDFLARE_MODEL = os.environ.get("CLOUDFLARE_MODEL", "").strip() or "@cf/openai/gpt-oss-120b"
 KILO_FREE_MODEL = os.environ.get("KILO_FREE_MODEL", "").strip()
 KILO_FREE_BASE_URL = "https://ai-gateway.kilo.ai/api/v1"
