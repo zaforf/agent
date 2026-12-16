@@ -7,7 +7,8 @@ import re
 import time
 from contextlib import suppress
 from pathlib import Path
-from openai import AsyncOpenAI, RateLimitError, APIError, APIConnectionError
+import httpx
+from openai import APIConnectionError, APIError, APITimeoutError, AsyncOpenAI, RateLimitError
 import config
 from config import PROVIDERS
 from summarizer import summarize_gemma
@@ -23,7 +24,12 @@ _clients: list[dict] = [
     {
         "name":   p["name"],
         "model":  p["model"],
-        "client": AsyncOpenAI(api_key=p["api_key"], base_url=p["base_url"]),
+        "client": AsyncOpenAI(
+            api_key=p["api_key"],
+            base_url=p["base_url"],
+            max_retries=0,
+            timeout=httpx.Timeout(30.0, connect=5.0, read=config.PROVIDER_IDLE_READ_TIMEOUT_S),
+        ),
     }
     for p in PROVIDERS if p["api_key"]
 ]
@@ -613,6 +619,11 @@ def _extract_calls(msg) -> list[dict]:
 
 # ── Provider calls ────────────────────────────────────────────────────────────
 
+def _is_transient_provider_error(error: APIError) -> bool:
+    status = getattr(error, "status_code", 0) or 0
+    return isinstance(error, APIConnectionError) or status in (408, 409) or 500 <= status < 600
+
+
 async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
     """Non-streaming call; walks provider chain with retries."""
     if not _clients:
@@ -648,13 +659,20 @@ async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
                 )
                 log.warning("provider=%s rate limited; skipping to next provider: %s", entry["name"], e)
                 break
-            except APIConnectionError as e:
+            except APITimeoutError as e:
                 last_err = e
-                log.warning("provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
-                if attempt < 2:
-                    await asyncio.sleep(2 ** attempt)
+                _cooldown_provider(
+                    entry["name"], config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout"
+                )
+                log.warning("provider=%s request timed out; skipping to next provider", entry["name"])
+                break
             except APIError as e:
                 last_err = e
+                if _is_transient_provider_error(e):
+                    log.warning("provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+                    continue
                 if _is_input_too_large(e) and not compacted:
                     kwargs["messages"] = _compact_messages(messages)
                     compacted = True
@@ -674,7 +692,7 @@ async def _call(messages: list[dict], use_tools: bool = True) -> tuple:
     raise RuntimeError(f"All providers exhausted. Last error: {last_err}")
 
 
-async def _call_stream(messages: list[dict]) -> tuple:
+async def _call_stream(messages: list[dict], *, interrupted_providers: set[str]) -> tuple:
     """Streaming call; walks provider chain with retries."""
     if not _clients:
         raise RuntimeError("No providers configured.")
@@ -683,7 +701,7 @@ async def _call_stream(messages: list[dict]) -> tuple:
     log.info("stream request profile=%s", profile)
     last_err = None
     for entry in clients:
-        if not _provider_available(entry["name"]):
+        if entry["name"] in interrupted_providers or not _provider_available(entry["name"]):
             log.info("stream provider=%s temporarily unavailable; skipping", entry["name"])
             continue
         kwargs = dict(
@@ -711,13 +729,21 @@ async def _call_stream(messages: list[dict]) -> tuple:
                 )
                 log.warning("stream provider=%s rate limited; skipping to next provider: %s", entry["name"], e)
                 break
-            except APIConnectionError as e:
+            except APITimeoutError as e:
                 last_err = e
-                log.warning("stream provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
-                if attempt < 2:
-                    await asyncio.sleep(2 ** attempt)
+                interrupted_providers.add(entry["name"])
+                _cooldown_provider(
+                    entry["name"], config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "request_timeout"
+                )
+                log.warning("stream provider=%s request timed out; skipping to next provider", entry["name"])
+                break
             except APIError as e:
                 last_err = e
+                if _is_transient_provider_error(e):
+                    log.warning("stream provider=%s attempt=%d retryable error: %s", entry["name"], attempt, e)
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+                    continue
                 if _is_input_too_large(e) and not compacted:
                     kwargs["messages"] = _compact_messages(messages)
                     compacted = True
@@ -1128,6 +1154,7 @@ async def run_stream(
     provider_used = _clients[0]["name"] if _clients else "none"
     # Pending background summarization tasks: (message_dict, asyncio.Task)
     pending_summaries: list[tuple[dict, asyncio.Task]] = []
+    interrupted_providers: set[str] = set()
 
     for iteration in range(MAX_TOOL_ITERATIONS):
         provider = None
@@ -1139,7 +1166,9 @@ async def run_stream(
             # establishing the stream.  Some reasoning models do not emit a
             # first chunk for many seconds, and their first chunk may be
             # hidden thinking rather than visible text.
-            stream_task = asyncio.create_task(_call_stream(messages))
+            stream_task = asyncio.create_task(
+                _call_stream(messages, interrupted_providers=interrupted_providers)
+            )
             wait_started = time.monotonic()
             try:
                 while not stream_task.done():
@@ -1224,6 +1253,7 @@ async def run_stream(
                     elif stripper._state == "buffering":
                         yield {"type": "thinking_chars", "count": len(stripper._buf)}
 
+            interrupted_providers.clear()
             # Flush any partial thought buffer
             tail = stripper.finalize()
             if tail and not tool_mode:
@@ -1354,12 +1384,12 @@ async def run_stream(
                 return
         except asyncio.CancelledError:
             raise
-        except APIConnectionError as e:
-            # A stream can fail after the request was accepted but before any
-            # user-visible content/tool call arrived. In that narrow window,
-            # skip the interrupted provider and let the next iteration use a
-            # fallback. Once output exists, never silently duplicate or stitch
-            # responses together.
+        except (APIConnectionError, httpx.TransportError) as e:
+            # Body reads run outside the SDK's request retry loop and can raise raw HTTPX errors.
+            detail = str(e) or type(e).__name__
+            if isinstance(e, httpx.ReadTimeout):
+                detail = f"Provider stream timed out after {config.PROVIDER_IDLE_READ_TIMEOUT_S:g}s without data."
+            # An interrupted stream can restart safely before receiving model output.
             if (
                 provider
                 and not raw_parts
@@ -1367,15 +1397,21 @@ async def run_stream(
                 and not tool_calls_slots
                 and iteration + 1 < MAX_TOOL_ITERATIONS
             ):
+                interrupted_providers.add(provider)
                 _cooldown_provider(
                     provider,
                     config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S,
                     "stream_interrupt",
                 )
-                yield {"type": "status", "stage": "fallback"}
-                continue
-            tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), str(e))
-            yield {"type": "error", "detail": str(e), "turn_messages": tm}
+                if any(
+                    entry["name"] not in interrupted_providers and _provider_available(entry["name"])
+                    for entry in _clients
+                ):
+                    log.warning("stream provider=%s interrupted before output: %s", provider, detail)
+                    yield {"type": "status", "stage": "fallback"}
+                    continue
+            tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), detail)
+            yield {"type": "error", "detail": detail, "turn_messages": tm}
             return
         except Exception as e:
             tm = _turn_messages_for_stream_error(messages, turn_start, "".join(visible_parts), str(e))

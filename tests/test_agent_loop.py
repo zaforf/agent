@@ -632,7 +632,7 @@ def test_streaming_emits_text_chunks_and_done(monkeypatch, tmp_system_prompt, pr
 
 
 def test_streaming_reports_provider_wait(monkeypatch, tmp_system_prompt, providers):
-    async def delayed_call(_messages):
+    async def delayed_call(_messages, **_kwargs):
         await asyncio.sleep(0.02)
 
         async def stream():

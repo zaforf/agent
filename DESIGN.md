@@ -35,9 +35,11 @@ This is a personal AI assistant for Zafir, exposed as a web application. It runs
 
 ## 3. Provider Chain
 
-Providers are tried in order. Transient connection failures are retried up to 3 times with exponential backoff (1s, 2s). Rate-limit failures advance immediately to the next provider. Provider-wide payment/model errors are also skipped immediately. Those known-unavailable providers enter a temporary cooldown so later turns do not repeat the same failed request; they become eligible again automatically after the configured cooldown.
+Providers are tried in order. The agent owns retries for chat calls and disables SDK retries. A connection error, HTTP 408, HTTP 409, or HTTP 5xx from the SDK request gets up to three attempts per provider, with 1s and 2s backoff between attempts. An SDK request timeout advances immediately to the next provider and uses the short cooldown configured by `PROVIDER_STREAM_INTERRUPT_COOLDOWN_S`. HTTP 429 also advances immediately, even when the response includes a retry delay. Payment, permission, and missing-model responses (HTTP 402, 403, 404) advance immediately as well. These providers become eligible on later requests when their configured cooldown expires.
 
-If a provider's stream connection fails before any visible text or tool call is emitted, the loop temporarily skips that provider and retries the current turn through the next provider. Once output has been emitted, the failure is surfaced rather than silently duplicating content.
+`PROVIDER_IDLE_READ_TIMEOUT_S` (default 20s) limits how long a provider read may wait for network data, including response headers and streaming body reads. Incoming bytes allow the stream to continue, so a turn can run longer than this interval. The connection timeout is 5s.
+
+If the stream connection fails before any model text or tool-call fragments arrive, the agent cools down that provider and can try another available provider with the same messages. A provider that times out during the SDK request or interrupts the stream is excluded from attempts for that model step even when the cooldown is zero. Once model text or tool-call fragments have arrived, the agent ends the stream with an error and preserves visible partial text and completed tool exchanges.
 
 `AGENT_PROVIDER_MODE` defaults to **`responsive`**: every request tries Gemma 4 26B first, then Groq, Gemma 4 31B, and Cerebras. This is intentionally a simple, low-latency prototype policy with no prompt classification; provider fallback happens only on errors or cooldowns. Set it to **`quality`** to use the older conservative policy: deep/ambiguous requests retain the 31B-first chain, while only obvious fast/current/inspection requests use the explicit faster-first order. `AGENT_PROVIDER_ROUTING_ENABLED` controls that heuristic only in `quality` mode.
 
@@ -454,7 +456,7 @@ until the response is complete.
 | `type` | Fields | Description |
 |---|---|---|
 | `text_chunk` | `text: str` | Incremental visible text from the model |
-| `status` | `stage: str`, optional `elapsed_ms: int` | Request lifecycle status emitted before or during memory/provider work; `waiting` repeats while a provider has not produced its stream yet |
+| `status` | `stage: str`, optional `elapsed_ms: int` | `started` acknowledges the turn. `waiting` repeats while the provider request is opening. `fallback` indicates recovery after a stream connection fails before model output. |
 | `memory_prefetch_started` | *(none)* | Ambient memory retrieval has started |
 | `thinking_chars` | `count: int` | Number of thinking chars buffered so far (drives indicator) |
 | `tool_call` | `name: str`, `args: dict` | A tool is about to be called |
@@ -652,8 +654,11 @@ Graceful degradation is tested explicitly — the agent must never crash when an
 
 | Failure mode | Expected behavior | Test |
 |---|---|---|
-| Provider raises retryable error (RateLimit, APIConnection) | Retry 3× with backoff, then move to next provider in chain | `test_provider_fallback_on_retryable_error` |
-| Provider raises `APIError` | Skip immediately to next provider (no retries) | `test_api_error_skips_provider_immediately` |
+| Provider returns HTTP 429 | Advance after one HTTP request and skip the provider during its cooldown | `test_rate_limit_falls_through_without_sdk_retry` |
+| Provider fails during request setup with a transient error | Make up to three attempts with app backoff, then advance | `test_chat_retries_transient_failures_before_fallback` |
+| SDK request times out | Advance after one attempt and skip the provider during its cooldown | `test_chat_request_timeout_falls_through_and_cools_down` |
+| Provider raises a non-retryable `APIError` | Advance immediately | `test_api_error_skips_provider_immediately` |
+| Provider stream goes idle | Fall back before model output or surface a timeout and preserve any partial text | `test_stream_idle_timeout_recovers_or_preserves_partial` |
 | Every provider in the chain fails | `RuntimeError("All providers exhausted")` — `main.py` converts to HTTP 500 | `test_all_providers_exhausted_raises_cleanly` |
 | Tool callable raises an exception | Catch and inject `"Error in {tool}: {msg}"` as the tool message; loop continues so the model can react | `test_tool_exception_returned_as_error_string` |
 | Model hallucinates an unknown tool name | Inject `"Unknown tool: {name}"` as the tool message; loop continues | `test_unknown_tool_name_returns_error_string` |
