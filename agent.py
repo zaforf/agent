@@ -901,7 +901,7 @@ class _ProviderStream:
     stream: AsyncStream[ChatCompletionChunk] | openai_responses.ResponsesStream
     provider: str
     deadline: float | None
-    prefetched: tuple[list[ChatCompletionChunk], AsyncIterator[ChatCompletionChunk]] | None = None
+    prefetched: tuple[list[ChatCompletionChunk], AsyncIterator[ChatCompletionChunk] | None] | None = None
 
 
 async def _create_provider_completion(entry: dict, kwargs: dict):
@@ -979,8 +979,9 @@ async def _read_first_model_output(iterator, deadline) -> list[ChatCompletionChu
 async def _replay_first_model_output(initial, iterator):
     for chunk in initial:
         yield chunk
-    async for chunk in iterator:
-        yield chunk
+    if iterator is not None:
+        async for chunk in iterator:
+            yield chunk
 
 
 async def _read_hedge_candidate(iterator, deadline) -> tuple[list[ChatCompletionChunk], bool]:
@@ -1305,7 +1306,9 @@ class _ProviderRequests:
             initial, ready = await _read_hedge_candidate(iterator, opened.deadline)
             if not initial:
                 raise httpx.RemoteProtocolError("The stream ended before an answer or tool call.")
-            opened.prefetched = (initial, iterator)
+            # A repair candidate is already at EOF. Some SDK iterators can be
+            # entered again, so replay only the retained prefix in that case.
+            opened.prefetched = (initial, iterator if ready else None)
             return opened, ready
         except (APIError, httpx.TransportError, TimeoutError, ValueError, TypeError, AttributeError) as error:
             self.outcomes[opened.provider] = _provider_error_reason(error)

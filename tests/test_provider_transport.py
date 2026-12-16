@@ -2837,7 +2837,7 @@ def test_startup_hedge_repairs_thinking_only_primary_after_fallback_fails(provid
             yield _sse_chunk(content=thinking)
             await asyncio.wait_for(fallback_pending.wait(), timeout=1)
             timeline.append("primary ends")
-            yield _sse_chunk(finish_reason="stop") + b"data: [DONE]\n\n"
+            yield _sse_chunk(finish_reason="stop")
 
         async def aclose(self):
             primary_closed.set()
