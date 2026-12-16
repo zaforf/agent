@@ -3677,6 +3677,163 @@ def test_first_output_deadline_stops_at_meaningful_delta(provider_client, monkey
     assert events[-1]["provider"] == "gemini-gemma4-26b"
 
 
+@pytest.mark.parametrize(
+    ("route", "inline"),
+    [("responsive", False), ("responsive", True), ("stronger", False), ("quality", False)],
+    ids=["native", "split-inline", "stronger", "quality"],
+)
+def test_first_visible_deadline_falls_back_with_completed_tool_evidence(provider_client, monkeypatch, route, inline):
+    client, install = provider_client
+    ordinary = route == "responsive"
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "quality" if route == "quality" else "responsive")
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-gemma4-26b")
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 4)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_VISIBLE_TIMEOUT_S", 0.2 if ordinary else 0, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S", 0 if ordinary else 0.2, raising=False)
+    release_answer = asyncio.Event()
+    primary_closed = asyncio.Event()
+    requests = []
+    tool_runs = []
+    fallback_state = []
+    call = _native_call("read-evidence", "workspace_read", {"path": "evidence.txt"})
+    result = "Raw evidence:\n  Austin π.\n"
+
+    class ReasoningStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            # The late answer is a watchdog so the pre-fix request also finishes.
+            watchdog = asyncio.get_running_loop().call_later(0.8, release_answer.set)
+            try:
+                if inline:
+                    yield _sse_chunk(content="<thi")
+                    yield _sse_chunk(content="nking>")
+                    yield _sse_chunk(content="Private reasoning.")
+                    yield _sse_chunk(content="</think")
+                    yield _sse_chunk(content="ing>")
+                    reasoning = _sse_chunk(content="<thinking>Private reasoning.</thinking>")
+                else:
+                    reasoning = _sse_chunk(reasoning_content="Private reasoning.")
+                    yield reasoning
+                yield _sse_chunk(role="assistant")
+                yield _sse_chunk(content=" \n\t")
+                while not release_answer.is_set():
+                    yield reasoning
+                    try:
+                        await asyncio.wait_for(release_answer.wait(), timeout=0.05)
+                    except TimeoutError:
+                        continue
+                yield _sse_chunk(content="Late primary answer.", finish_reason="stop") + b"data: [DONE]\n\n"
+            finally:
+                watchdog.cancel()
+
+        async def aclose(self):
+            primary_closed.set()
+
+    def read(path):
+        tool_runs.append(path)
+        return result
+
+    def handler(request):
+        host = request.url.host
+        messages = json.loads(request.content)["messages"]
+        requests.append((host, messages))
+        if messages[-1]["content"] == "New stronger turn":
+            return _answer(answer="Fresh answer.")
+        if len(requests) == 1:
+            return _tool_call_response(
+                True, call_id=call["id"], name="workspace_read", arguments={"path": "evidence.txt"},
+            )
+        if host == "primary.test":
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=ReasoningStream(),
+            )
+        fallback_state.append((primary_closed.is_set(), release_answer.is_set()))
+        return _answer()
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "workspace_read", read)
+    install(handler)
+    events = _stream_turn(client, "first-visible-tool-evidence", stronger=route == "stronger")
+
+    assert [host for host, _ in requests] == ["primary.test", "primary.test", "fallback.test"]
+    assert fallback_state == [(True, False)]
+    assert requests[2][1] == requests[1][1]
+    assert _native_tool_result(requests[2][1][-2:], call) == result
+    assert tool_runs == ["evidence.txt"]
+    assert [e["tool_call_id"] for e in events if e["type"] == "tool_result"] == [call["id"]]
+    assert [e["text"] for e in events if e["type"] == "text_chunk" and e["text"].strip()] == ["Fallback answer."]
+    fallback_index = next(i for i, event in enumerate(events) if event.get("stage") == "fallback")
+    if inline:
+        assert any(e["type"] in {"thinking_chars", "thinking_done"} for e in events[:fallback_index])
+    else:
+        assert any(e.get("stage") == "reasoning" for e in events[:fallback_index])
+    assert (events[-1]["type"], events[-1]["provider"]) == ("done", "groq")
+    if ordinary:
+        _assert_answer(
+            client, True, "first-visible-tool-evidence", "gemini-gemma4-26b",
+            answer="Fresh answer.", message="New stronger turn", stronger=True,
+        )
+        assert len(requests) == 4 and requests[-1][0] == "primary.test"
+
+
+@pytest.mark.parametrize("gate_after", ["text", "tool-fragment", "metadata", "disabled", "stronger", "quality"])
+def test_first_visible_deadline_keeps_eligible_primary(provider_client, monkeypatch, gate_after):
+    client, install = provider_client
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "quality" if gate_after == "quality" else "responsive")
+    monkeypatch.setattr(agent.config, "AGENT_STRONGER_PROVIDER", "gemini-gemma4-26b")
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 4)
+    ordinary_budget = 0 if gate_after == "disabled" else 0.2
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_VISIBLE_TIMEOUT_S", ordinary_budget, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S", 2, raising=False)
+    release_tail = asyncio.Event()
+    calls_tool = gate_after == "tool-fragment"
+    requests = []
+    tool_runs = []
+
+    class GatedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _sse_chunk(role="assistant")
+            if gate_after != "metadata":
+                yield _sse_chunk(reasoning_content="Private reasoning.")
+            if gate_after == "text":
+                yield _sse_chunk(content="Primary ")
+            if calls_tool:
+                yield _sse_chunk(tool_calls=[{
+                    "index": 0, "id": "read-evidence", "type": "function",
+                    "function": {"name": "workspace_read"},
+                }])
+            # Hold the tail beyond the short budget and within the longer budget.
+            timer = asyncio.get_running_loop().call_later(0.55, release_tail.set)
+            try:
+                await release_tail.wait()
+            finally:
+                timer.cancel()
+            if calls_tool:
+                yield _sse_chunk(tool_calls=[{"index": 0, "function": {"arguments": '{"path":"evidence.txt"}'}}])
+                yield _sse_chunk(finish_reason="tool_calls") + b"data: [DONE]\n\n"
+            else:
+                text = "answer." if gate_after == "text" else "Primary answer."
+                yield _sse_chunk(content=text, finish_reason="stop") + b"data: [DONE]\n\n"
+
+    def read(path):
+        assert release_tail.is_set()
+        tool_runs.append(path)
+        return "Evidence."
+
+    def handler(request):
+        requests.append(request.url.host)
+        if len(requests) == 1:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=GatedStream())
+        return _answer(answer="Primary answer." if request.url.host == "primary.test" else "Fallback answer.")
+
+    monkeypatch.setitem(agent.TOOL_FUNCTIONS, "workspace_read", read)
+    install(handler)
+    events = _stream_turn(client, "first-visible-keeps-primary", stronger=gate_after == "stronger")
+
+    assert requests == ["primary.test"] * (2 if calls_tool else 1)
+    assert tool_runs == (["evidence.txt"] if calls_tool else [])
+    assert "".join(e["text"] for e in events if e["type"] == "text_chunk") == "Primary answer."
+    assert (events[-1]["type"], events[-1]["provider"]) == ("done", "gemini-gemma4-26b")
+
+
 @pytest.mark.parametrize("primary_finishes", [False, True], ids=["stalled", "role-only-end"])
 def test_startup_hedge_commits_meaningful_secondary_before_tool_dispatch(
     provider_client, monkeypatch, primary_finishes

@@ -761,6 +761,123 @@ def _native_reasoning_chunk(field, text):
     return chunk
 
 
+@pytest.mark.parametrize("has_fallback", [False, True], ids=["exhausted", "remaining-fallback"])
+def test_startup_hedge_times_out_hidden_primary_after_backup_fails(
+    monkeypatch, tmp_system_prompt, providers, has_fallback,
+):
+    from unittest.mock import AsyncMock, Mock
+
+    import httpx
+
+    monkeypatch.setattr(agent.config, "AGENT_PROVIDER_MODE", "responsive")
+    monkeypatch.setattr(agent.config, "MEMORY_PREFETCH_ENABLED", False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STARTUP_HEDGE_DELAY_S", 2)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_OUTPUT_TIMEOUT_S", 4)
+    monkeypatch.setattr(agent.config, "PROVIDER_FIRST_VISIBLE_TIMEOUT_S", 5, raising=False)
+    monkeypatch.setattr(agent.config, "PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S", 0, raising=False)
+
+    names = ["gemini-gemma4-26b", "groq"]
+    scripts = [[], []]
+    if has_fallback:
+        names.append("cerebras")
+        scripts.append([[text_chunk("Remaining fallback answer.")]])
+    primary, backup, *remaining = providers(scripts, names=names)
+    dispatch = Mock(side_effect=AssertionError("unexpected tool dispatch"))
+    monkeypatch.setattr(agent, "_iter_tool_results", dispatch)
+    hidden = "Private reasoning from stalled primary."
+    primary_requests = []
+
+    class TrackedStream:
+        def __init__(self, body):
+            self.body = body
+            self.closed = False
+
+        def __aiter__(self):
+            return self.body
+
+        async def close(self):
+            await self.body.aclose()
+            self.closed = True
+
+    async def collect():
+        now = 0.0
+        backup_failed = asyncio.Event()
+
+        async def primary_body():
+            nonlocal now
+            now = 1.0
+            yield _native_reasoning_chunk("reasoning_content", hidden)
+            now = 2.0
+            await asyncio.Future()
+
+        async def backup_body():
+            yield tool_chunk(0, "metadata-only", "", "")
+            backup_failed.set()
+            raise httpx.RemoteProtocolError("backup disconnected")
+
+        primary_stream = TrackedStream(primary_body())
+        backup_stream = TrackedStream(backup_body())
+
+        async def open_primary(**kwargs):
+            primary_requests.append(kwargs["messages"].copy())
+            return primary_stream
+
+        monkeypatch.setattr(primary, "create", AsyncMock(side_effect=open_primary))
+        monkeypatch.setattr(backup, "create", AsyncMock(return_value=backup_stream))
+
+        async def run_until(predicate, failure):
+            # All reads are simulated. Give ready callbacks a bounded number of turns.
+            for _ in range(100):
+                if predicate():
+                    return
+                await asyncio.sleep(0)
+            pytest.fail(failure)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(asyncio.get_running_loop(), "time", lambda: now)
+            turn = asyncio.create_task(_collect_stream("hi"))
+            try:
+                await run_until(backup_failed.is_set, "The hedge backup did not fail as scripted.")
+                # The limit is 5 seconds after reasoning at t=1, so t=5.5 is still eligible.
+                now = 5.5
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                assert not turn.done()
+                assert not primary_stream.closed
+
+                now = 6.5
+                await run_until(turn.done, "Primary stayed blocked after its first-visible deadline.")
+                events = turn.result()
+            finally:
+                if not turn.done():
+                    turn.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await turn
+
+        primary.create.assert_awaited_once()
+        backup.create.assert_awaited_once()
+        assert primary_stream.closed
+        assert backup_stream.closed
+        return events
+
+    events = asyncio.run(collect())
+    dispatch.assert_not_called()
+    assert hidden not in repr(events)
+    assert not any(event["type"] in {"tool_call", "tool_result"} for event in events)
+    text = [event["text"] for event in events if event["type"] == "text_chunk"]
+    if has_fallback:
+        assert events[-1]["type"] == "done"
+        assert events[-1]["provider"] == "cerebras"
+        assert text == ["Remaining fallback answer."]
+        (call,) = remaining[0].calls
+        assert call["messages"] == primary_requests[0]
+    else:
+        assert events[-1]["type"] == "error"
+        assert "Gemma 26B timed out" in events[-1]["detail"]
+        assert "Groq lost its connection" in events[-1]["detail"]
+        assert text == []
+
+
 def test_streaming_emits_text_chunks_and_done(monkeypatch, tmp_system_prompt, providers):
     providers([[[text_chunk("hello "), text_chunk("world")]]])
     events = asyncio.run(_collect_stream("hi"))

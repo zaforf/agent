@@ -137,6 +137,11 @@ PROVIDER_STREAM_INTERRUPT_COOLDOWN_S = float(
 PROVIDER_IDLE_READ_TIMEOUT_S = float(os.environ.get("PROVIDER_IDLE_READ_TIMEOUT_S", "20"))
 # Wall-clock bound for a streaming request to show model progress.
 PROVIDER_FIRST_OUTPUT_TIMEOUT_S = float(os.environ.get("PROVIDER_FIRST_OUTPUT_TIMEOUT_S", "12"))
+# Maximum wait after first model activity for visible text or a tool fragment.
+PROVIDER_FIRST_VISIBLE_TIMEOUT_S = float(os.environ.get("PROVIDER_FIRST_VISIBLE_TIMEOUT_S", "15"))
+PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S = float(
+    os.environ.get("PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S", "60")
+)
 # Optionally start one independent fallback during a slow first response.
 PROVIDER_STARTUP_HEDGE_DELAY_S = float(os.environ.get("PROVIDER_STARTUP_HEDGE_DELAY_S", "0"))
 # Emit honest SSE progress while a provider is still preparing its stream.

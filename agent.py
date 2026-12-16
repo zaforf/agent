@@ -1048,7 +1048,9 @@ def _has_native_reasoning(delta) -> bool:
 
 def _has_tool_fragment(delta) -> bool:
     return any(
-        call.function is not None and (call.function.name or call.function.arguments)
+        call.function is not None and (
+            (call.function.name or "").strip() or (call.function.arguments or "").strip()
+        )
         for call in delta.tool_calls or ()
     )
 
@@ -1098,7 +1100,43 @@ async def _replay_first_model_output(initial, iterator):
             yield chunk
 
 
-async def _read_hedge_candidate(iterator, deadline) -> tuple[list[ChatCompletionChunk], bool]:
+class _FirstVisibleOutputTimeout(TimeoutError):
+    """The stream began but produced no usable text or tool signal in time."""
+
+    def __init__(self):
+        super().__init__("The provider did not produce usable output in time.")
+
+
+def _first_visible_deadline(seconds: float) -> float | None:
+    if math.isfinite(seconds) and seconds > 0:
+        return asyncio.get_running_loop().time() + seconds
+    return None
+
+
+async def _next_stream_chunk(iterator, deadline: float | None):
+    if deadline is None:
+        return await anext(iterator, None)
+    if asyncio.get_running_loop().time() >= deadline:
+        raise _FirstVisibleOutputTimeout()
+    timeout = asyncio.timeout_at(deadline)
+    try:
+        async with timeout:
+            return await anext(iterator, None)
+    except TimeoutError as exc:
+        if timeout.expired():
+            raise _FirstVisibleOutputTimeout() from exc
+        raise
+
+
+def _has_useful_stream_output(choice, visible_text: str = "") -> bool:
+    delta = choice.delta
+    return bool(
+        visible_text.strip() or _has_tool_fragment(delta)
+        or (getattr(delta, "refusal", None) or "").strip() or _has_terminal_finish(choice)
+    )
+
+
+async def _read_hedge_candidate(iterator, deadline, visible_timeout: float) -> tuple[list[ChatCompletionChunk], bool]:
     """Let reasoning satisfy the startup deadline without winning the race."""
     first_output = await _read_first_model_output(iterator, deadline)
     if not first_output or not _ends_startup(first_output[-1]):
@@ -1108,15 +1146,16 @@ async def _read_hedge_candidate(iterator, deadline) -> tuple[list[ChatCompletion
     stripper = _ThinkStripper()
     tool_mode = False
     kept_reasoning = False
-    async for chunk in _replay_first_model_output(first_output, iterator):
+    deadline = _first_visible_deadline(visible_timeout)
+    remaining = _replay_first_model_output(first_output, iterator)
+    while (chunk := await _next_stream_chunk(remaining, deadline)) is not None:
         if not chunk.choices:
             continue
         choice = chunk.choices[0]
         delta = choice.delta
         tool_mode |= bool(delta.tool_calls)
-        visible = delta.content and not tool_mode and stripper.feed(delta.content).strip()
-        refusal = (getattr(delta, "refusal", None) or "").strip()
-        if visible or _has_tool_fragment(delta) or refusal or _has_terminal_finish(choice):
+        visible = stripper.feed(delta.content) if delta.content and not tool_mode else ""
+        if _has_useful_stream_output(choice, visible):
             buffered.append(chunk)
             return buffered, True
         if delta.content or delta.tool_calls:
@@ -1134,8 +1173,9 @@ async def _read_hedge_candidate(iterator, deadline) -> tuple[list[ChatCompletion
 class _ModelProgress:
     """Emit progress during a quiet gap without interrupting the pending read."""
 
-    def __init__(self, started: float):
+    def __init__(self, started: float, *, visible_deadline: float | None):
         self.started = started
+        self.visible_deadline = visible_deadline
         self.stage = None
         self.next_update = started
 
@@ -1149,11 +1189,11 @@ class _ModelProgress:
         interval = config.PROVIDER_WAIT_STATUS_INTERVAL_S
         while True:
             if self.stage is None or not math.isfinite(interval) or interval <= 0:
-                chunk = await anext(iterator, None)
+                chunk = await _next_stream_chunk(iterator, self.visible_deadline)
             else:
                 if self.next_update <= time.monotonic():
                     yield self.update(self.stage)
-                read = asyncio.create_task(anext(iterator, None))
+                read = asyncio.create_task(_next_stream_chunk(iterator, self.visible_deadline))
                 try:
                     while not read.done():
                         timeout = max(0, self.next_update - time.monotonic())
@@ -1346,6 +1386,10 @@ class _ProviderRequests:
         self.quota_retry = quota_retry
         self.signatures = signatures
         self.outcomes: dict[str, str] = {}
+        self.visible_timeout = (
+            config.PROVIDER_FIRST_VISIBLE_TIMEOUT_S if profile == "responsive" and use_tools
+            else config.PROVIDER_STRONGER_FIRST_VISIBLE_TIMEOUT_S
+        )
         delay = config.PROVIDER_STARTUP_HEDGE_DELAY_S
         limit = config.PROVIDER_FIRST_OUTPUT_TIMEOUT_S
         self.hedge_delay = (
@@ -1439,7 +1483,7 @@ class _ProviderRequests:
         opened_streams.append(opened)
         try:
             iterator = aiter(opened.stream)
-            initial, ready = await _read_hedge_candidate(iterator, opened.deadline)
+            initial, ready = await _read_hedge_candidate(iterator, opened.deadline, self.visible_timeout)
             if not initial:
                 raise httpx.RemoteProtocolError("The stream ended before an answer or tool call.")
             # A repair candidate is already at EOF. Some SDK iterators can be
@@ -1447,12 +1491,20 @@ class _ProviderRequests:
             opened.prefetched = (initial, iterator if ready else None)
             return opened, ready
         except (APIError, httpx.TransportError, TimeoutError, ValueError, TypeError, AttributeError) as error:
-            self.outcomes[opened.provider] = _provider_error_reason(error)
-            _cooldown_provider(opened.provider, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "stream_interrupt")
+            self.record_stream_interruption(opened.provider, error)
             log.info("provider=%s interrupted during startup: %s", opened.provider, type(error).__name__)
             await _close_provider_stream(opened.stream)
             opened_streams.remove(opened)
             return None, False
+
+    def record_stream_interruption(self, provider: str, error: Exception) -> None:
+        self.outcomes[provider] = _provider_error_reason(error)
+        if isinstance(error, _FirstVisibleOutputTimeout):
+            # A stricter response budget exhausted this step, not the provider
+            # itself. A future Stronger turn can still give it time.
+            self.pending = [attempt for attempt in self.pending if attempt.entry["name"] != provider]
+        else:
+            _cooldown_provider(provider, config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S, "stream_interrupt")
 
     async def _race_startup(self, primary: _ProviderAttempt, delay: float) -> _ProviderStream | None:
         opened_streams: list[_ProviderStream] = []
@@ -2149,7 +2201,8 @@ async def run_stream(
                     with suppress(asyncio.CancelledError, Exception):
                         await first_output_task
 
-            progress = _ModelProgress(wait_started)
+            visible_deadline = None if opened.prefetched is not None else _first_visible_deadline(requests.visible_timeout)
+            progress = _ModelProgress(wait_started, visible_deadline=visible_deadline)
             progress_reader = progress.read(_replay_first_model_output(initial, iterator))
             async for chunk in progress_reader:
                 if isinstance(chunk, dict):
@@ -2170,9 +2223,11 @@ async def run_stream(
                         openrouter_reasoning.extend(details)
                     if reasoning := getattr(delta, "reasoning", None):
                         openrouter_reasoning_text.append(reasoning)
-                received_refusal |= bool(getattr(delta, "refusal", None)) or (
+                received_refusal |= bool((getattr(delta, "refusal", None) or "").strip()) or (
                     chunk_finish == "content_filter"
                 )
+                if progress.visible_deadline is not None and _has_useful_stream_output(choice):
+                    progress.visible_deadline = None
 
                 if (
                     not visible_parts and not tool_mode and not delta.tool_calls
@@ -2241,6 +2296,8 @@ async def run_stream(
                         if not visible_parts and not forwarded:
                             progress.update("answering")
                     if forwarded:
+                        if forwarded.strip():
+                            progress.visible_deadline = None
                         progress.stage = None
                         visible_parts.append(forwarded)
                         yield {"type": "text_chunk", "text": forwarded}
@@ -2435,7 +2492,7 @@ async def run_stream(
         except (APIError, httpx.TransportError, TimeoutError) as e:
             # Stream reads can fail after successful headers, including with an
             # SDK APIError raised from a provider's error event.
-            log.warning("stream provider=%s interrupted: %s", provider, e.__cause__ or e)
+            log.warning("stream provider=%s interrupted: %s", provider, str(e) or e.__cause__ or type(e).__name__)
             reason = _provider_error_reason(e)
             explanation, hint = _PROVIDER_OUTCOMES[reason]
             label = _PROVIDER_LABELS.get(provider, "The chat provider")
@@ -2450,12 +2507,7 @@ async def run_stream(
                 and not any(part.strip() for part in visible_parts)
                 and not quota_retry.synthesizing
             ):
-                requests.outcomes[provider] = reason
-                _cooldown_provider(
-                    provider,
-                    config.PROVIDER_STREAM_INTERRUPT_COOLDOWN_S,
-                    "stream_interrupt",
-                )
+                requests.record_stream_interruption(provider, e)
                 if requests.has_available():
                     await _close_provider_stream(stream)
                     stream = None
