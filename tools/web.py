@@ -11,6 +11,7 @@ then `fetch_url` for depth. Free tier of the Brave Search API; key optional.
 import logging
 import re
 import time
+from collections import Counter
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
@@ -32,6 +33,26 @@ _SUMMARIZER_CHAR_LIMIT = 256_000   # chars fed to summarizer (well within model 
 _RAW_CHAR_LIMIT        = 8_000     # chars returned in raw/paginated mode
 _FETCH_RETRIES         = 4
 _FETCH_TIMEOUT_S       = 15
+_EXCERPT_SCAN_LIMIT    = 512_000
+_EXCERPT_TOTAL_LIMIT   = 4_000
+_EXCERPT_MAX_COUNT     = 3
+_EXCERPT_URL = re.compile(r"<?https?://[^\s<>]+>?", re.IGNORECASE)
+_EXCERPT_TERM = re.compile(r"\b(?:\d{1,4}/\d{1,4}|\w{3,})\b")
+_EXCERPT_STOP_WORDS = set("""
+    about across after all also and answer any are before can could details detail
+    does each end exact exhaustive explain extract extraction fact facts find for
+    from get give has have how include information into link links list locate
+    mention need omit only out over page pages provide quote rather read reference
+    report request requested return section sections should show source specific
+    summarize summary than that the their them then there these they this those
+    through use url urls very was were what when where which who why will with
+    without would you your
+""".split())
+_EXTRACTION_THOUGHT = re.compile(
+    r"<(thought|think|thinking|redacted_reasoning|redacted_thinking)\b[^>]*>"
+    r".*?(?:</\1\s*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # ── Brave Search ─────────────────────────────────────────────────────────────
 
@@ -130,6 +151,81 @@ def _summarize_content(text: str, prompt: str) -> str:
     )
 
 
+def _excerpt_span(text: str, anchor: int, match_end: int) -> tuple[int, int]:
+    """Keep more context after the hit, preferring line boundaries near the edges."""
+    start = max(0, anchor - 300)
+    end = min(len(text), anchor + 850)
+    if start:
+        line = text.find("\n", start, min(anchor, start + 120))
+        if line < 0:
+            line = max(text.find(" ", start, anchor), text.find("\n", start, anchor))
+        start = line + 1 if line >= 0 else anchor
+    if end < len(text):
+        line = text.rfind("\n", max(match_end, end - 120), end)
+        if line < 0:
+            line = max(text.rfind(" ", match_end, end), text.rfind("\n", match_end, end))
+        if line >= 0:
+            end = line
+        elif match_end < end:
+            end = match_end
+    return start, end
+
+
+def _targeted_excerpts(text: str, prompt: str, source_url: str) -> str:
+    """Find a few short, non-overlapping slices of the already extracted text."""
+    if len(text) <= _RAW_CHAR_LIMIT:
+        return ""
+
+    prompt_words = _EXCERPT_TERM.findall(_EXCERPT_URL.sub(" ", prompt[:4_000]).lower())
+    terms = list(dict.fromkeys(word for word in prompt_words if word not in _EXCERPT_STOP_WORDS))[:24]
+    if not terms:
+        return ""
+    pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, terms)) + r")\b", re.IGNORECASE)
+
+    # Mask destinations for scoring while preserving the original character offsets.
+    visible = _EXCERPT_URL.sub(lambda match: " " * len(match[0]), text[:_EXCERPT_SCAN_LIMIT])
+    frequencies = Counter()
+    anchors = {}
+    for hit in pattern.finditer(visible):
+        frequencies[hit[0].lower()] += 1
+        # Evaluate at most one candidate per 300 characters, even on repetitive pages.
+        anchors.setdefault(hit.start() // 300, hit.span())
+
+    candidates = []
+    for anchor, match_end in anchors.values():
+        start, end = _excerpt_span(text, anchor, match_end)
+        matched = {hit[0].lower() for hit in pattern.finditer(visible, start, end)}
+        if not matched:
+            continue
+        if len(matched) == 1:
+            line_start = visible.rfind("\n", start, anchor) + 1
+            line_end = visible.find("\n", match_end, end)
+            line = visible[max(start, line_start):end if line_end < 0 else line_end]
+            if frequencies[next(iter(matched))] > 24 or len(line.split()) < 5:
+                continue
+        rarity = sum(1 / frequencies[word] for word in sorted(matched))
+        candidates.append((len(matched), rarity, start, end))
+
+    header = (
+        "[fetch_url note: structured page summarization was unavailable. "
+        "These verbatim excerpts may be incomplete. Use raw=true or pass an excerpt's "
+        "start as offset to inspect the source.]\n"
+        f"Source: {source_url}"
+    )
+    selected = []
+    size = len(header)
+    for _, _, start, end in sorted(candidates, key=lambda item: (-item[0], -item[1], item[2])):
+        if any(start < other_end and end > other_start for other_start, other_end, _ in selected):
+            continue
+        excerpt = f"\n\n[Excerpt chars {start}:{end}]\n{text[start:end]}"
+        if size + len(excerpt) <= _EXCERPT_TOTAL_LIMIT:
+            selected.append((start, end, excerpt))
+            size += len(excerpt)
+            if len(selected) == _EXCERPT_MAX_COUNT:
+                break
+    return header + "".join(excerpt for _, _, excerpt in sorted(selected)) if selected else ""
+
+
 def _fetch_with_retries(url: str, headers: dict) -> httpx.Response:
     last_err = None
     with httpx.Client(timeout=_FETCH_TIMEOUT_S, follow_redirects=True) as client:
@@ -194,9 +290,15 @@ def fetch_url(url: str, prompt: str = "", offset: int = 0, raw: bool = False) ->
         degraded_note = ""
         if prompt and not raw and offset <= 0:
             try:
-                return _summarize_content(text, prompt)
+                extraction = _summarize_content(text, prompt)
+                if isinstance(extraction, str) and _EXTRACTION_THOUGHT.sub("", extraction).strip():
+                    return extraction
+                raise RuntimeError("summarizer: no visible extraction")
             except Exception as e:
-                log.warning("fetch_url: summarizer %s, falling back to raw text", type(e).__name__)
+                log.warning("fetch_url: summarizer %s, falling back to source text", type(e).__name__)
+                excerpts = _targeted_excerpts(text, prompt, str(resp.url))
+                if excerpts:
+                    return excerpts
                 degraded_note = (
                     "[fetch_url note: structured page summarization was unavailable; "
                     "this is raw paginated text and may not contain the requested fact yet. "
@@ -313,6 +415,7 @@ SCHEMAS = [
             "description": (
                 "Fetch a URL and extract specific information from it. "
                 "Provide a prompt for structured extraction at offset=0. "
+                "If extraction fails, a long page may return brief verbatim excerpts with offsets. "
                 "Note: the summarizer may prioritize conciseness; use explicit constraints "
                 "(e.g. 'exhaustive', 'do not omit') when full detail is required. "
                 "HTML extraction includes HTTP(S) destinations beside their link text within a "

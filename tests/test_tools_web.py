@@ -4,6 +4,8 @@ no network in default pytest.
 """
 from __future__ import annotations
 
+import re
+
 import httpx
 import pytest
 
@@ -189,6 +191,90 @@ def test_summarizer_failure_falls_back_to_raw(monkeypatch):
     assert out.split("\n\n", 1)[1] == first_page
     assert "offset=8000" in first_page
     assert fetch.fetch_url(url, raw=True, offset=8_000).endswith("End of page.")
+
+
+@pytest.mark.parametrize("extraction", ["timeout", " ", "<thinking>Internal notes</thinking>"])
+def test_failed_extraction_returns_deep_verbatim_excerpts(monkeypatch, extraction):
+    url = "https://example.com/latest"
+    final_url = "https://docs.example.com/handbook/index"
+    prompt = "Find the Quasar escalation window and routing address. Include the exact reference link."
+    filler = "<p>Background material appears in every handbook edition. Café.</p>"
+    fact = "The Quasar escalation window is 15 minutes."
+    qualifier = (
+        "The clock starts only after the responder acknowledges the incident, and it "
+        "pauses during any scheduled maintenance declared before the incident began, "
+        "including maintenance that runs overnight or extends into the next shift. "
+        "If the primary responder is unavailable, the backup responder must confirm "
+        "receipt before the clock starts, even when the incident was reported earlier."
+    )
+    routing = "Send Quasar incident routing requests to quasar@example.com."
+    html = (
+        '<div><a href="/home">Quasar</a></div>'
+        + filler * 290
+        + f'<p>{fact} See the <a href="response#policy">runbook</a>.</p>'
+        + f"<p>{qualifier}</p>"
+        + filler * 35
+        + f"<p>{routing}</p>"
+    )
+    requested = []
+    extracted = []
+
+    def get_page(requested_url, headers):
+        requested.append(requested_url)
+        return httpx.Response(200, text=html, headers={"Content-Type": "text/html"},
+                              request=httpx.Request("GET", final_url))
+
+    def summarize(system, request):
+        extracted.append(request)
+        if extraction == "timeout":
+            raise httpx.ReadTimeout("synthetic read timeout")
+        return extraction
+
+    monkeypatch.setattr(fetch, "_fetch_with_retries", get_page)
+    monkeypatch.setattr(fetch, "extract_with_gemma", summarize)
+
+    out = fetch.fetch_url(url, prompt=prompt)
+
+    assert requested == [url]
+    assert len(extracted) == 1
+    assert "excerpts" in out.lower()
+    assert final_url in out
+    assert "Quasar <https://docs.example.com/home>" not in out
+    assert fact in out and qualifier in out and routing in out
+    assert "runbook <https://docs.example.com/handbook/response#policy>" in out
+    assert len(out) <= 4_000
+
+    parser = fetch._TextExtractor(httpx.URL(final_url))
+    parser.feed(html)
+    text = parser.get_text()
+    assert text.index(fact) > 2 * fetch._RAW_CHAR_LIMIT
+    ranges = list(re.finditer(r"\[Excerpt chars (\d+):(\d+)\]\n", out))
+    assert 2 <= len(ranges) <= 3
+    for match in ranges:
+        start, end = map(int, match.groups())
+        assert 0 <= start < end <= len(text)
+        assert out.startswith(text[start:end], match.end())
+
+    start = int(ranges[0][1])
+    assert fetch.fetch_url(url, prompt=prompt, offset=start) == text[start:start + 8_000]
+    assert requested == [url, url]
+    assert len(extracted) == 1
+
+
+def test_failed_extraction_ignores_url_terms_and_partial_word_matches(monkeypatch):
+    url = "https://example.com"
+    html = (
+        '<div><a href="/quasar/routing">Details</a></div>'
+        + "<p>Quasars are observed routinely in this region.</p>" * 210
+        + '<div><a href="/quasar">Quasar</a></div>'
+    )
+    _mock_fetch(monkeypatch, html)
+    monkeypatch.setattr(fetch, "extract_with_gemma", lambda *_: " ")
+
+    out = fetch.fetch_url(url, prompt="Find the exact routing links and details for the Quasar.")
+
+    assert "raw paginated text" in out
+    assert out.split("\n\n", 1)[1] == fetch.fetch_url(url, raw=True)
 
 
 def test_positive_offset_continues_raw_after_failed_extraction(monkeypatch):
